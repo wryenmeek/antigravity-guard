@@ -28,10 +28,13 @@ This document establishes the quality control standards, architectural contracts
 2. **Commit Message Path-Traversal Protection**:
    - Resolve `git commit -F <path>` relative to the validated repository root and enforce `is_relative_to(repo_root)`. Deny escapes loudly rather than swallowing `OSError`.
 3. **Complexity & Security Budget**:
-   - Every function in `src/antigravity_guard/` MUST keep McCabe AST complexity `<= 10` (`0` violations `>= 15` under `infigraph`).
-   - `infigraph security` and `infigraph taint` must report `0` findings.
+   - Every function in `src/antigravity_guard/` MUST keep McCabe AST complexity `<= 10` (`ruff check --select C901 --config 'lint.mccabe.max-complexity=10' src/`, `0` violations `>= 15` under `infigraph`).
+   - `infigraph check` / `infigraph taint` must report `0` new security or taint findings in `src/antigravity_guard/`.
 4. **Coverage & Dual-Tier Validation**:
    - `pytest --cov=antigravity_guard --cov-fail-under=90` across both `tests/unit/` and `tests/integration/` (real git worktrees, real SQLite protobuf DBs, and clean wheel builds).
+5. **Issue Closure & Plugin Sync Discipline**:
+   - PRs closing issues (`Closes #<N>`) must include `.infigraph/reviews/issue_<N>_audit.json` in `VERIFIED_COMPLETE` phase corroborated by an `invoke_subagent` review, plus fresh `validated-by:` skill receipts for all rules in `.github/required-skills.json`.
+   - After merging to `main`, run `uv run antigravity-guard sync-plugin` and `uv tool install --force .` so local Antigravity and global CLI binaries stay in sync.
 
 ---
 
