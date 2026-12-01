@@ -1,6 +1,6 @@
 # Contributing & Quality Control Standards
 
-This document establishes the quality control standards, architectural contracts, and release verification procedures for `antigravity-guard`.
+Quality, coding, and harness hook standards, architectural contracts, and release verification procedures for `antigravity-guard`. Consult [GLOSSARY.md](GLOSSARY.md) before introducing domain terms and [docs/adr/README.md](docs/adr/README.md) before altering architectural contracts.
 
 ---
 
@@ -33,7 +33,7 @@ This document establishes the quality control standards, architectural contracts
 4. **Coverage & Dual-Tier Validation**:
    - `pytest --cov=antigravity_guard --cov-fail-under=90` across both `tests/unit/` and `tests/integration/` (real git worktrees, real SQLite protobuf DBs, and clean wheel builds).
 5. **Issue Closure & Plugin Sync Discipline**:
-   - PRs closing issues (`Closes #<N>`) must include `.infigraph/reviews/issue_<N>_audit.json` in `VERIFIED_COMPLETE` phase corroborated by an `invoke_subagent` review, plus fresh `validated-by:` skill receipts for all rules in `.github/required-skills.json`.
+   - PRs closing issues (`Closes #<N>`) must include an Issue Audit Ledger (`.infigraph/reviews/issue_<N>_audit.json`) in Verified Complete (`VERIFIED_COMPLETE`) Audit Phase corroborated by an `invoke_subagent` review, plus fresh Skill Receipts and Commit Receipt `validated-by:` trailers for all rules in `.github/required-skills.json`.
    - After merging to `main`, run `uv run antigravity-guard sync-plugin` and `uv tool install --force .` so local Antigravity and global CLI binaries stay in sync.
 
 ---
@@ -43,7 +43,7 @@ This document establishes the quality control standards, architectural contracts
 Configure local hooks and run the full quality gate before pushing:
 
 ```bash
-git config core.hooksPath .githooks   # For Husky v9 repos, add UUIDv4 check in .husky/commit-msg instead
+git config core.hooksPath .githooks   # For Husky v9 repos, add Commit Receipt (Antigravity-Session-ID: UUIDv4) check in .husky/commit-msg instead
 uv sync --locked --dev
 uv run --locked ruff check .
 uv run --locked ruff format --check .
