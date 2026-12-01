@@ -69,6 +69,37 @@ You don't have to turn everything on at once:
 
 ---
 
+## Assumptions, Prerequisites & What's Optional
+
+Antigravity Guard is designed to work out of the box with minimal setup, but it does make specific assumptions about your tools, local directory layout, and repository conventions:
+
+### 1. External Tools
+| Tool / Service | Required For | Optional? | Notes |
+| :--- | :--- | :--- | :--- |
+| **`git`** | All local hooks, receipts, worktree pruning | Required | Needs `git` on `PATH`. |
+| **`gh` (GitHub CLI)** | `post`, `verify`, `lint-issue` (`--issue` / `--issues` / `--all-ready`) | Required for GitHub features | Must be authenticated (`gh auth status`) with repo + `blocked_by` API access. Local-only commands (`verify-skills`, `audit-skills`, `discover-skills`, `lint-issue --file`) work without `gh`. |
+| **`infigraph`** | Blast-radius analysis (`index`, `file-deps`, `impact`) referenced in `AGENTS.md` | **Optional** | `antigravity-guard` **never shells out to `infigraph`**. `.infigraph/` is simply the directory convention used to store `reviews/issue_<N>_audit.json` ledgers and opt repos into `lint-issue`. Without `infigraph`, you still write blast-radius notes in issues and `.infigraph/reviews/issue_<N>_audit.json` when closing issues (`Closes #N`). |
+
+### 2. Local Antigravity State & Skill Roots
+- **Conversation DBs & Transcripts:** `post` reads token/cache telemetry from `~/.gemini/antigravity/conversations/*.db` (while `verify` validates the posted PR receipt against commit trailers, so CI needs no local DBs). `verify-issue` checks `~/.gemini/antigravity/brain/<session-id>/.system_generated/logs/transcript.jsonl` to corroborate subagent reviews (pass `--no-verify-transcripts` in CI).
+- **Plugin State:** `PostToolUse` writes receipts to `.github/hooks/state/skill-receipts.jsonl`, `$PLUGIN_DATA/skill-receipts.jsonl`, and `.git/SKILL_FOOTERS`.
+- **Skill Discovery Roots (`discover-skills`):** Scans `~/.gemini/config/skills/`, `~/.gemini/config/plugins/*/skills/`, `~/.gemini/antigravity/builtin/skills/`, `~/.agents/skills/`, and repo-local `.github/skills/` / `skills/`.
+
+### 3. Repository & Git Workflow Conventions
+- **Protected branches:** Direct pushes to `main` and `master` are blocked by `PreToolUse`.
+- **Worktrees:** Agent worktrees are expected under `.worktrees/`; `git merge` and `gh pr merge` are blocked from inside `.worktrees/` (except `git merge --abort`).
+- **Commit trailers:** Commits are expected to carry `Antigravity-Session-ID: <uuid>` (or `Claude-Session-ID:` / `External-Session-ID:` for external tools), plus `validated-by:` footers when skills were reviewed.
+- **Issue closure & triage conventions:** `Closes|Fixes|Resolves #<N>` triggers `.infigraph/reviews/issue_<N>_audit.json` validation. `lint-issue` looks for `ready-for-agent` / `ready-for-human` labels and `## Blocked by`, `## Acceptance Criteria`, and `### Skill Review Criteria` headings.
+
+### 4. Always-On vs. Opt-In Boundaries
+- **Always-on (with plugin/action):** `--no-verify` block, `main`/`master` push block, `.worktrees/` merge block, session ID trailers, and PR telemetry.
+- **Opt-in per repository:**
+  - `verify-skills` & `audit-skills` activate only when `.github/required-skills.json` exists.
+  - `lint-issue` activates only when `.github/required-skills.json` or `.infigraph/` exists.
+  - `verify-issue` activates when a commit/PR closes an issue (`Closes #N`) or when an active `.infigraph/reviews/issue_<N>_audit.json` ledger is present.
+
+---
+
 ## Common Questions
 
 - **What if a repository hasn't opted into skill or issue audits?**  
