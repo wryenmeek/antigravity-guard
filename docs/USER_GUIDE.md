@@ -1,0 +1,79 @@
+# Antigravity Guard — User Guide
+
+**Antigravity Guard** is a lightweight safety net and accountability layer for repositories where AI coding agents (and humans) open PRs, close issues, and ship code.
+
+Instead of trusting an agent's summary that *"tests passed and everything was reviewed,"* Antigravity Guard gives you **verifiable proof** at every stage—without getting in your way when a repository hasn't opted in.
+
+---
+
+## The Problem It Solves
+
+When AI agents work autonomously across branches, worktrees, and pull requests, five things commonly go wrong:
+
+1. **Agents skip checks when under pressure** — running `git commit --no-verify`, pushing directly to `main`, or merging from inside a temporary `.worktrees/` directory.
+2. **Reviews are claimed, not performed** — an agent says it followed your coding or security checklist, with no way to verify it actually read and applied those instructions after its last edit.
+3. **Token spend is invisible** — you don't know how many tokens a PR consumed, whether prompt caching actually worked, or which AI sessions authored which commits.
+4. **Issues are half-baked before coding starts** — agents pick up `ready-for-agent` issues that secretly require human approvals, have circular blockers, or omit documentation/testing criteria.
+5. **Issues are closed prematurely** — a PR says `Closes #42`, even though some acceptance criteria were skipped or review findings were left unresolved.
+
+Antigravity Guard solves all five automatically.
+
+---
+
+## What You Get (and Why It's Valuable)
+
+### 1. Real Token Spend & Session Provenance on Every PR
+Every pull request gets an automated telemetry report posted as a PR comment, calculated directly from Antigravity's local conversation databases—not estimates.
+
+- **True billed-cost math:** Accounts for Antigravity's 75% cached prompt discount (`Uncached + 0.25 * Cached + Output`) and shows your cache hit percentage.
+- **100% commit accountability:** Every commit carries an `Antigravity-Session-ID:` (or `Claude-Session-ID:` / `External-Session-ID:` for mixed-tool teams). Before a PR can merge, `antigravity-guard verify` confirms every commit's session is accounted for and all review threads are resolved.
+
+### 2. Proof That Required Skills & Reviews Actually Ran
+Instead of hoping an agent followed your team's standards, `.github/required-skills.json` lets you declare which skills apply to which files (for example, `ce-code-review` on `src/**/*.py` or `ce-doc-review` on `*.md`).
+
+- **Tamper-resistant receipts:** Whenever an agent reads a `SKILL.md` or delegates a review to a subagent, a receipt is recorded automatically. If code is edited *after* a review, the old receipt becomes stale so the agent must re-verify the final diff.
+- **Zero-guesswork setup:** `discover-skills --link-missing` finds skills across all your local folders and symlinks missing dependencies; `init-skills --auto` inspects your repository's files and generates a tailored `.github/required-skills.json` for you.
+- **Track drift over time:** `audit-skills` tells you which rules are actually being followed, flags dead globs or missing skills, and shows when an `advisory` rule is mature enough (`PROMOTION_READY`) to become a blocking `gate`.
+
+### 3. Catch Bad Issues Before an Agent Wastes Tokens (`lint-issue`)
+Running `antigravity-guard lint-issue` before labeling an issue `ready-for-agent` catches structural problems early—whether for one issue (`--issue 23`) or an entire backlog in parallel (`--all-ready`, `--issues 10..25`):
+
+- **Detects human-only work:** Flags `ready-for-agent` issues that mention manual curation, private uploads, or paid approvals (suggesting `ready-for-human`, or `<!-- lint-issue: allow-hitl -->` if intentional).
+- **Keeps dependency graphs honest:** Cross-checks `## Blocked by` links in the issue text against GitHub's native `blocked_by` edges and catches dependency cycles.
+- **Checks completeness:** Verifies blast-radius notes, documentation criteria, and parity between `### Skill Review Criteria` and `## Acceptance Criteria`.
+
+### 4. Confidence That Closed Issues Are Truly Complete (`verify-issue`)
+When a PR or commit closes an issue (`Closes #N`), Antigravity Guard checks `.infigraph/reviews/issue_<N>_audit.json` to verify:
+- An independent subagent review actually ran and corroborated the result.
+- Every finding was adjudicated and resolved.
+- Every acceptance criterion is marked `IMPLEMENTED` and still matches the current file hashes and code symbols.
+
+### 5. Safer Git & Worktree Habits Out of the Box
+Even in repositories with **no** extra configuration files, installing the Antigravity Guard plugin gives you immediate protection:
+- Blocks `git commit --no-verify` (`-n`).
+- Blocks direct `git push` to `main` or `master`.
+- Blocks `git merge` / `gh pr merge` from inside `.worktrees/` (while still allowing `git merge --abort`).
+- Cleans up merged local branches and worktrees in one command (`antigravity-guard prune`).
+
+---
+
+## Adopt at Your Own Pace
+
+You don't have to turn everything on at once:
+
+| Level | Setup | What You Get Immediately |
+| :--- | :--- | :--- |
+| **1. Baseline Safety** | Install CLI + `sync-plugin` + GitHub Action | Commit session receipts, `--no-verify` / `main` / `.worktrees/` protection, and PR token spend + provenance gates. |
+| **2. Observe Without Blocking** | Run `discover-skills --link-missing` and `init-skills --auto` | See which skills are used across your codebase (`audit-skills`), without blocking commits (`"enforcement": "advisory"`). |
+| **3. Full Governance** | Promote proven rules to `"gate"`, enable `verify-skill-receipts` & `verify-issue-audits`, run `lint-issue --all-ready --strict` | Full enforcement: ready issues, fresh skill reviews, verified issue closures, and clean PR merges. |
+
+---
+
+## Common Questions
+
+- **What if a repository hasn't opted into skill or issue audits?**  
+  Repos without `.github/required-skills.json` or `.infigraph/` pass through `verify-skills` and `lint-issue` cleanly—you still get git safety and PR telemetry with zero friction.
+- **What if our team uses Claude Code or other tools alongside Antigravity?**  
+  Commits carrying `Claude-Session-ID:` or `External-Session-ID:` trailers are recognized toward 100% PR provenance and listed in a separate external-session table on the PR report.
+- **Where do I go next?**  
+  See the [README](../README.md) for CLI commands, `.github/required-skills.json` schema, and GitHub Actions setup, or [CONTRIBUTING.md](../CONTRIBUTING.md) for contributor standards.

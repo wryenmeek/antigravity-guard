@@ -8,6 +8,8 @@
 
 *(Formerly `antigravity-telemetry-guard`; `antigravity-telemetry` CLI and `@v1` GitHub Action aliases remain backwards-compatible.)*
 
+> **New to Antigravity Guard?** Read the plain-language **[User Guide](docs/USER_GUIDE.md)** for what you get, why it's valuable, and how to adopt it gradually from zero-config git safety to full governance.
+
 ---
 
 ## Key Capabilities
