@@ -7,6 +7,7 @@ import os
 import sys
 from collections.abc import Callable
 from pathlib import Path
+from typing import Any
 
 from antigravity_guard import __version__
 from antigravity_guard.git_worktree import prune_merged_branches_and_worktrees, resolve_trusted_cwd
@@ -25,9 +26,10 @@ from antigravity_guard.hooks import (
     is_direct_push_to_main,
 )
 from antigravity_guard.issue_audit import handle_stop_hook, verify_issue_audits
-from antigravity_guard.issue_lint import lint_issue
+from antigravity_guard.issue_lint import lint_issue, lint_issues_batch, parse_issue_spec
 from antigravity_guard.plugin_sync import sync_plugin_local, validate_plugin_bundle
 from antigravity_guard.skill_audit import audit_skills, format_audit_report, init_required_skills
+from antigravity_guard.skill_discovery import discover_skills, format_discovery_report
 from antigravity_guard.skill_receipts import verify_skills
 from antigravity_guard.telemetry import (
     DEFAULT_TIMEOUT_SEC,
@@ -47,6 +49,7 @@ __all__ = [
     "RECEIPT_START",
     "audit_skills",
     "calc_usd_cost",
+    "discover_skills",
     "extract_session_ids_from_text",
     "generate_and_post_telemetry",
     "get_all_pr_commits_and_head",
@@ -122,8 +125,12 @@ def _add_gate_commands(subparsers: argparse._SubParsersAction[argparse.ArgumentP
     p_lint = subparsers.add_parser("lint-issue", help="Validate issue readiness against Pre-ready-for-agent gate")
     p_lint.add_argument("--cwd", type=Path, default=None, help="Target repository directory")
     p_lint.add_argument("--issue", type=int, default=None, help="GitHub issue number")
+    p_lint.add_argument("--issues", type=str, default=None, help="Range or CSV of issue numbers (e.g. 47..67)")
+    p_lint.add_argument("--all-ready", action="store_true", help="Lint all open ready-for-agent/human issues")
     p_lint.add_argument("--file", type=Path, default=None, help="Local issue markdown file")
     p_lint.add_argument("--repo", type=str, default=None, help="Optional owner/repo")
+    p_lint.add_argument("--strict", action="store_true", help="Fail closed on HITL warnings")
+    p_lint.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON output")
 
     p_audit = subparsers.add_parser(
         "audit-skills", help="Audit skill adoption and promotion readiness over git history"
@@ -133,11 +140,18 @@ def _add_gate_commands(subparsers: argparse._SubParsersAction[argparse.ArgumentP
     )
     p_audit.add_argument("--limit", type=int, default=30, help="Number of recent commits to inspect")
     p_audit.add_argument("--check-promotion", action="store_true", help="Fail if any active gate degraded")
+    p_audit.add_argument("--strict", action="store_true", help="Fail on dead globs, unlinked skills, or missing deps")
     p_audit.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON output")
 
     p_init = subparsers.add_parser("init-skills", help="Create starter .github/required-skills.json configuration")
     p_init.add_argument("--cwd", type=Path, default=None, help="Target repository directory")
     p_init.add_argument("--force", action="store_true", help="Overwrite existing .github/required-skills.json")
+    p_init.add_argument("--auto", action="store_true", help="Tailor rules from git ls-files and discovered skills")
+
+    p_disc = subparsers.add_parser("discover-skills", help="Discover local skills and inter-skill dependencies")
+    p_disc.add_argument("--cwd", type=Path, default=None, help="Target repository directory")
+    p_disc.add_argument("--link-missing", action="store_true", help="Symlink unlinked ~/.agents/skills entries")
+    p_disc.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON output")
 
 
 def _add_maintenance_commands(subparsers: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
@@ -238,15 +252,66 @@ def _run_verify_issue(args: argparse.Namespace) -> int:
 
 
 def _run_lint_issue(args: argparse.Namespace) -> int:
-    ok, msg = lint_issue(args.cwd, issue_num=args.issue, file_path=args.file, repo=args.repo)
-    (sys.stdout if ok else sys.stderr).write(msg + "\n")
+    import json
+
+    strict = getattr(args, "strict", False)
+    as_json = getattr(args, "as_json", False)
+    issues_spec = getattr(args, "issues", None)
+    all_ready = getattr(args, "all_ready", False)
+    if issues_spec or all_ready:
+        return _run_lint_batch(args, issues_spec=issues_spec, all_ready=all_ready, strict=strict, as_json=as_json)
+
+    ok, msg = lint_issue(args.cwd, issue_num=args.issue, file_path=args.file, repo=args.repo, strict=strict)
+    if as_json:
+        print(json.dumps({"passed": ok, "issue": args.issue, "message": msg}, indent=2))
+    else:
+        (sys.stdout if ok else sys.stderr).write(msg + "\n")
     return 0 if ok else 1
+
+
+def _run_lint_batch(
+    args: argparse.Namespace, *, issues_spec: str | None, all_ready: bool, strict: bool, as_json: bool
+) -> int:
+    import json
+
+    try:
+        nums = parse_issue_spec(issues_spec) if issues_spec else None
+        ok, payload = lint_issues_batch(args.cwd, issue_nums=nums, all_ready=all_ready, repo=args.repo, strict=strict)
+    except Exception as exc:
+        if as_json:
+            print(json.dumps({"passed": False, "error": str(exc)}, indent=2))
+        else:
+            sys.stderr.write(f"ERROR: {exc}\n")
+        return 1
+    if as_json:
+        print(json.dumps(payload, indent=2))
+    else:
+        _print_lint_batch_text(payload)
+    return 0 if ok else 1
+
+
+def _print_lint_batch_text(payload: dict[str, Any]) -> None:
+    results = payload.get("results", [])
+    if not results:
+        print("No matching issues to lint.")
+    for entry in results if isinstance(results, list) else []:
+        if isinstance(entry, dict):
+            stream = sys.stdout if entry.get("passed") else sys.stderr
+            stream.write(f"[#{entry.get('issue')}] {entry.get('message')}\n")
+    cycle_errors = payload.get("cycle_errors", [])
+    for err in cycle_errors if isinstance(cycle_errors, list) else []:
+        sys.stderr.write(f"ERROR: {err}\n")
 
 
 def _run_audit_skills(args: argparse.Namespace) -> int:
     import json
 
-    ok, report = audit_skills(args.cwd, limit=args.limit, check_promotion=args.check_promotion)
+    ok, report = audit_skills(
+        args.cwd,
+        limit=args.limit,
+        check_promotion=args.check_promotion,
+        strict=getattr(args, "strict", False),
+    )
     if args.as_json:
         print(json.dumps(report, indent=2))
     elif not report.get("opted_in", True):
@@ -260,9 +325,20 @@ def _run_audit_skills(args: argparse.Namespace) -> int:
 
 
 def _run_init_skills(args: argparse.Namespace) -> int:
-    ok, msg = init_required_skills(args.cwd, force=args.force)
+    ok, msg = init_required_skills(args.cwd, force=args.force, auto=getattr(args, "auto", False))
     (sys.stdout if ok else sys.stderr).write(msg + "\n")
     return 0 if ok else 1
+
+
+def _run_discover_skills(args: argparse.Namespace) -> int:
+    import json
+
+    catalog = discover_skills(args.cwd, link_missing=args.link_missing)
+    if args.as_json:
+        print(json.dumps(catalog, indent=2))
+    else:
+        print(format_discovery_report(catalog))
+    return 0
 
 
 def _run_validate_plugin(args: argparse.Namespace) -> int:
@@ -294,6 +370,7 @@ def main() -> None:
         "lint-issue": lambda: _run_lint_issue(args),
         "audit-skills": lambda: _run_audit_skills(args),
         "init-skills": lambda: _run_init_skills(args),
+        "discover-skills": lambda: _run_discover_skills(args),
         "hook-pre-tool": lambda: (handle_pre_tool_hook(), 0)[1],
         "hook-post-tool": lambda: (handle_post_tool_hook(), 0)[1],
         "hook-stop": lambda: (handle_stop_hook_cli(), 0)[1],
