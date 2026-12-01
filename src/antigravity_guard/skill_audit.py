@@ -8,6 +8,7 @@ import subprocess
 from pathlib import Path
 from typing import Any
 
+from antigravity_guard.skill_discovery import discover_skills
 from antigravity_guard.skill_receipts import (
     _clean_env,
     _normalize_skill_name,
@@ -93,7 +94,92 @@ def format_audit_report(report: dict[str, Any]) -> str:
             f"{entry['validated_commits']}/{entry['matching_commits']} ({entry['adoption_rate_pct']}%), "
             f"overrides={entry['manual_overrides']}, tight_glob={entry['tight_glob']}"
         )
+    drift = report.get("drift", {})
+    for key, label in (
+        ("missing_skills", "Missing skills"),
+        ("unlinked_skills", "Unlinked skills"),
+        ("missing_transitive_deps", "Missing transitive deps"),
+        ("dead_globs", "Dead globs (0 tracked files)"),
+        ("uncovered_groups", "Uncovered file groups"),
+    ):
+        vals = drift.get(key) or []
+        if vals:
+            lines.append(f"  ! {label}: {', '.join(vals)}")
     return "\n".join(lines)
+
+
+def _git_tracked_files(repo_root: Path) -> list[str]:
+    """Returns repository-relative tracked file paths via `git ls-files`."""
+    res = subprocess.run(
+        ["git", "-C", str(repo_root), "ls-files"],
+        capture_output=True,
+        text=True,
+        timeout=15,
+        check=False,
+        env=_clean_env(),
+    )
+    if res.returncode != 0:
+        return []
+    return [line.strip() for line in res.stdout.splitlines() if line.strip()]
+
+
+def _compute_drift(
+    rules: list[dict[str, Any]],
+    tracked_files: list[str],
+    catalog: dict[str, Any],
+) -> dict[str, list[str]]:
+    """Detects missing/unlinked skills, missing transitive deps, dead globs, and uncovered groups."""
+    skill_map = {_normalize_skill_name(s["id"]): s for s in catalog.get("skills", [])}
+    configured_raw = [str(s).strip() for r in rules for s in r.get("required_skills", []) if str(s).strip()]
+    configured_norm = {_normalize_skill_name(s): s for s in configured_raw}
+    missing, unlinked, missing_deps = _check_skill_availability(configured_norm, skill_map)
+    dead_globs = [
+        str(r.get("pattern", ""))
+        for r in rules
+        if tracked_files and not any(_pattern_matches(f, str(r.get("pattern", ""))) for f in tracked_files)
+    ]
+    uncovered = _find_uncovered_groups(rules, tracked_files)
+    return {
+        "missing_skills": sorted(missing),
+        "unlinked_skills": sorted(unlinked),
+        "missing_transitive_deps": sorted(missing_deps),
+        "dead_globs": sorted(dead_globs),
+        "uncovered_groups": sorted(uncovered),
+    }
+
+
+def _check_skill_availability(
+    configured: dict[str, str], skill_map: dict[str, dict[str, Any]]
+) -> tuple[set[str], set[str], set[str]]:
+    if not skill_map:
+        return set(), set(), set()
+    missing: set[str] = set()
+    unlinked: set[str] = set()
+    missing_deps: set[str] = set()
+    for norm_sid, raw_sid in configured.items():
+        entry = skill_map.get(norm_sid)
+        if entry is None or entry["status"] == "broken_symlink":
+            missing.add(raw_sid)
+            continue
+        if entry["status"] == "unlinked":
+            unlinked.add(entry["id"])
+        for dep in entry.get("transitive_dependencies", []):
+            if _normalize_skill_name(dep) not in configured:
+                missing_deps.add(dep)
+    return missing, unlinked, missing_deps
+
+
+def _find_uncovered_groups(rules: list[dict[str, Any]], tracked_files: list[str]) -> list[str]:
+    if not tracked_files:
+        return []
+    patterns = [str(r.get("pattern", "")) for r in rules if r.get("pattern")]
+    uncovered_files = [f for f in tracked_files if not any(_pattern_matches(f, p) for p in patterns)]
+    groups: set[str] = set()
+    for path in uncovered_files:
+        suffix = Path(path).suffix.lower()
+        if suffix in {".py", ".ts", ".tsx", ".js", ".go", ".rs", ".md"}:
+            groups.add(f"*{suffix}")
+    return sorted(groups)
 
 
 def audit_skills(
@@ -101,38 +187,53 @@ def audit_skills(
     *,
     limit: int = 30,
     check_promotion: bool = False,
+    strict: bool = False,
+    home: Path | None = None,
 ) -> tuple[bool, dict[str, Any]]:
-    """Audits `.github/required-skills.json` adoption across recent git commits."""
+    """Audits `.github/required-skills.json` adoption across recent git commits and skill drift."""
     if limit < 1:
         return False, {
             "opted_in": True,
             "limit": limit,
             "commits_analyzed": 0,
             "rules": [],
+            "drift": {},
             "errors": ["--limit must be >= 1."],
         }
     repo_root = _resolve_repo_root(cwd)
     config_file = repo_root / ".github" / "required-skills.json"
     if not config_file.is_file():
-        return True, {"opted_in": False, "limit": limit, "commits_analyzed": 0, "rules": [], "errors": []}
+        return True, {"opted_in": False, "limit": limit, "commits_analyzed": 0, "rules": [], "drift": {}, "errors": []}
 
     config_errors = validate_required_skills_config(repo_root)
     if config_errors:
-        return False, {"opted_in": True, "limit": limit, "commits_analyzed": 0, "rules": [], "errors": config_errors}
+        return False, {
+            "opted_in": True,
+            "limit": limit,
+            "commits_analyzed": 0,
+            "rules": [],
+            "drift": {},
+            "errors": config_errors,
+        }
 
     rules = json.loads(config_file.read_text(encoding="utf-8")).get("rules", [])
     commits = _parse_recent_commits(repo_root, limit)
     results = [_evaluate_rule(rule, commits) for rule in rules]
+    catalog = discover_skills(repo_root, home=home)
+    drift = _compute_drift(rules, _git_tracked_files(repo_root), catalog)
 
-    passed = True
+    passed = not drift["missing_skills"]
     if check_promotion:
-        passed = all(r["gate_healthy"] for r in results)
+        passed = passed and all(r["gate_healthy"] for r in results)
+    if strict:
+        passed = passed and not any(drift[k] for k in ("unlinked_skills", "missing_transitive_deps", "dead_globs"))
 
     return passed, {
         "opted_in": True,
         "limit": limit,
         "commits_analyzed": len(commits),
         "rules": results,
+        "drift": drift,
         "errors": [],
     }
 
@@ -144,13 +245,62 @@ _DEFAULT_REQUIRED_SKILLS: dict[str, Any] = {
     ]
 }
 
+_AUTO_STACK_RULES: tuple[tuple[str, tuple[str, ...], str], ...] = (
+    ("src/**/*.py", ("ce-code-review", "ce-simplify-code"), "gate"),
+    ("tests/**/*.py", ("tdd",), "advisory"),
+    (".github/workflows/*.{yml,yaml}", ("local-action-verification",), "advisory"),
+    ("plugin/**", ("agy-customizations", "plugin", "write-a-skill"), "advisory"),
+    ("*.md", ("ce-doc-review", "writing-for-agents"), "advisory"),
+)
 
-def init_required_skills(cwd: str | Path | None = None, *, force: bool = False) -> tuple[bool, str]:
-    """Creates a starter `.github/required-skills.json` configuration in `cwd`."""
+
+def _build_auto_rules(tracked_files: list[str], catalog: dict[str, Any]) -> dict[str, Any]:
+    """Builds tailored `.github/required-skills.json` rules from tracked files and discovered skills."""
+    skill_map = {_normalize_skill_name(s["id"]): s for s in catalog.get("skills", [])}
+    rules: list[dict[str, Any]] = []
+    for pattern, candidates, enforcement in _AUTO_STACK_RULES:
+        if tracked_files and not any(_pattern_matches(f, pattern) for f in tracked_files):
+            continue
+        chosen = _resolve_candidate_skills(candidates, skill_map)
+        rules.append({"pattern": pattern, "required_skills": chosen, "enforcement": enforcement})
+    return {"rules": rules} if rules else _DEFAULT_REQUIRED_SKILLS
+
+
+def _resolve_candidate_skills(candidates: tuple[str, ...], skill_map: dict[str, dict[str, Any]]) -> list[str]:
+    if not skill_map:
+        return list(candidates)
+    available = [
+        skill_map[_normalize_skill_name(s)]["id"]
+        for s in candidates
+        if _normalize_skill_name(s) in skill_map and skill_map[_normalize_skill_name(s)]["status"] != "broken_symlink"
+    ]
+    if not available:
+        return list(candidates)
+    expanded: list[str] = list(available)
+    for sid in available:
+        for dep in skill_map[_normalize_skill_name(sid)].get("transitive_dependencies", []):
+            if _normalize_skill_name(dep) in skill_map and dep not in expanded:
+                expanded.append(dep)
+    return expanded
+
+
+def init_required_skills(
+    cwd: str | Path | None = None,
+    *,
+    force: bool = False,
+    auto: bool = False,
+    home: Path | None = None,
+) -> tuple[bool, str]:
+    """Creates a starter or repo-tailored (`--auto`) `.github/required-skills.json` in `cwd`."""
     repo_root = _resolve_repo_root(cwd)
     target = repo_root / ".github" / "required-skills.json"
     if target.exists() and not force:
         return False, f"{target} already exists (pass --force to overwrite)."
+    payload = (
+        _build_auto_rules(_git_tracked_files(repo_root), discover_skills(repo_root, home=home))
+        if auto
+        else _DEFAULT_REQUIRED_SKILLS
+    )
     target.parent.mkdir(parents=True, exist_ok=True)
-    target.write_text(json.dumps(_DEFAULT_REQUIRED_SKILLS, indent=2) + "\n", encoding="utf-8")
+    target.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
     return True, f"Created {target}."

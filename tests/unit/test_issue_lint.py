@@ -92,3 +92,188 @@ def test_lint_issue_cli_fetches_via_gh_and_exits_one_on_failure(tmp_path: Path) 
     with patch("subprocess.run", return_value=MagicMock(returncode=0, stdout=json.dumps(gh_payload), stderr="")):
         ok, msg = issue_lint.lint_issue(tmp_path, issue_num=14)
     assert ok, msg
+
+
+def test_lint_issue_skill_ac_parity_and_hitl_strictness(tmp_path: Path) -> None:
+    """Enforces `### Skill Review Criteria` parity in ACs and HITL-vs-ready-for-agent checks (#24)."""
+    _write_required_skills(tmp_path)
+    missing_ac = (
+        "## Blast Radius (infigraph)\nChecked.\n\n"
+        "### Skill Review Criteria\n- `codebase-design`, `tdd`\n\n"
+        "## Acceptance Criteria\n- [ ] `tdd` done.\n- [ ] Documentation: N/A — no doc changes.\n"
+    )
+    ok, msg = issue_lint.lint_issue_body(missing_ac, tmp_path)
+    assert not ok
+    assert "codebase-design" in msg
+
+    hitl_body = (
+        "## Blast Radius (infigraph)\nChecked.\n\n"
+        "Requires manual human curation and private Google Drive upload.\n\n"
+        "## Acceptance Criteria\n- [ ] Documentation: N/A — no doc changes.\n"
+    )
+    ok_warn, msg_warn = issue_lint.lint_issue_body(hitl_body, tmp_path, labels=["ready-for-agent"], strict=False)
+    assert ok_warn
+    assert "Warning:" in msg_warn
+
+    ok_strict, msg_strict = issue_lint.lint_issue_body(hitl_body, tmp_path, labels=["ready-for-agent"], strict=True)
+    assert not ok_strict
+    assert "HITL" in msg_strict
+
+    ok_override, msg_override = issue_lint.lint_issue_body(
+        hitl_body + "\n<!-- lint-issue: allow-hitl -->\n", tmp_path, labels=["ready-for-agent"], strict=True
+    )
+    assert ok_override, msg_override
+
+
+def test_lint_issue_blocked_by_dag_and_batch_mode(tmp_path: Path) -> None:
+    """Validates blocked_by consistency, cycle detection, and parallel batch linting (#24, #25)."""
+    _write_required_skills(tmp_path)
+    assert issue_lint.parse_issue_spec("10, 12..14") == [10, 12, 13, 14]
+
+    issue_10 = {
+        "title": "Issue 10",
+        "body": "## Blocked by\n- #11\n## Blast Radius\ninfigraph\n## Acceptance Criteria\n- [ ] Documentation: N/A — no doc changes.\n",
+        "labels": [{"name": "ready-for-agent"}],
+    }
+    issue_11 = {
+        "title": "Issue 11",
+        "body": "## Blocked by\n- #10\n## Blast Radius\ninfigraph\n## Acceptance Criteria\n- [ ] Documentation: N/A — no doc changes.\n",
+        "labels": [{"name": "ready-for-agent"}],
+    }
+
+    def _fake_run(cmd: list[str], **_kwargs: object) -> MagicMock:
+        joined = " ".join(cmd)
+        if "issue view 10" in joined:
+            return MagicMock(returncode=0, stdout=json.dumps(issue_10), stderr="")
+        if "issue view 11" in joined:
+            return MagicMock(returncode=0, stdout=json.dumps(issue_11), stderr="")
+        if "issues/10/dependencies/blocked_by" in joined:
+            return MagicMock(returncode=0, stdout=json.dumps([{"number": 11}]), stderr="")
+        if "issues/11/dependencies/blocked_by" in joined:
+            return MagicMock(returncode=0, stdout=json.dumps([{"number": 10}]), stderr="")
+        if "issue list" in joined:
+            return MagicMock(returncode=0, stdout=json.dumps([]), stderr="")
+        return MagicMock(returncode=1, stdout="", stderr="not found")
+
+    with (
+        patch("antigravity_guard.issue_lint.subprocess.run", side_effect=_fake_run),
+        patch("antigravity_guard.issue_lint.get_repo_owner_and_name", return_value=("o", "r")),
+    ):
+        # Batch with cycle 10 <-> 11 fails closed and stays ordered
+        ok_batch, batch = issue_lint.lint_issues_batch(tmp_path, issue_nums=[11, 10])
+        assert not ok_batch
+        assert [r["issue"] for r in batch["results"]] == [10, 11]
+        assert batch["cycle_errors"]
+
+        # Partial failure (404 on #99) fails closed while returning #10
+        ok_partial, partial = issue_lint.lint_issues_batch(tmp_path, issue_nums=[10, 99])
+        assert not ok_partial
+        assert [r["issue"] for r in partial["results"]] == [10, 99]
+        assert partial["results"][1]["passed"] is False
+
+        # --all-ready with 0 matches exits cleanly (ok=True)
+        ok_empty, empty = issue_lint.lint_issues_batch(tmp_path, all_ready=True)
+        assert ok_empty
+        assert empty["results"] == []
+
+        # Single issue cycle detection via bounded BFS
+        ok_single, msg_single = issue_lint.lint_issue(tmp_path, issue_num=10)
+        assert not ok_single
+        assert "cycle" in msg_single.lower()
+
+        # In-process CLI coverage for --issues, --json, invalid spec, and --all-ready
+        import argparse
+
+        from antigravity_guard import cli
+
+        assert (
+            cli._run_lint_issue(
+                argparse.Namespace(
+                    cwd=tmp_path,
+                    issue=None,
+                    issues="10,11",
+                    all_ready=False,
+                    file=None,
+                    repo=None,
+                    strict=False,
+                    as_json=True,
+                )
+            )
+            == 1
+        )
+        assert (
+            cli._run_lint_issue(
+                argparse.Namespace(
+                    cwd=tmp_path,
+                    issue=None,
+                    issues="bad..spec",
+                    all_ready=False,
+                    file=None,
+                    repo=None,
+                    strict=False,
+                    as_json=False,
+                )
+            )
+            == 1
+        )
+        assert (
+            cli._run_lint_issue(
+                argparse.Namespace(
+                    cwd=tmp_path,
+                    issue=None,
+                    issues=None,
+                    all_ready=True,
+                    file=None,
+                    repo=None,
+                    strict=False,
+                    as_json=False,
+                )
+            )
+            == 0
+        )
+        assert (
+            cli._run_lint_issue(
+                argparse.Namespace(
+                    cwd=tmp_path,
+                    issue=10,
+                    issues=None,
+                    all_ready=False,
+                    file=None,
+                    repo=None,
+                    strict=False,
+                    as_json=True,
+                )
+            )
+            == 1
+        )
+
+
+def test_lint_issue_blocked_by_mismatch_and_all_ready_list(tmp_path: Path) -> None:
+    """Detects markdown vs GitHub blocked_by mismatches and lists ready issues (#24, #25)."""
+    _write_required_skills(tmp_path)
+    issue_20 = {
+        "title": "Issue 20",
+        "body": "## Blocked by\n- #21\n## Blast Radius\ninfigraph\n## Acceptance Criteria\n- [ ] Documentation: N/A — no doc changes.\n",
+        "labels": [{"name": "ready-for-agent"}],
+    }
+
+    def _fake_run(cmd: list[str], **_kwargs: object) -> MagicMock:
+        joined = " ".join(cmd)
+        if "issue view 20" in joined:
+            return MagicMock(returncode=0, stdout=json.dumps(issue_20), stderr="")
+        if "issues/20/dependencies/blocked_by" in joined:
+            return MagicMock(returncode=0, stdout=json.dumps([{"number": 22}]), stderr="")
+        if "issue list" in joined:
+            return MagicMock(
+                returncode=0,
+                stdout=json.dumps([{"number": 20, "labels": [{"name": "ready-for-agent"}]}]),
+                stderr="",
+            )
+        return MagicMock(returncode=0, stdout="[]", stderr="")
+
+    with patch("antigravity_guard.issue_lint.subprocess.run", side_effect=_fake_run):
+        ok, msg = issue_lint.lint_issue(tmp_path, issue_num=20, repo="o/r")
+        assert not ok
+        assert "missing from `## Blocked by`" in msg
+        assert "missing from GitHub blocked_by" in msg
+        assert issue_lint._fetch_all_ready_issue_numbers(tmp_path, "o/r") == [20]

@@ -5,9 +5,12 @@ from __future__ import annotations
 import json
 import re
 import subprocess
+from collections import deque
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
 
+from antigravity_guard.github import get_repo_owner_and_name
 from antigravity_guard.skill_receipts import (
     _clean_env,
     _pattern_matches,
@@ -26,6 +29,26 @@ _DOC_CRITERION_RE = re.compile(
     r"\b(?:documentation|coding_standards\.md|glossary\.md|readme\.md|docs/|adr|n/a\s*[—\-–:]\s*no\s+doc|no\s+doc(?:umentation)?\s+changes)\b",
     re.IGNORECASE,
 )
+_BLOCKED_BY_SECTION_RE = re.compile(
+    r"(?im)^#{2,3}\s+blocked\s+by\b.*?(?=^#{1,3}\s+|\Z)",
+    re.DOTALL,
+)
+_ISSUE_REF_RE = re.compile(r"(?:#|/issues/)(\d+)\b")
+_SKILL_CRITERIA_SEC_RE = re.compile(
+    r"(?im)^#{2,3}\s+skill\s+review\s+criteria\b(.*?)(?=^#{1,3}\s+|\Z)",
+    re.DOTALL,
+)
+_AC_SEC_RE = re.compile(
+    r"(?im)^#{2,3}\s+acceptance\s+criteria\b(.*?)(?=^#{1,2}\s+|\Z)",
+    re.DOTALL,
+)
+_SKILL_TOKEN_RE = re.compile(r"`([a-zA-Z0-9][a-zA-Z0-9_-]{1,63})`")
+_HITL_INDICATOR_RE = re.compile(
+    r"\b(?:manual\s+(?:human\s+)?curation|human\s+(?:curation|approval|upload|testing\s+only)"
+    r"|private\s+google\s+drive|live\s+paid[- ]tier\s+approval|requires\s+human)\b",
+    re.IGNORECASE,
+)
+_HITL_OVERRIDE_RE = re.compile(r"<!--\s*lint-issue:\s*allow-hitl\s*-->", re.IGNORECASE)
 
 
 def _normalize_skill(name: str) -> str:
@@ -59,14 +82,66 @@ def _matching_required_skills(repo_root: Path, paths: list[str]) -> list[str]:
     matched: set[str] = set()
     for rule in rules if isinstance(rules, list) else []:
         pattern = str(rule.get("pattern") or "")
-        if not pattern:
-            continue
-        if any(_pattern_matches(p, pattern) for p in paths):
+        if pattern and any(_pattern_matches(p, pattern) for p in paths):
             for skill in rule.get("required_skills", []):
                 name = str(skill).strip()
                 if name:
                     matched.add(name)
     return sorted(matched)
+
+
+def _extract_markdown_blocked_by(body: str) -> set[int]:
+    """Extracts issue numbers referenced under a `## Blocked by` heading."""
+    match = _BLOCKED_BY_SECTION_RE.search(body)
+    if not match:
+        return set()
+    return {int(n) for n in _ISSUE_REF_RE.findall(match.group(0))}
+
+
+def _extract_skill_review_criteria(body: str) -> list[str]:
+    """Extracts skill names listed under `### Skill Review Criteria`."""
+    match = _SKILL_CRITERIA_SEC_RE.search(body)
+    if not match:
+        return []
+    skills: list[str] = []
+    for tok in _SKILL_TOKEN_RE.findall(match.group(1)):
+        if tok not in skills:
+            skills.append(tok)
+    return skills
+
+
+def _check_skill_ac_parity(body: str) -> list[str]:
+    """Ensures every skill in `### Skill Review Criteria` appears in `## Acceptance criteria`."""
+    listed = _extract_skill_review_criteria(body)
+    if not listed:
+        return []
+    ac_match = _AC_SEC_RE.search(body)
+    if not ac_match:
+        return [f"Skill Review Criteria listed ({', '.join(listed)}) but `## Acceptance Criteria` section is missing."]
+    ac_lower = ac_match.group(1).lower()
+    missing = [s for s in listed if not _skill_mentioned_in_body(s, ac_lower)]
+    if missing:
+        return [f"Skill(s) in `### Skill Review Criteria` missing from `## Acceptance Criteria`: {', '.join(missing)}."]
+    return []
+
+
+def _check_hitl_mismatch(body: str, labels: list[str], *, strict: bool) -> tuple[list[str], list[str]]:
+    """Checks for HITL prerequisites on `ready-for-agent` issues."""
+    lower_labels = {lbl.strip().lower() for lbl in labels}
+    if "ready-for-agent" not in lower_labels or _HITL_OVERRIDE_RE.search(body):
+        return [], []
+    if not _HITL_INDICATOR_RE.search(body):
+        return [], []
+    msg = (
+        "Issue is labeled `ready-for-agent` but contains HITL prerequisites "
+        "(relabel `ready-for-human` or add `<!-- lint-issue: allow-hitl -->`)."
+    )
+    return ([msg], []) if strict else ([], [msg])
+
+
+def _skill_mentioned_in_body(skill: str, body_lower: str) -> bool:
+    norm = _normalize_skill(skill)
+    return skill.lower() in body_lower or norm in body_lower.replace("-", "_")
 
 
 def _fetch_issue_via_gh(issue_num: int, repo_root: Path, repo: str | None) -> dict[str, Any]:
@@ -91,13 +166,103 @@ def _fetch_issue_via_gh(issue_num: int, repo_root: Path, repo: str | None) -> di
     return data
 
 
-def _skill_mentioned_in_body(skill: str, body_lower: str) -> bool:
-    norm = _normalize_skill(skill)
-    return skill.lower() in body_lower or norm in body_lower.replace("-", "_")
+def _fetch_blocked_by_via_gh(issue_num: int, repo_root: Path, repo_slug: str | None) -> set[int] | None:
+    """Fetches native GitHub `blocked_by` issue numbers via `gh api`, returning None if unavailable."""
+    if not repo_slug:
+        return None
+    res = subprocess.run(
+        ["gh", "api", f"repos/{repo_slug}/issues/{issue_num}/dependencies/blocked_by"],
+        cwd=str(repo_root),
+        capture_output=True,
+        text=True,
+        timeout=15,
+        check=False,
+        env=_clean_env(),
+    )
+    if res.returncode != 0:
+        return None
+    try:
+        items = json.loads(res.stdout)
+    except json.JSONDecodeError:
+        return None
+    if not isinstance(items, list):
+        return None
+    return {int(item["number"]) for item in items if isinstance(item, dict) and "number" in item}
 
 
-def lint_issue_body(body: str, repo_root: Path) -> tuple[bool, str]:
-    """Validates blast-radius, required-skill, and documentation acceptance criteria for an issue."""
+def _detect_single_cycle(start_num: int, direct_blockers: set[int], repo_root: Path, repo_slug: str | None) -> bool:
+    """Bounded BFS (`depth <= 10`) to detect a `blocked_by` cycle back to `start_num`."""
+    if not direct_blockers or not repo_slug:
+        return False
+    visited: set[int] = set()
+    queue: deque[tuple[int, int]] = deque((b, 1) for b in direct_blockers)
+    while queue:
+        curr, depth = queue.popleft()
+        if curr == start_num:
+            return True
+        if curr in visited or depth >= 10:
+            continue
+        visited.add(curr)
+        upstream = _fetch_blocked_by_via_gh(curr, repo_root, repo_slug) or set()
+        for nxt in upstream:
+            queue.append((nxt, depth + 1))
+    return False
+
+
+def _detect_batch_cycles(graph: dict[int, set[int]]) -> list[str]:
+    """Detects cycles in a batch `blocked_by` subgraph using 3-color DFS."""
+    state: dict[int, int] = {}  # 0=unvisited, 1=visiting, 2=done
+    cycles: list[str] = []
+
+    def _dfs(node: int) -> None:
+        state[node] = 1
+        for nxt in sorted(graph.get(node, set())):
+            if state.get(nxt, 0) == 1:
+                cycles.append(f"Dependency cycle detected involving #{node} -> #{nxt}.")
+            elif state.get(nxt, 0) == 0 and nxt in graph:
+                _dfs(nxt)
+        state[node] = 2
+
+    for n in sorted(graph):
+        if state.get(n, 0) == 0:
+            _dfs(n)
+    return cycles
+
+
+def _check_blocked_by_consistency(
+    issue_num: int,
+    body: str,
+    native_blockers: set[int] | None,
+    repo_root: Path,
+    repo_slug: str | None,
+    *,
+    check_single_cycle: bool = True,
+) -> list[str]:
+    """Cross-checks `## Blocked by` markdown links against native `blocked_by` edges."""
+    if native_blockers is None:
+        return []
+    errors: list[str] = []
+    md_blockers = _extract_markdown_blocked_by(body)
+    if md_blockers != native_blockers:
+        missing_in_md = sorted(native_blockers - md_blockers)
+        missing_in_gh = sorted(md_blockers - native_blockers)
+        if missing_in_md:
+            errors.append(f"GitHub blocked_by {missing_in_md} missing from `## Blocked by` section.")
+        if missing_in_gh:
+            errors.append(f"`## Blocked by` references {missing_in_gh} missing from GitHub blocked_by edges.")
+    if check_single_cycle and _detect_single_cycle(issue_num, native_blockers, repo_root, repo_slug):
+        errors.append(f"Dependency cycle detected in `blocked_by` chain for #{issue_num}.")
+    return errors
+
+
+def lint_issue_body(
+    body: str,
+    repo_root: Path,
+    *,
+    labels: list[str] | None = None,
+    strict: bool = False,
+) -> tuple[bool, str]:
+    """Validates blast-radius, required-skill, doc ACs, skill-AC parity, and HITL alignment."""
     has_skills_cfg = (repo_root / ".github" / "required-skills.json").is_file()
     has_infigraph = (repo_root / ".infigraph").is_dir()
     if not has_skills_cfg and not has_infigraph:
@@ -114,14 +279,144 @@ def lint_issue_body(body: str, repo_root: Path) -> tuple[bool, str]:
     if missing_skills:
         errors.append(f"Missing acceptance criteria for matching required skill(s): {', '.join(missing_skills)}.")
 
+    errors.extend(_check_skill_ac_parity(body))
     if not _DOC_CRITERION_RE.search(body):
         errors.append(
             "Missing documentation acceptance criterion (e.g. `CODING_STANDARDS.md`, `GLOSSARY.md`, `docs/`, `README.md`, or `N/A — no doc changes`)."
         )
 
+    hitl_errs, hitl_warns = _check_hitl_mismatch(body, labels or [], strict=strict)
+    errors.extend(hitl_errs)
+
     if errors:
         return False, "Pre-ready-for-agent lint failed:\n" + "\n".join(f"  - {e}" for e in errors)
-    return True, f"Issue satisfies Pre-ready-for-agent governance gate (matched skills: {matched_skills or ['none']})."
+    msg = f"Issue satisfies Pre-ready-for-agent governance gate (matched skills: {matched_skills or ['none']})."
+    if hitl_warns:
+        msg += "\n" + "\n".join(f"Warning: {w}" for w in hitl_warns)
+    return True, msg
+
+
+def _lint_single_remote_issue(
+    issue_num: int,
+    repo_root: Path,
+    repo: str | None,
+    repo_slug: str | None,
+    *,
+    strict: bool,
+    check_single_cycle: bool,
+) -> dict[str, Any]:
+    """Fetches and lints one remote GitHub issue, returning a structured result dict."""
+    try:
+        data = _fetch_issue_via_gh(issue_num, repo_root, repo)
+    except Exception as exc:
+        return {"issue": issue_num, "passed": False, "message": str(exc), "blockers": set()}
+
+    body = f"{data.get('title', '')}\n\n{data.get('body', '')}"
+    labels = [str(lbl.get("name", "")) for lbl in data.get("labels", []) if isinstance(lbl, dict)]
+    ok, msg = lint_issue_body(body, repo_root, labels=labels, strict=strict)
+    native_blockers = _fetch_blocked_by_via_gh(issue_num, repo_root, repo_slug)
+    dag_errors = _check_blocked_by_consistency(
+        issue_num,
+        body,
+        native_blockers,
+        repo_root,
+        repo_slug,
+        check_single_cycle=check_single_cycle,
+    )
+    if dag_errors:
+        ok = False
+        prefix = "Pre-ready-for-agent lint failed:\n" if not msg.startswith("Pre-ready-for-agent") else msg + "\n"
+        msg = prefix + "\n".join(f"  - {e}" for e in dag_errors)
+    return {"issue": issue_num, "passed": ok, "message": msg, "blockers": native_blockers or set()}
+
+
+def parse_issue_spec(spec: str) -> list[int]:
+    """Parses comma-separated issue numbers and inclusive ranges (e.g. `10,12..14`)."""
+    nums: set[int] = set()
+    for part in spec.split(","):
+        token = part.strip()
+        if not token:
+            continue
+        if ".." in token:
+            bounds = token.split("..", 1)
+            start, end = int(bounds[0]), int(bounds[1])
+            if start < 1 or end < start:
+                raise ValueError(f"Invalid issue range: {token}")
+            nums.update(range(start, end + 1))
+        else:
+            val = int(token)
+            if val < 1:
+                raise ValueError(f"Invalid issue number: {token}")
+            nums.add(val)
+    if not nums:
+        raise ValueError("No valid issue numbers provided.")
+    return sorted(nums)
+
+
+def _fetch_all_ready_issue_numbers(repo_root: Path, repo: str | None) -> list[int]:
+    """Lists open issues labeled `ready-for-agent` or `ready-for-human`."""
+    cmd = ["gh", "issue", "list", "--state", "open", "--json", "number,labels", "--limit", "200"]
+    if repo:
+        cmd.extend(["-R", repo])
+    res = subprocess.run(
+        cmd, cwd=str(repo_root), capture_output=True, text=True, timeout=15, check=False, env=_clean_env()
+    )
+    if res.returncode != 0:
+        raise RuntimeError(res.stderr.strip() or f"gh issue list failed with exit {res.returncode}")
+    items = json.loads(res.stdout)
+    ready_labels = {"ready-for-agent", "ready-for-human"}
+    numbers: list[int] = []
+    for item in items if isinstance(items, list) else []:
+        lbls = {str(lbl.get("name", "")).lower() for lbl in item.get("labels", []) if isinstance(lbl, dict)}
+        if lbls & ready_labels and "number" in item:
+            numbers.append(int(item["number"]))
+    return sorted(set(numbers))
+
+
+def _resolve_repo_slug(repo: str | None) -> str | None:
+    if repo:
+        return repo
+    try:
+        owner, name = get_repo_owner_and_name()
+        return f"{owner}/{name}" if owner and name else None
+    except Exception:
+        return None
+
+
+def lint_issues_batch(
+    cwd: str | Path | None = None,
+    *,
+    issue_nums: list[int] | None = None,
+    all_ready: bool = False,
+    repo: str | None = None,
+    strict: bool = False,
+) -> tuple[bool, dict[str, Any]]:
+    """Lints a batch of GitHub issues concurrently using `ThreadPoolExecutor(max_workers=5)`."""
+    repo_root = _resolve_repo_root(cwd)
+    repo_slug = _resolve_repo_slug(repo)
+    targets = _fetch_all_ready_issue_numbers(repo_root, repo) if all_ready else sorted(set(issue_nums or []))
+    if not targets:
+        return True, {"passed": True, "results": [], "cycle_errors": []}
+
+    with ThreadPoolExecutor(max_workers=5) as pool:
+        futures = [
+            pool.submit(
+                _lint_single_remote_issue,
+                num,
+                repo_root,
+                repo,
+                repo_slug,
+                strict=strict,
+                check_single_cycle=False,
+            )
+            for num in targets
+        ]
+        results = sorted((f.result() for f in futures), key=lambda r: r["issue"])
+
+    graph = {r["issue"]: r.pop("blockers") for r in results}
+    cycle_errors = _detect_batch_cycles(graph)
+    passed = all(r["passed"] for r in results) and not cycle_errors
+    return passed, {"passed": passed, "results": results, "cycle_errors": cycle_errors}
 
 
 def lint_issue(
@@ -130,6 +425,7 @@ def lint_issue(
     issue_num: int | None = None,
     file_path: str | Path | None = None,
     repo: str | None = None,
+    strict: bool = False,
 ) -> tuple[bool, str]:
     """Lints a GitHub issue (`--issue`) or local markdown file (`--file`) against governance rules."""
     repo_root = _resolve_repo_root(cwd)
@@ -137,14 +433,16 @@ def lint_issue(
         target = Path(file_path)
         if not target.is_file():
             return False, f"Issue markdown file not found: {target}"
-        body = target.read_text(encoding="utf-8")
-        return lint_issue_body(body, repo_root)
+        return lint_issue_body(target.read_text(encoding="utf-8"), repo_root, strict=strict)
 
     if issue_num is None:
-        return False, "Specify either --issue <N> or --file <PATH>."
-    try:
-        data = _fetch_issue_via_gh(issue_num, repo_root, repo)
-    except Exception as exc:
-        return False, str(exc)
-    body = f"{data.get('title', '')}\n\n{data.get('body', '')}"
-    return lint_issue_body(body, repo_root)
+        return False, "Specify either --issue <N>, --issues <SPEC>, --all-ready, or --file <PATH>."
+    res = _lint_single_remote_issue(
+        issue_num,
+        repo_root,
+        repo,
+        _resolve_repo_slug(repo),
+        strict=strict,
+        check_single_cycle=True,
+    )
+    return bool(res["passed"]), str(res["message"])

@@ -22,10 +22,11 @@ antigravity-guard verify --pr <PR_NUMBER> [--post-status] [--ignore-unresolved-c
 ### 3. Verify Local Skill Receipts, Issue Completion Ledgers & Triage Readiness
 ```bash
 antigravity-guard verify-skills [--cwd PATH] [--staged-only] [--session-id UUID]
-antigravity-guard audit-skills [--cwd PATH] [--limit 30] [--check-promotion] [--json]
-antigravity-guard init-skills [--cwd PATH] [--force]
+antigravity-guard discover-skills [--cwd PATH] [--link-missing] [--json]
+antigravity-guard audit-skills [--cwd PATH] [--limit 30] [--check-promotion] [--strict] [--json]
+antigravity-guard init-skills [--cwd PATH] [--force] [--auto]
 antigravity-guard verify-issue [--cwd PATH] [--issue N] [--mode commit|strict] [--commit-msg MSG] [--transcript-path PATH] [--no-verify-transcripts]
-antigravity-guard lint-issue [--cwd PATH] (--issue N | --file PATH) [--repo owner/repo]
+antigravity-guard lint-issue [--cwd PATH] (--issue N | --issues SPEC | --all-ready | --file PATH) [--repo owner/repo] [--strict] [--json]
 ```
 
 #### Substantive Review & Findings Validation Lifecycle
