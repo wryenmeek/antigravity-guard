@@ -13,10 +13,27 @@
 ## Key Capabilities
 
 1. **Deterministic Commit Receipts**: Blocks `--no-verify` (`-n`), safely resolves `-F <msg-file>` inside `repo_root`, and injects `Antigravity-Session-ID: <uuid>` + `validated-by:` footers.
-2. **Unforgeable Skill Receipts (`PostToolUse` + `verify-skills`)**: Captures `SKILL.md` reads, canonical `scripts/invoke-skill.sh` invocations, and `invoke_subagent` calls to `.github/hooks/state/skill-receipts.jsonl` + `$PLUGIN_DATA/skill-receipts.jsonl`.
-3. **Adversarial Issue Completion Audits (`verify-issue` + `Stop`)**: Validates `.infigraph/reviews/issue_<N>_audit.json` (`VERIFIED_COMPLETE`, strict UUIDv4 + parent `transcriptPath` subagent link, 100% `VERIFIED`/`REJECTED` findings `REMEDIATED`, 100% Acceptance Criteria `IMPLEMENTED` with fresh SHA-256 hashes & AST symbol verification).
-4. **Ground-Truth SQLite Telemetry**: Reads protobuf varint turn records from `~/.gemini/antigravity/conversations/*.db` factoring Antigravity's 75% cached prompt discount ($\text{Uncached} + 0.25 \times \text{Cached} + \text{Output}$).
-5. **Fail-Closed Pre-Merge & Push Guards**: Blocks direct pushes to `main`/`master`, blocks merges from inside `.worktrees/`, and verifies 100% session provenance + resolved review threads via GraphQL pagination.
+2. **Unforgeable Skill Receipts & Discovery (`PostToolUse` + `verify-skills` + `discover-skills`)**: Captures `SKILL.md` reads, canonical `scripts/invoke-skill.sh` invocations, and `invoke_subagent` calls to `.github/hooks/state/skill-receipts.jsonl` + `$PLUGIN_DATA/skill-receipts.jsonl`; inventories multi-root skills, resolves transitive dependencies, and symlinks missing clusters.
+3. **Adversarial Issue Completion Audits & Triage Linting (`verify-issue` + `lint-issue` + `Stop`)**: Validates `.infigraph/reviews/issue_<N>_audit.json` (`VERIFIED_COMPLETE`, strict UUIDv4 + parent `transcriptPath` subagent link, 100% `VERIFIED`/`REJECTED` findings `REMEDIATED`, 100% Acceptance Criteria `IMPLEMENTED` with fresh SHA-256 hashes & AST symbol verification) and enforces pre-`ready-for-agent` readiness (DAG `blocked_by` consistency, HITL-vs-AFK checks, skill-AC parity, and bounded parallel batch linting).
+4. **Ground-Truth & Mixed-Tool Telemetry (`post` + `verify`)**: Reads protobuf varint turn records from `~/.gemini/antigravity/conversations/*.db` factoring Antigravity's 75% cached prompt discount ($\text{Uncached} + 0.25 \times \text{Cached} + \text{Output}$), and attests `Claude-Session-ID:` / `External-Session-ID:` commits in mixed-tool PRs.
+5. **Fail-Closed Pre-Merge & Push Guards**: Blocks direct pushes to `main`/`master`, blocks merges from inside `.worktrees/` (while exempting `git merge --abort`), and verifies 100% session provenance + resolved review threads via GraphQL pagination.
+
+---
+
+## End-to-End Governance Lifecycle
+
+```mermaid
+flowchart LR
+    A["1. Triage & Lint<br/>lint-issue --all-ready"] --> B["2. Code & Review<br/>PostToolUse skill receipts"]
+    B --> C["3. Audit & Commit<br/>issue_N_audit.json + Session ID"]
+    C --> D["4. PR Telemetry & CI<br/>post + verify --pr N"]
+    D --> E["5. Merge & Prune<br/>gh pr merge + prune"]
+```
+
+1. **Before `ready-for-agent`:** Run `infigraph` blast-radius checks and `antigravity-guard lint-issue` (single or batch `--issues` / `--all-ready`) so every issue carries `blocked_by` parity, AFK/HITL clarity, and explicit skill/doc ACs.
+2. **During implementation:** Formatters and code edits finish *before* the final multi-skill `invoke_subagent` review, which records fresh receipts and corroborates `.infigraph/reviews/issue_<N>_audit.json`.
+3. **At commit & push:** `PreToolUse` / `.githooks` (or `.husky/commit-msg` in Husky v9 repos) require `Antigravity-Session-ID:` (or `Claude-Session-ID:` / `External-Session-ID:`) and fresh skill receipts for `.github/required-skills.json` gates.
+4. **On PRs & merge:** `antigravity-guard post` publishes token spend + external session attestations; `antigravity-guard verify --verify-skill-receipts --verify-issue-audits` gates merge until threads, receipts, and ledgers pass. Clean historical `VERIFIED_COMPLETE` ledgers from prior closed issues are skipped automatically.
 
 ---
 
@@ -60,12 +77,12 @@ Both `@v2` and backwards-compatible `@v1` tags are maintained automatically:
 
 ```bash
 antigravity-guard post --pr <PR_NUMBER> [--repo owner/repo] [--timeout 60]
-antigravity-guard verify --pr <PR_NUMBER> [--post-status] [--ignore-unresolved-comments] [--verify-issue-audits] [--verify-skill-receipts] [--repo owner/repo]
+antigravity-guard verify --pr <PR_NUMBER> [--post-status] [--ignore-unresolved-comments] [--verify-issue-audits] [--verify-skill-receipts] [--repo owner/repo] [--timeout 60]
 antigravity-guard verify-skills [--cwd PATH] [--staged-only] [--session-id UUID]
 antigravity-guard discover-skills [--cwd PATH] [--link-missing] [--json]
 antigravity-guard audit-skills [--cwd PATH] [--limit 30] [--check-promotion] [--strict] [--json]
 antigravity-guard init-skills [--cwd PATH] [--force] [--auto]
-antigravity-guard verify-issue [--cwd PATH] [--issue N] [--mode commit|strict] [--commit-msg MSG] [--transcript-path PATH]
+antigravity-guard verify-issue [--cwd PATH] [--issue N] [--mode commit|strict] [--commit-msg MSG] [--transcript-path PATH] [--no-verify-transcripts]
 antigravity-guard lint-issue [--cwd PATH] (--issue N | --issues SPEC | --all-ready | --file PATH) [--repo owner/repo] [--strict] [--json]
 antigravity-guard prune [--cwd /path/to/repo] [--quiet]
 antigravity-guard validate-plugin [--repo-root PATH] [--strict]
@@ -75,12 +92,13 @@ antigravity-guard version
 
 ---
 
-## Setting Up `.github/required-skills.json`
+## Setting Up `.github/required-skills.json` & Skill Discovery
 
-Opt a repository into skill receipt verification and `audit-skills` governance by creating `.github/required-skills.json`:
+Opt a repository into skill receipt verification and `audit-skills` governance by generating `.github/required-skills.json` from tracked files (`git ls-files`) and your local skill catalog, or from the starter template:
 
 ```bash
-antigravity-guard init-skills --cwd /path/to/repo
+antigravity-guard discover-skills --link-missing   # Inventory 5 local roots & symlink ~/.agents/skills clusters
+antigravity-guard init-skills --auto --cwd /path/to/repo
 ```
 
 Schema:
@@ -103,7 +121,33 @@ Schema:
 ```
 
 - `enforcement: "gate"` blocks `git commit` / CI if any matched file lacks a fresh skill receipt.
-- `enforcement: "advisory"` records a mandatory review obligation without blocking commits; promote to `"gate"` once `antigravity-guard audit-skills --check-promotion` reports `PROMOTION_READY`.
+- `enforcement: "advisory"` records a mandatory review obligation without blocking commits; promote to `"gate"` once `antigravity-guard audit-skills --check-promotion` reports `PROMOTION_READY` ($\ge 80\%$ adoption across $\ge 3$ commits, `0` overrides, tight globs).
+- **Drift & Availability (`audit-skills`):** Fails closed on `missing_skills` (or malformed rules/unbounded globs) and warns on `unlinked_skills`, `missing_transitive_deps`, `dead_globs`, and `uncovered_groups` (or fails closed on `unlinked_skills`, `missing_transitive_deps`, and `dead_globs` when `--strict` is passed; `uncovered_groups` remains informational).
+
+---
+
+## Pre-`ready-for-agent` Issue Linting (`lint-issue`)
+
+In repositories with `.github/required-skills.json` or `.infigraph/`, validate issue readiness singly or in bounded parallel batches (`ThreadPoolExecutor(max_workers=5)`):
+
+```bash
+antigravity-guard lint-issue --issue 23
+antigravity-guard lint-issue --issues 23..25 --strict --json
+antigravity-guard lint-issue --all-ready
+```
+
+What `lint-issue` enforces beyond raw file-glob matching:
+- **`blocked_by` DAG consistency & cycle detection:** Cross-checks `## Blocked by` markdown links against GitHub native `blocked_by` edges, running a bounded BFS (`depth <= 10`) for single issues and a subgraph 3-color DFS in batch mode.
+- **HITL-vs-`ready-for-agent` guard:** Warns (or fails with `--strict`) when a `ready-for-agent` issue contains human-only prerequisites (manual curation, private Google Drive uploads, live paid approvals) unless relabeled `ready-for-human` or explicitly annotated with `<!-- lint-issue: allow-hitl -->`.
+- **`### Skill Review Criteria` parity:** Ensures every skill listed under `### Skill Review Criteria` also appears as an actionable check in `## Acceptance Criteria`, alongside `infigraph` blast-radius and documentation criteria.
+
+---
+
+## Mixed-Tool Telemetry & Operational Gotchas
+
+- **Mixed-Tool PRs:** Commits authored by external tools carrying `Claude-Session-ID: <id>` or `External-Session-ID: <id>` are counted toward 100% PR session provenance and summarized in an external attestation table alongside Antigravity's SQLite token breakdown.
+- **Husky v9 Repositories:** Because `npm install` resets `core.hooksPath` to `.husky/`, add the `Antigravity-Session-ID:` UUIDv4 check inside `.husky/commit-msg` instead of overwriting `core.hooksPath`.
+- **CI vs. Local Skill Verification:** In bare CI runners without local `.github/hooks/state/skill-receipts.jsonl`, `verify --verify-skill-receipts` falls back to `validated-by:` trailers on PR commits. Locally, ensure fresh receipts exist *after* your latest commit or staged edit.
 
 ---
 
