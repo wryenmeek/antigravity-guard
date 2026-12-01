@@ -1,0 +1,81 @@
+# Antigravity Guard
+
+Canonical domain language shared across Antigravity Guard documentation, policies, and issue lifecycle.
+
+## Language
+
+### Product & Scope
+
+**Antigravity Guard**:
+The governance and provenance layer for commit authorship, skill reviews, issue readiness, issue completion, and pull request token spend across repositories.
+_Avoid_: `antigravity-telemetry`, `antigravity-telemetry-guard`, `antigravity-shield`
+
+**Baseline Safety**:
+The always-on repository protections active everywhere Antigravity Guard is installed, without requiring per-repository opt-in configuration.
+_Avoid_: default gate, global config
+
+**Opted-In Repository**:
+A repository that has explicitly enabled repository-level governance capabilities such as skill verification, issue readiness linting, or issue completion audits.
+_Avoid_: managed repo, tracked repo, guarded repo
+
+### Provenance & Receipts
+
+**Commit Receipt**:
+Provenance metadata attached to a git commit identifying the authoring AI session and any skills validated prior to committing.
+_Avoid_: bare receipt, commit tag, session note
+
+**Skill Receipt**:
+Verifiable proof recorded during a session that an agent read or executed a required skill, evaluated for freshness against changed files.
+_Avoid_: bare receipt, skill log, review claim
+
+**Telemetry Receipt**:
+A verifiable summary attached to a pull request reporting billed token spend, prompt-cache efficiency, and complete commit-session coverage.
+_Avoid_: bare receipt, cost comment, spend log
+
+**External Session Attestation**:
+Provenance credit given to commits authored by non-Antigravity coding tools so mixed-tool pull requests still achieve full session accountability.
+_Avoid_: foreign commit, third-party receipt, manual override
+
+**Billed Tokens**:
+Effective token expenditure after applying the prompt-cache discount to cached input tokens, used as the canonical spend metric on pull requests.
+_Avoid_: raw tokens, total tokens
+
+### Skill Governance
+
+**Enforcement Gate**:
+A blocking skill rule requiring a fresh Skill Receipt for matched files before a commit or pull request is accepted.
+_Avoid_: hard rule, bare gate, strict check
+
+**Advisory Obligation**:
+A mandatory skill review rule tracked for adoption and promotion readiness without blocking commits or merges.
+_Avoid_: optional skill, warning-only rule, soft suggestion
+
+**Skill Adoption Audit**:
+A historical evaluation of skill rule compliance, configuration drift, and promotion readiness across recent commits.
+_Avoid_: bare audit, skill check, receipt check
+
+**Promotion-Ready**:
+The maturity state of an Advisory Obligation that has met sustained adoption, zero-override, and narrow-scope criteria to become an Enforcement Gate.
+_Avoid_: ready-to-enforce, graduated rule
+
+### Issue Lifecycle
+
+**Lifecycle Guard**:
+A protective check enforced at key workflow transitions—such as committing, pushing, merging, or transitioning an issue to ready.
+_Avoid_: bare gate, hook check
+
+**Issue Audit Ledger**:
+The structured per-issue completion record attesting independent subagent verification, full findings remediation, and verified implementation of every acceptance criterion.
+_Avoid_: bare audit, completion ledger, review ledger
+
+**Audit Phase**:
+The completion state of an Issue Audit Ledger: **Seeded Open** while work is still in progress, or **Verified Complete** once all findings are remediated and all acceptance criteria are verified.
+_Avoid_: audit status, ledger stage
+
+**Bootstrap Commit**:
+An early commit containing only tests, documentation, configuration metadata, or audit ledgers that is permitted before an Issue Audit Ledger reaches Verified Complete.
+_Avoid_: red commit, setup commit, wip commit
+
+**HITL Override**:
+An explicit annotation acknowledging that a human-in-the-loop prerequisite is intentional on an issue otherwise evaluated for autonomous agent readiness.
+_Avoid_: manual bypass, lint skip

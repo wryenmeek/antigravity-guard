@@ -21,6 +21,11 @@
       "enforcement": "advisory"
     },
     {
+      "pattern": "{GLOSSARY.md,docs/adr/*.md}",
+      "required_skills": ["domain-modeling"],
+      "enforcement": "advisory"
+    },
+    {
       "pattern": "plugin/{plugin.json,hooks.json,rules/**,skills/**/SKILL.md}",
       "required_skills": ["agy-customizations", "plugin", "write-a-skill"],
       "enforcement": "advisory"
