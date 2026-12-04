@@ -43,7 +43,7 @@ Quality, coding, and harness hook standards, architectural contracts, and releas
 Configure local hooks and run the full quality gate before pushing:
 
 ```bash
-git config core.hooksPath .githooks   # For Husky v9 repos, add Commit Receipt (Antigravity-Session-ID: UUIDv4) check in .husky/commit-msg instead
+git config core.hooksPath .githooks   # For Husky v9 repos, integrate Commit Receipt checks in .husky/commit-msg instead
 uv sync --locked --dev
 uv run --locked ruff check .
 uv run --locked ruff format --check .
@@ -52,5 +52,9 @@ uv run --locked actionlint
 uv run --locked pytest -q --cov=antigravity_guard --cov-fail-under=90
 uv run --locked antigravity-guard validate-plugin --strict
 ```
+
+The repository's `.githooks/commit-msg` accepts a native `Antigravity-Session-ID:` Commit Receipt or an explicit `Claude-Session-ID: <id>` / `External-Session-ID: <id> (Tool)` External Session Attestation. External IDs contain 4–128 ASCII letters, digits, dots, underscores, or hyphens; the parenthesized tool label is optional. Put the actual authoring session ID in the final Git trailer block. External attestations are preserved as written, without injecting a native ID, even when `ANTIGRAVITY_SESSION_ID` is set; that variable still supplies native provenance when no accepted trailer is present. Conventional Commits validation remains required.
+
+External Session Attestations declare provenance; the hook does not independently authenticate the session or account for external token spend. They do not waive Skill Receipt freshness, issue audits, or the [PR telemetry `post` / `verify` workflow](README.md#mixed-tool-telemetry--operational-gotchas).
 
 Release tags (`vX.Y.Z`) automatically verify version parity (`pyproject.toml` == `plugin/plugin.json` == tag), run CI checks, build wheels/sdists, publish the GitHub Release, and advance floating `v1`/`v2` compatibility tags.
