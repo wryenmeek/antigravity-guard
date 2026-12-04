@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Enforces Conventional Commits subject format and Antigravity-Session-ID trailer.
+# Enforces Conventional Commits and native or external session provenance.
 set -euo pipefail
 
 MSG_FILE="${1:?Commit message file path required}"
@@ -14,12 +14,22 @@ if [[ ! "${SUBJECT}" =~ ^(Merge|Revert)\  ]]; then
   fi
 fi
 
-if ! grep -qE '^Antigravity-Session-ID:[[:space:]]*[0-9a-fA-F-]{8,}' "${MSG_FILE}"; then
-  if [[ -n "${ANTIGRAVITY_SESSION_ID:-}" ]]; then
-    printf "\nAntigravity-Session-ID: %s\n" "${ANTIGRAVITY_SESSION_ID}" >> "${MSG_FILE}"
-    echo "ℹ️ [commit-msg] Auto-injected Antigravity-Session-ID trailer from environment."
-  else
-    echo "❌ [commit-msg] Missing required commit trailer: 'Antigravity-Session-ID: <session-uuid>'." >&2
-    exit 1
-  fi
+if grep -qE '^Antigravity-Session-ID:[[:space:]]*[0-9a-fA-F-]{8,}' "${MSG_FILE}"; then
+  exit 0
+fi
+
+# Accept existing External Session Attestations only in the Git trailer block.
+# These declarations provide provenance, not independently verified session identity.
+TRAILERS="$(git -c trailer.separators=: interpret-trailers --parse "${MSG_FILE}")"
+EXTERNAL_RE='^(Claude|External)-Session-ID:[[:blank:]]*[a-zA-Z0-9._-]{4,128}([[:blank:]]+\([^)]+\))?[[:blank:]]*$'
+if LC_ALL=C grep -qiE "${EXTERNAL_RE}" <<< "${TRAILERS}"; then
+  exit 0
+fi
+
+if [[ -n "${ANTIGRAVITY_SESSION_ID:-}" ]]; then
+  printf "\nAntigravity-Session-ID: %s\n" "${ANTIGRAVITY_SESSION_ID}" >> "${MSG_FILE}"
+  echo "ℹ️ [commit-msg] Auto-injected Antigravity-Session-ID trailer from environment."
+else
+  echo "❌ [commit-msg] Missing session provenance: add an Antigravity-Session-ID, Claude-Session-ID, or External-Session-ID trailer." >&2
+  exit 1
 fi
