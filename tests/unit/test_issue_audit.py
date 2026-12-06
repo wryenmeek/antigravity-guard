@@ -458,3 +458,69 @@ def test_historical_committed_ledger_passes_from_new_session(
         repo, mode="commit", commit_msg="chore: unrelated", transcript_path=new_parent_log, verify_transcripts=True
     )
     assert ok, msg
+
+
+def test_stop_hook_scopes_session_commits_to_current_branch(git_worktree_env: GitWorktreeFixture) -> None:
+    """Stop hook should ignore prior commits on main when inspecting a new feature branch."""
+    from antigravity_guard import issue_audit
+
+    repo = git_worktree_env.repo_dir
+    env = _clean_git_env()
+
+    main_mod = repo / "scripts" / "main_mod.py"
+    main_mod.parent.mkdir(parents=True, exist_ok=True)
+    main_mod.write_text("def main_fn() -> int:\n    return 1\n", encoding="utf-8")
+
+    ledger_path = repo / ".infigraph" / "reviews" / "issue_12_audit.json"
+    ledger_path.parent.mkdir(parents=True, exist_ok=True)
+    ledger_path.write_text(json.dumps({"issue_number": 12, "audit_phase": "SEEDED_OPEN"}), encoding="utf-8")
+
+    subprocess.run(
+        ["git", "-C", str(repo), "add", "scripts/main_mod.py", ".infigraph/reviews/issue_12_audit.json"],
+        check=True,
+        capture_output=True,
+        timeout=15,
+        env=env,
+    )
+    subprocess.run(
+        ["git", "-C", str(repo), "commit", "-m", "feat: main commit", "-m", f"Antigravity-Session-ID: {PARENT_UUID}"],
+        check=True,
+        capture_output=True,
+        timeout=15,
+        env=env,
+    )
+
+    subprocess.run(
+        ["git", "-C", str(repo), "checkout", "-b", "feat/branch-scope"],
+        check=True,
+        capture_output=True,
+        timeout=15,
+        env=env,
+    )
+    assert (
+        issue_audit.handle_stop_hook(
+            json.dumps({"conversationId": PARENT_UUID, "cwd": str(repo), "continuationActive": False})
+        )
+        == {}
+    )
+
+    branch_mod = repo / "scripts" / "branch_mod.py"
+    branch_mod.write_text("def branch_fn() -> int:\n    return 2\n", encoding="utf-8")
+    subprocess.run(
+        ["git", "-C", str(repo), "add", "scripts/branch_mod.py"],
+        check=True,
+        capture_output=True,
+        timeout=15,
+        env=env,
+    )
+    subprocess.run(
+        ["git", "-C", str(repo), "commit", "-m", "feat: branch commit", "-m", f"Antigravity-Session-ID: {PARENT_UUID}"],
+        check=True,
+        capture_output=True,
+        timeout=15,
+        env=env,
+    )
+    stop_res = issue_audit.handle_stop_hook(
+        json.dumps({"conversationId": PARENT_UUID, "cwd": str(repo), "continuationActive": False})
+    )
+    assert stop_res.get("decision") == "continue"
