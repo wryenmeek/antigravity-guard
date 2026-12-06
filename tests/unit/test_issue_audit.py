@@ -397,3 +397,175 @@ def test_in_process_issue_audit_findings_ast_and_stop_hook(
     )
     assert not ok_extra and "missing artifact" in msg_extra
     assert guard_hooks._check_merge_issue_audits(str(repo), {"transcriptPath": str(parent_log)}) is not None
+
+
+def test_historical_committed_ledger_passes_from_new_session(
+    git_worktree_env: GitWorktreeFixture,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Committed VERIFIED_COMPLETE ledgers from prior sessions should not require invocation in a new session."""
+    from antigravity_guard import issue_audit
+
+    repo = git_worktree_env.repo_dir
+    fake_home = tmp_path / "home"
+    monkeypatch.setenv("HOME", str(fake_home))
+    _setup_fake_transcripts(fake_home)
+
+    mod_path = repo / "scripts" / "engine.py"
+    mod_path.parent.mkdir(parents=True, exist_ok=True)
+    mod_path.write_text("def run() -> int:\n    return 1\n", encoding="utf-8")
+
+    ledger_path = repo / ".infigraph" / "reviews" / "issue_11_audit.json"
+    ledger_path.parent.mkdir(parents=True, exist_ok=True)
+    ledger_path.write_text(
+        json.dumps(
+            {
+                "issue_number": 11,
+                "audit_phase": "VERIFIED_COMPLETE",
+                "subagent_conversation_id": SUBAGENT_UUID,
+                "findings": [],
+                "acceptance_criteria": [
+                    {
+                        "id": "AC-1",
+                        "status": "IMPLEMENTED",
+                        "artifact": "scripts/engine.py",
+                        "artifact_sha256": _sha256_file(mod_path),
+                        "symbols": ["run"],
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    subprocess.run(
+        ["git", "-C", str(repo), "add", "scripts/engine.py", ".infigraph/reviews/issue_11_audit.json"],
+        check=True,
+        capture_output=True,
+        timeout=15,
+        env=_clean_git_env(),
+    )
+    subprocess.run(
+        ["git", "-C", str(repo), "commit", "-m", "feat: prior session", "-m", f"Antigravity-Session-ID: {PARENT_UUID}"],
+        check=True,
+        capture_output=True,
+        timeout=15,
+        env=_clean_git_env(),
+    )
+
+    new_parent_log = tmp_path / "new_session_transcript.jsonl"
+    new_parent_log.write_text('{"type": "user", "content": "unrelated task"}\n', encoding="utf-8")
+
+    ok, msg = issue_audit.verify_issue_audits(
+        repo, mode="commit", commit_msg="chore: unrelated", transcript_path=new_parent_log, verify_transcripts=True
+    )
+    assert ok, msg
+
+
+def test_stop_hook_scopes_session_commits_to_current_branch(git_worktree_env: GitWorktreeFixture) -> None:
+    """Stop hook should ignore prior commits on main when inspecting a new feature branch."""
+    from antigravity_guard import issue_audit
+
+    repo = git_worktree_env.repo_dir
+    env = _clean_git_env()
+
+    main_mod = repo / "scripts" / "main_mod.py"
+    main_mod.parent.mkdir(parents=True, exist_ok=True)
+    main_mod.write_text("def main_fn() -> int:\n    return 1\n", encoding="utf-8")
+
+    ledger_path = repo / ".infigraph" / "reviews" / "issue_12_audit.json"
+    ledger_path.parent.mkdir(parents=True, exist_ok=True)
+    ledger_path.write_text(json.dumps({"issue_number": 12, "audit_phase": "SEEDED_OPEN"}), encoding="utf-8")
+
+    subprocess.run(
+        ["git", "-C", str(repo), "add", "scripts/main_mod.py", ".infigraph/reviews/issue_12_audit.json"],
+        check=True,
+        capture_output=True,
+        timeout=15,
+        env=env,
+    )
+    subprocess.run(
+        ["git", "-C", str(repo), "commit", "-m", "feat: main commit", "-m", f"Antigravity-Session-ID: {PARENT_UUID}"],
+        check=True,
+        capture_output=True,
+        timeout=15,
+        env=env,
+    )
+
+    subprocess.run(
+        ["git", "-C", str(repo), "checkout", "-b", "feat/branch-scope"],
+        check=True,
+        capture_output=True,
+        timeout=15,
+        env=env,
+    )
+    assert (
+        issue_audit.handle_stop_hook(
+            json.dumps({"conversationId": PARENT_UUID, "cwd": str(repo), "continuationActive": False})
+        )
+        == {}
+    )
+
+    branch_mod = repo / "scripts" / "branch_mod.py"
+    branch_mod.write_text("def branch_fn() -> int:\n    return 2\n", encoding="utf-8")
+    subprocess.run(
+        ["git", "-C", str(repo), "add", "scripts/branch_mod.py"],
+        check=True,
+        capture_output=True,
+        timeout=15,
+        env=env,
+    )
+    subprocess.run(
+        ["git", "-C", str(repo), "commit", "-m", "feat: branch commit", "-m", f"Antigravity-Session-ID: {PARENT_UUID}"],
+        check=True,
+        capture_output=True,
+        timeout=15,
+        env=env,
+    )
+    stop_res = issue_audit.handle_stop_hook(
+        json.dumps({"conversationId": PARENT_UUID, "cwd": str(repo), "continuationActive": False})
+    )
+    assert stop_res.get("decision") == "continue"
+
+
+def test_stop_hook_falls_back_to_head_when_no_default_branch_exists(tmp_path: Path) -> None:
+    """When no main/master ref exists, Stop hook falls back to HEAD for session commit lookup."""
+    from antigravity_guard import issue_audit
+
+    repo = tmp_path / "trunk_repo"
+    repo.mkdir()
+    env = _clean_git_env()
+    for args in (
+        ["init", "--initial-branch=trunk"],
+        ["config", "user.name", "Test Agent"],
+        ["config", "user.email", "test@example.com"],
+    ):
+        subprocess.run(["git", "-C", str(repo), *args], check=True, capture_output=True, timeout=15, env=env)
+
+    mod_path = repo / "scripts" / "trunk_mod.py"
+    mod_path.parent.mkdir(parents=True, exist_ok=True)
+    mod_path.write_text("def trunk_fn() -> int:\n    return 1\n", encoding="utf-8")
+
+    ledger_path = repo / ".infigraph" / "reviews" / "issue_13_audit.json"
+    ledger_path.parent.mkdir(parents=True, exist_ok=True)
+    ledger_path.write_text(json.dumps({"issue_number": 13, "audit_phase": "SEEDED_OPEN"}), encoding="utf-8")
+
+    subprocess.run(
+        ["git", "-C", str(repo), "add", "scripts/trunk_mod.py", ".infigraph/reviews/issue_13_audit.json"],
+        check=True,
+        capture_output=True,
+        timeout=15,
+        env=env,
+    )
+    subprocess.run(
+        ["git", "-C", str(repo), "commit", "-m", "feat: trunk commit", "-m", f"Antigravity-Session-ID: {PARENT_UUID}"],
+        check=True,
+        capture_output=True,
+        timeout=15,
+        env=env,
+    )
+
+    stop_res = issue_audit.handle_stop_hook(
+        json.dumps({"conversationId": PARENT_UUID, "cwd": str(repo), "continuationActive": False})
+    )
+    assert stop_res.get("decision") == "continue"

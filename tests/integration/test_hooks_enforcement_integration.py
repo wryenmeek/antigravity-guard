@@ -141,3 +141,83 @@ def test_stop_hook_enforces_complete_issue_audits_once(
     )
     assert proc2.returncode == 0
     assert json.loads(proc2.stdout) == {}
+
+
+def test_stop_hook_cli_scopes_session_commits_to_current_branch(
+    git_worktree_env: GitWorktreeFixture,
+    tmp_path: Path,
+) -> None:
+    """CLI hook-stop ignores prior main commits on a new feature branch until the branch adds its own."""
+    repo = git_worktree_env.repo_dir
+    cid = "99999999-8888-4777-8666-555555555555"
+    git_env = _clean_git_env()
+
+    ledger = repo / ".infigraph" / "reviews" / "issue_8_audit.json"
+    ledger.parent.mkdir(parents=True)
+    ledger.write_text(
+        json.dumps({"issue_number": 8, "audit_phase": "SEEDED_OPEN", "findings": [], "acceptance_criteria": []}),
+        encoding="utf-8",
+    )
+    (repo / "main_mod.py").write_text("val = 1\n", encoding="utf-8")
+    subprocess.run(
+        ["git", "-C", str(repo), "add", "main_mod.py", ".infigraph/reviews/issue_8_audit.json"],
+        check=True,
+        capture_output=True,
+        timeout=15,
+        env=git_env,
+    )
+    subprocess.run(
+        ["git", "-C", str(repo), "commit", "-m", "feat: prior main work", "-m", f"Antigravity-Session-ID: {cid}"],
+        check=True,
+        capture_output=True,
+        timeout=15,
+        env=git_env,
+    )
+    subprocess.run(
+        ["git", "-C", str(repo), "checkout", "-b", "feat/cli-stop-scope"],
+        check=True,
+        capture_output=True,
+        timeout=15,
+        env=git_env,
+    )
+
+    cli_env = dict(git_env, HOME=str(tmp_path), PLUGIN_DATA=str(tmp_path / "pdata"))
+    proc_clean = subprocess.run(
+        [sys.executable, "-m", "antigravity_guard.cli", "hook-stop"],
+        input=json.dumps({"conversationId": cid, "cwd": str(repo), "continuationActive": False}),
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=15,
+        env=cli_env,
+    )
+    assert proc_clean.returncode == 0
+    assert json.loads(proc_clean.stdout) == {}
+
+    (repo / "branch_mod.py").write_text("val = 2\n", encoding="utf-8")
+    subprocess.run(
+        ["git", "-C", str(repo), "add", "branch_mod.py"],
+        check=True,
+        capture_output=True,
+        timeout=15,
+        env=git_env,
+    )
+    subprocess.run(
+        ["git", "-C", str(repo), "commit", "-m", "feat: branch work", "-m", f"Antigravity-Session-ID: {cid}"],
+        check=True,
+        capture_output=True,
+        timeout=15,
+        env=git_env,
+    )
+
+    proc_triggered = subprocess.run(
+        [sys.executable, "-m", "antigravity_guard.cli", "hook-stop"],
+        input=json.dumps({"conversationId": cid, "cwd": str(repo), "continuationActive": False}),
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=15,
+        env=cli_env,
+    )
+    assert proc_triggered.returncode == 0
+    assert json.loads(proc_triggered.stdout).get("decision") == "continue"
