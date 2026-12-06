@@ -10,3 +10,4 @@ Consult these records before altering runtime dependencies, telemetry reporting,
 | [0004](0004-infigraph-convention-without-runtime-dependency.md) | `.infigraph/` convention without runtime CLI dependency | Changing `issue_audit.py`, `issue_lint.py`, or AST/hash checks |
 | [0005](0005-harness-hooks-and-layered-opt-in.md) | Harness hooks for Baseline Safety and layered opt-in | Changing `plugin/hooks.json`, `hooks.py`, opt-in markers, or Husky guidance |
 | [0006](0006-backwards-compatible-aliases-and-floating-tags.md) | Backwards-compatible aliases and floating Action tags | Changing `antigravity_telemetry`, CLI entrypoints, or `release.yml` |
+| [0007](0007-issue-telemetry-receipts.md) | Issue Telemetry Receipts for definition and refinement spend | Changing `post --issue`, `issue_refinement_skills`, or issue-touch telemetry hooks |
