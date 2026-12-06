@@ -53,7 +53,7 @@ Even in repositories with **no** extra configuration files, installing the Antig
 - Blocks `git commit --no-verify` (`-n`).
 - Blocks direct `git push` to `main` or `master`.
 - Blocks `git merge` / `gh pr merge` from inside `.worktrees/` (while still allowing `git merge --abort`).
-- Cleans up merged local branches and worktrees in one command (`antigravity-guard prune`).
+- Cleans up clean, stale merged local branches and unlocked worktrees in one command (`antigravity-guard prune`), while skipping active checked-out branches, dirty/staged/untracked checkouts, locked worktrees, and unreadable worktree status.
 
 ---
 

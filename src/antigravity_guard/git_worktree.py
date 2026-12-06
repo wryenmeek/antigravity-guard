@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import contextlib
 import os
-import shutil
 import subprocess
 from typing import Any
 
@@ -106,6 +105,11 @@ def _resolve_common_repo_root(start_dir: str) -> str:
     return start_dir
 
 
+def _canonical_path(path: str) -> str:
+    """Normalizes a path with `os.path.realpath` when present on disk."""
+    return os.path.realpath(path) if os.path.exists(path) else os.path.abspath(path)
+
+
 def _parse_porcelain_worktrees(stdout: str) -> list[dict[str, str]]:
     """Parses `git worktree list --porcelain` entries into path/branch dictionaries."""
     worktrees: list[dict[str, str]] = []
@@ -120,6 +124,8 @@ def _parse_porcelain_worktrees(stdout: str) -> list[dict[str, str]]:
             current["path"] = line.split(" ", 1)[1]
         elif line.startswith("branch refs/heads/"):
             current["branch"] = line.split("refs/heads/", 1)[1]
+        elif line == "locked" or line.startswith("locked "):
+            current["locked"] = "true"
     if current:
         worktrees.append(current)
     return worktrees
@@ -146,24 +152,41 @@ def _collect_prune_candidates(repo_root: str, protected: set[str], default_branc
     return sorted(candidates)
 
 
+def _is_worktree_safe_to_prune(wt: dict[str, str], protected_paths: set[str]) -> bool:
+    """Returns True only when a linked worktree is unlocked, non-protected, and provably clean."""
+    wt_path = _canonical_path(wt["path"])
+    if wt_path in protected_paths or wt.get("locked") == "true":
+        return False
+    if not os.path.exists(wt_path):
+        return True
+    status_res = _run_git(wt_path, "status", "--porcelain", "--untracked-files=normal", timeout=10)
+    if status_res is None or status_res.returncode != 0:
+        return False
+    return not status_res.stdout.strip()
+
+
 def _prune_single_candidate(
     repo_root: str,
     branch: str,
-    branch_to_wt: dict[str, str],
-    main_wt_path: str,
+    branch_to_wt: dict[str, dict[str, str]],
+    protected_paths: set[str],
 ) -> tuple[dict[str, str] | None, bool]:
-    """Removes a candidate branch's attached linked worktree (if any) and deletes the local branch."""
+    """Removes a safe linked worktree (if any) and deletes the local merged branch."""
     pruned_wt: dict[str, str] | None = None
     if branch in branch_to_wt:
-        wt_path = os.path.abspath(branch_to_wt[branch])
-        if wt_path != main_wt_path:
-            rm_res = _run_git(repo_root, "worktree", "remove", "--force", wt_path)
-            if rm_res and rm_res.returncode == 0 or not os.path.exists(wt_path):
-                pruned_wt = {"branch": branch, "path": wt_path}
-            else:
-                shutil.rmtree(wt_path, ignore_errors=True)
-                if not os.path.exists(wt_path):
-                    pruned_wt = {"branch": branch, "path": wt_path}
+        wt = branch_to_wt[branch]
+        if not _is_worktree_safe_to_prune(wt, protected_paths):
+            return None, False
+        wt_path = os.path.abspath(wt["path"])
+        if os.path.exists(wt_path):
+            rm_res = _run_git(repo_root, "worktree", "remove", wt_path)
+            if not (rm_res and rm_res.returncode == 0):
+                return None, False
+        else:
+            prune_res = _run_git(repo_root, "worktree", "prune")
+            if not (prune_res and prune_res.returncode == 0):
+                return None, False
+        pruned_wt = {"branch": branch, "path": wt_path}
 
     del_res = _run_git(repo_root, "branch", "-D", branch)
     return pruned_wt, bool(del_res and del_res.returncode == 0)
@@ -183,14 +206,21 @@ def _print_prune_summary(pruned_branches: list[str], pruned_worktrees: list[dict
         print(f"  - Removed worktree: {wt['path']} ({wt['branch']})")
 
 
-def _detect_protected_branches(repo_root: str) -> tuple[str, set[str]]:
+def _detect_protected_branches(repo_root: str, invoking_dir: str | None = None) -> tuple[str, set[str]]:
     """Determines default branch and protected branch names for a repository."""
     head_res = _run_git(repo_root, "rev-parse", "--abbrev-ref", "HEAD")
     current_branch = head_res.stdout.strip() if head_res and head_res.returncode == 0 else ""
     remote_res = _run_git(repo_root, "symbolic-ref", "refs/remotes/origin/HEAD", "--short")
     remote_head = remote_res.stdout.strip() if remote_res and remote_res.returncode == 0 else ""
     default_branch = remote_head.replace("origin/", "") if remote_head else "main"
-    return default_branch, {"main", "master", "develop", default_branch, current_branch}
+    protected = {"main", "master", "develop", default_branch, current_branch}
+    if invoking_dir:
+        inv_res = _run_git(invoking_dir, "rev-parse", "--abbrev-ref", "HEAD")
+        inv_branch = inv_res.stdout.strip() if inv_res and inv_res.returncode == 0 else ""
+        if inv_branch and inv_branch != "HEAD":
+            protected.add(inv_branch)
+    protected.discard("")
+    return default_branch, protected
 
 
 def _cleanup_empty_worktrees_dir(repo_root: str) -> None:
@@ -224,20 +254,31 @@ def _prune_completed_untracked_ledgers(repo_root: str) -> list[str]:
 
 
 def prune_merged_branches_and_worktrees(cwd: str | None = None, quiet: bool = False) -> dict[str, Any]:
-    """Prunes branches merged into default branch or gone upstream, plus linked worktrees."""
-    repo_root = _resolve_common_repo_root(_sanitize_cli_dir(cwd))
+    """Prunes branches merged into default branch or gone upstream, plus clean linked worktrees."""
+    start_dir = _sanitize_cli_dir(cwd)
+    repo_root = _resolve_common_repo_root(start_dir)
     _run_git(repo_root, "fetch", "--prune", timeout=30)
-    default_branch, protected = _detect_protected_branches(repo_root)
+    default_branch, protected = _detect_protected_branches(repo_root, invoking_dir=start_dir)
 
     wt_res = _run_git(repo_root, "worktree", "list", "--porcelain")
-    worktrees = _parse_porcelain_worktrees(wt_res.stdout) if wt_res and wt_res.returncode == 0 else []
-    branch_to_wt = {wt["branch"]: wt["path"] for wt in worktrees if "branch" in wt}
-    main_wt_path = os.path.abspath(worktrees[0]["path"]) if worktrees else os.path.abspath(repo_root)
+    if wt_res is None or wt_res.returncode != 0:
+        if not quiet:
+            _print_prune_summary([], [])
+        return {
+            "pruned_branches": [],
+            "pruned_worktrees": [],
+            "pruned_ledgers": [],
+        }
+    worktrees = _parse_porcelain_worktrees(wt_res.stdout)
+    branch_to_wt = {wt["branch"]: wt for wt in worktrees if "branch" in wt}
+    main_wt_path = _canonical_path(worktrees[0]["path"]) if worktrees else _canonical_path(repo_root)
+    invoking_root = resolve_worktree_root(start_dir) or _canonical_path(start_dir)
+    protected_paths = {main_wt_path, _canonical_path(invoking_root)}
 
     pruned_worktrees: list[dict[str, str]] = []
     pruned_branches: list[str] = []
     for branch in _collect_prune_candidates(repo_root, protected, default_branch):
-        wt_entry, branch_deleted = _prune_single_candidate(repo_root, branch, branch_to_wt, main_wt_path)
+        wt_entry, branch_deleted = _prune_single_candidate(repo_root, branch, branch_to_wt, protected_paths)
         if wt_entry:
             pruned_worktrees.append(wt_entry)
         if branch_deleted:
