@@ -397,3 +397,64 @@ def test_in_process_issue_audit_findings_ast_and_stop_hook(
     )
     assert not ok_extra and "missing artifact" in msg_extra
     assert guard_hooks._check_merge_issue_audits(str(repo), {"transcriptPath": str(parent_log)}) is not None
+
+
+def test_historical_committed_ledger_passes_from_new_session(
+    git_worktree_env: GitWorktreeFixture,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Committed VERIFIED_COMPLETE ledgers from prior sessions should not require invocation in a new session."""
+    from antigravity_guard import issue_audit
+
+    repo = git_worktree_env.repo_dir
+    fake_home = tmp_path / "home"
+    monkeypatch.setenv("HOME", str(fake_home))
+    _setup_fake_transcripts(fake_home)
+
+    mod_path = repo / "scripts" / "engine.py"
+    mod_path.parent.mkdir(parents=True, exist_ok=True)
+    mod_path.write_text("def run() -> int:\n    return 1\n", encoding="utf-8")
+
+    ledger_path = repo / ".infigraph" / "reviews" / "issue_11_audit.json"
+    ledger_path.parent.mkdir(parents=True, exist_ok=True)
+    ledger_path.write_text(
+        json.dumps(
+            {
+                "issue_number": 11,
+                "audit_phase": "VERIFIED_COMPLETE",
+                "subagent_conversation_id": SUBAGENT_UUID,
+                "findings": [],
+                "acceptance_criteria": [
+                    {
+                        "id": "AC-1",
+                        "status": "IMPLEMENTED",
+                        "artifact": "scripts/engine.py",
+                        "artifact_sha256": _sha256_file(mod_path),
+                        "symbols": ["run"],
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    subprocess.run(
+        ["git", "-C", str(repo), "add", "scripts/engine.py", ".infigraph/reviews/issue_11_audit.json"],
+        check=True,
+        capture_output=True,
+        env=_clean_git_env(),
+    )
+    subprocess.run(
+        ["git", "-C", str(repo), "commit", "-m", "feat: prior session", "-m", f"Antigravity-Session-ID: {PARENT_UUID}"],
+        check=True,
+        capture_output=True,
+        env=_clean_git_env(),
+    )
+
+    new_parent_log = tmp_path / "new_session_transcript.jsonl"
+    new_parent_log.write_text('{"type": "user", "content": "unrelated task"}\n', encoding="utf-8")
+
+    ok, msg = issue_audit.verify_issue_audits(
+        repo, mode="commit", commit_msg="chore: unrelated", transcript_path=new_parent_log, verify_transcripts=True
+    )
+    assert ok, msg

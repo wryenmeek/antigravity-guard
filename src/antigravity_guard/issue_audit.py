@@ -377,6 +377,8 @@ def _session_commit_files(repo_root: Path, conv_id: str) -> list[str]:
     """Lists non-bootstrap files touched in recent commits carrying `Antigravity-Session-ID: <conv_id>`."""
     if not conv_id:
         return []
+    merge_base = _find_default_merge_base(repo_root)
+    commit_range = f"{merge_base}..HEAD" if merge_base and merge_base != "HEAD" else "HEAD"
     res = subprocess.run(
         [
             "git",
@@ -388,6 +390,7 @@ def _session_commit_files(repo_root: Path, conv_id: str) -> list[str]:
             f"--grep=Antigravity-Session-ID: {conv_id}",
             "--name-only",
             "--format=",
+            commit_range,
         ],
         capture_output=True,
         text=True,
