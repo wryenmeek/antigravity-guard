@@ -29,7 +29,7 @@ Verifiable proof recorded during a session that an agent read or executed a requ
 _Avoid_: bare receipt, skill log, review claim
 
 **Telemetry Receipt**:
-A verifiable summary attached to a pull request or issue reporting billed token spend, prompt-cache efficiency, and session provenance coverage.
+A verifiable summary attached to a pull request reporting billed token spend, prompt-cache efficiency, and complete commit-session coverage.
 _Avoid_: bare receipt, cost comment, spend log
 
 **External Session Attestation**:

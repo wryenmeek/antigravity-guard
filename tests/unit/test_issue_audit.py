@@ -442,12 +442,14 @@ def test_historical_committed_ledger_passes_from_new_session(
         ["git", "-C", str(repo), "add", "scripts/engine.py", ".infigraph/reviews/issue_11_audit.json"],
         check=True,
         capture_output=True,
+        timeout=15,
         env=_clean_git_env(),
     )
     subprocess.run(
         ["git", "-C", str(repo), "commit", "-m", "feat: prior session", "-m", f"Antigravity-Session-ID: {PARENT_UUID}"],
         check=True,
         capture_output=True,
+        timeout=15,
         env=_clean_git_env(),
     )
 
