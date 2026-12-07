@@ -151,7 +151,7 @@ What `lint-issue` enforces beyond raw file-glob matching:
 
 - **Mixed-Tool PRs:** Commits authored by external tools carrying `Claude-Session-ID: <id>` or `External-Session-ID: <id>` are counted toward 100% PR session provenance and summarized in an External Session Attestation table alongside Antigravity's SQLite token breakdown.
 - **Husky v9 Repositories:** Because `npm install` resets `core.hooksPath` to `.husky/`, add the `Antigravity-Session-ID:` UUIDv4 check inside `.husky/commit-msg` instead of overwriting `core.hooksPath`.
-- **CI vs. Local Skill Verification:** In non-staged / CI mode (`verify --verify-skill-receipts`), `verify-skills` compares Skill Receipts from `.github/hooks/state/skill-receipts.jsonl` against `git log -1 --format=%ct` commit timestamps (avoiding `actions/checkout` `st_mtime` false positives), while `validated-by:` Commit Receipt trailers feed `audit-skills` historical adoption tracking. Because `.github/hooks/state/` is gitignored by default, bare CI runners using `--verify-skill-receipts` require restored JSONL receipt state. Locally, ensure fresh Skill Receipts exist *after* your latest commit or staged edit.
+- **CI vs. Local Skill Verification:** In staged mode (`--staged-only`), `verify-skills` requires fresh JSONL **Skill Receipts** in `.github/hooks/state/skill-receipts.jsonl` or `$PLUGIN_DATA` newer than staged file `st_mtime`. In non-staged / CI mode (`verify --verify-skill-receipts`), `verify-skills` honors `validated-by:` **Commit Receipt** trailers on the newest commit touching matched files first, falling back to pre-commit `(prev_ts, newest_ts]` or post-commit JSONL **Skill Receipts** (failing closed on root commits or shallow clones without trailers or post-commit receipts).
 
 ---
 

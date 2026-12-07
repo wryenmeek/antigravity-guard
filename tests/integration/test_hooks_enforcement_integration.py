@@ -325,3 +325,13 @@ def test_subagent_skill_receipts_flow_from_post_tool_through_commit_and_post_com
         env=dict(_clean_git_env(), HOME=str(tmp_path), PLUGIN_DATA=str(tmp_path / "pdata")),
     )
     assert post_verify.returncode == 0, post_verify.stdout + post_verify.stderr
+
+    # Also verify through `verify --pr <N> --verify-skill-receipts` CLI seam without post-commit re-reads
+    monkeypatch.chdir(repo)
+    with (
+        patch("sys.argv", ["antigravity-guard", "verify", "--pr", "12", "--verify-skill-receipts"]),
+        patch("antigravity_guard.cli.verify_pr_telemetry", return_value=(True, "Telemetry OK", {}, "abc1234")),
+        pytest.raises(SystemExit) as exc_info,
+    ):
+        cli.main()
+    assert exc_info.value.code == 0

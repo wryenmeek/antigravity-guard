@@ -316,14 +316,53 @@ def test_subagent_skill_receipts_propagate_into_commit_footers(
     assert f"(sessionId {child_cid}, " in joined
     assert "stale-skill" not in joined
 
-    # Also test $PLUGIN_DATA-only fallback with parent session_id + transcript_path
+    # Also test $PLUGIN_DATA-only fallback via public verify_skills (including uppercase parent session_id)
     (repo / ".github" / "hooks" / "state" / "skill-receipts.jsonl").unlink()
-    allowed = {parent_cid} | skill_receipts._extract_child_subagent_ids(transcript)
-    loaded = skill_receipts.load_skill_receipts(repo, session_id=parent_cid, allowed_sessions=allowed)
-    assert {r["skill"] for r in loaded if r["skill"] in {"ce-code-review", "ce-simplify-code"}} == {
-        "ce-code-review",
-        "ce-simplify-code",
-    }
+    req_file = repo / ".github" / "required-skills.json"
+    req_file.parent.mkdir(parents=True, exist_ok=True)
+    req_file.write_text(
+        json.dumps(
+            {
+                "rules": [
+                    {
+                        "pattern": "*.py",
+                        "required_skills": ["ce-code-review", "ce-simplify-code"],
+                        "enforcement": "gate",
+                    }
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    py_file = repo / "staged_mod.py"
+    py_file.write_text("x = 1\n", encoding="utf-8")
+    subprocess.run(
+        ["git", "-C", str(repo), "add", "staged_mod.py"],
+        check=True,
+        capture_output=True,
+        timeout=15,
+        env=_clean_git_env(),
+    )
+    # Refresh SKILL.md reads AFTER staging staged_mod.py so receipt epoch > staged mtime
+    time.sleep(0.02)
+    for skill_name in ("ce-code-review", "ce-simplify-code"):
+        md = repo / ".github" / "skills" / skill_name / "SKILL.md"
+        read_ev = {
+            "conversationId": child_cid,
+            "cwd": str(repo),
+            "toolCall": {"name": "read_file", "args": {"Path": str(md)}},
+        }
+        with patch("sys.stdin", io.StringIO(json.dumps(read_ev))), patch("sys.stdout", io.StringIO()):
+            cli.handle_post_tool_hook()
+    (repo / ".github" / "hooks" / "state" / "skill-receipts.jsonl").unlink()
+
+    ok_plugin, msg_plugin = skill_receipts.verify_skills(
+        repo,
+        staged_only=True,
+        session_id=parent_cid.upper(),
+        transcript_path=transcript,
+    )
+    assert ok_plugin, msg_plugin
 
 
 def test_verify_skills_post_commit_honors_validated_by_trailers_and_pre_commit_receipts(
@@ -401,3 +440,215 @@ def test_verify_skills_post_commit_honors_validated_by_trailers_and_pre_commit_r
     )
     ok_pre, msg_pre = skill_receipts.verify_skills(repo, staged_only=False)
     assert ok_pre, msg_pre
+
+
+def test_subagent_transcript_rejects_error_entries_and_scopes_fallback(
+    git_worktree_env: GitWorktreeFixture,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """#37: Error/prose transcript lines are ignored, malformed epochs don't crash, and explicit children disable time fallback."""
+    from antigravity_guard import skill_receipts
+
+    repo = git_worktree_env.repo_dir
+    plugin_data = tmp_path / "pdata"
+    monkeypatch.setenv("PLUGIN_DATA", str(plugin_data))
+
+    parent_cid = "aaaaaaaa-bbbb-4ccc-8ddd-111111111111"
+    valid_child = "cccccccc-dddd-4eee-8fff-222222222222"
+    denied_child = "dddddddd-eeee-4fff-8000-333333333333"
+    unrelated_cid = "99999999-8888-4777-8666-444444444444"
+
+    (repo / ".github" / "required-skills.json").parent.mkdir(parents=True, exist_ok=True)
+    (repo / ".github" / "required-skills.json").write_text(
+        json.dumps({"rules": [{"pattern": "*.py", "required_skills": ["ce-code-review"], "enforcement": "gate"}]}),
+        encoding="utf-8",
+    )
+    (repo / "mod.py").write_text("x = 1\n", encoding="utf-8")
+    subprocess.run(
+        ["git", "-C", str(repo), "add", "mod.py"], check=True, capture_output=True, timeout=15, env=_clean_git_env()
+    )
+
+    # Parent spawns subagent; denied child, unrelated session, and malformed rows also appear
+    with (
+        patch(
+            "sys.stdin",
+            io.StringIO(
+                json.dumps(
+                    {
+                        "conversationId": parent_cid,
+                        "cwd": str(repo),
+                        "toolCall": {"name": "invoke_subagent", "args": {"TypeName": "self", "Role": "R"}},
+                    }
+                )
+            ),
+        ),
+        patch("sys.stdout", io.StringIO()),
+    ):
+        cli.handle_post_tool_hook()
+
+    time.sleep(0.02)
+    md = repo / ".github" / "skills" / "ce-code-review" / "SKILL.md"
+    md.parent.mkdir(parents=True, exist_ok=True)
+    md.write_text("---\nname: ce-code-review\n---\n", encoding="utf-8")
+
+    # Without transcript_path, time fallback propagates child's footer
+    with (
+        patch(
+            "sys.stdin",
+            io.StringIO(
+                json.dumps(
+                    {
+                        "conversationId": valid_child,
+                        "cwd": str(repo),
+                        "toolCall": {"name": "read_file", "args": {"Path": str(md)}},
+                    }
+                )
+            ),
+        ),
+        patch("sys.stdout", io.StringIO()),
+    ):
+        cli.handle_post_tool_hook()
+    assert len(skill_receipts.collect_pending_footers(repo, session_id=parent_cid)) == 1
+
+    # Write malformed epoch rows and denied/unrelated receipts in $PLUGIN_DATA
+    (repo / ".github" / "hooks" / "state" / "skill-receipts.jsonl").unlink()
+    future_ep = time.time() + 10.0
+    (plugin_data / "skill-receipts.jsonl").write_text(
+        "\n".join(
+            [
+                json.dumps(
+                    {"skill": "ce-code-review", "epoch": None, "sessionId": parent_cid, "repoRoot": str(repo.resolve())}
+                ),
+                json.dumps(
+                    {
+                        "skill": "ce-code-review",
+                        "epoch": "bad",
+                        "sessionId": parent_cid,
+                        "repoRoot": str(repo.resolve()),
+                    }
+                ),
+                json.dumps(
+                    {
+                        "skill": "ce-code-review",
+                        "epoch": future_ep,
+                        "sessionId": denied_child,
+                        "repoRoot": str(repo.resolve()),
+                    }
+                ),
+                json.dumps(
+                    {
+                        "skill": "ce-code-review",
+                        "epoch": future_ep,
+                        "sessionId": unrelated_cid,
+                        "repoRoot": str(repo.resolve()),
+                    }
+                ),
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    # Transcript has one valid child (other_child) and one ERROR invoke_subagent (denied_child) + prose mentioning unrelated_cid
+    other_child = "eeeeeeee-ffff-4000-8111-555555555555"
+    transcript = tmp_path / "parent.jsonl"
+    transcript.write_text(
+        "\n".join(
+            [
+                json.dumps(
+                    {
+                        "status": "ERROR",
+                        "tool": "invoke_subagent",
+                        "result": f"Created the following subagent: {denied_child}",
+                    }
+                ),
+                json.dumps({"type": "USER_INPUT", "content": f"Note about invoke_subagent {unrelated_cid}"}),
+                json.dumps({"tool": "invoke_subagent", "result": f"Created the following subagent: {other_child}"}),
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    ok, msg = skill_receipts.verify_skills(repo, staged_only=True, session_id=parent_cid, transcript_path=transcript)
+    assert not ok, msg
+
+
+def test_verify_skills_fails_closed_on_root_commit_and_same_second_tied_commits(tmp_path: Path) -> None:
+    """#37: Root commits without trailers reject ancient receipts, and same-second tied commits intersect trailers."""
+    from antigravity_guard import skill_receipts
+
+    repo = tmp_path / "root_repo"
+    repo.mkdir()
+    env = _clean_git_env()
+    for args in (
+        ["init", "--initial-branch=main"],
+        ["config", "user.name", "Test Agent"],
+        ["config", "user.email", "test@example.com"],
+    ):
+        subprocess.run(["git", "-C", str(repo), *args], check=True, capture_output=True, timeout=15, env=env)
+
+    (repo / ".github").mkdir()
+    (repo / ".github" / "required-skills.json").write_text(
+        json.dumps({"rules": [{"pattern": "*.py", "required_skills": ["ce-code-review"], "enforcement": "gate"}]}),
+        encoding="utf-8",
+    )
+    (repo / "a.py").write_text("a = 1\n", encoding="utf-8")
+    subprocess.run(
+        ["git", "-C", str(repo), "add", "a.py", ".github/required-skills.json"],
+        check=True,
+        capture_output=True,
+        timeout=15,
+        env=env,
+    )
+    env_root = dict(env, GIT_COMMITTER_DATE="2026-06-01T10:00:00Z", GIT_AUTHOR_DATE="2026-06-01T10:00:00Z")
+    subprocess.run(
+        ["git", "-C", str(repo), "commit", "-m", "feat: root commit without trailer"],
+        check=True,
+        capture_output=True,
+        timeout=15,
+        env=env_root,
+    )
+
+    # Ancient pre-commit receipt on a root commit (prev_ts is None) must fail closed
+    state_file = repo / ".github" / "hooks" / "state" / "skill-receipts.jsonl"
+    state_file.parent.mkdir(parents=True, exist_ok=True)
+    ancient = skill_receipts._parse_iso_epoch("2020-01-01T00:00:00Z")
+    state_file.write_text(
+        json.dumps({"skill": "ce-code-review", "epoch": ancient, "sessionId": "s1"}) + "\n", encoding="utf-8"
+    )
+    ok_root, _ = skill_receipts.verify_skills(repo, staged_only=False)
+    assert not ok_root
+
+    # Same-second tied commits: commit 2 validates a.py at 12:00:00, commit 3 touches b.py at 12:00:00 WITHOUT trailer
+    env_tied = dict(env, GIT_COMMITTER_DATE="2026-06-01T12:00:00Z", GIT_AUTHOR_DATE="2026-06-01T12:00:00Z")
+    (repo / "a.py").write_text("a = 2\n", encoding="utf-8")
+    subprocess.run(["git", "-C", str(repo), "add", "a.py"], check=True, capture_output=True, timeout=15, env=env)
+    subprocess.run(
+        [
+            "git",
+            "-C",
+            str(repo),
+            "commit",
+            "-m",
+            "feat: validated a.py",
+            "-m",
+            "validated-by: ce-code-review at 2026-06-01T11:59:00Z (sessionId s1, resultType read_file)",
+        ],
+        check=True,
+        capture_output=True,
+        timeout=15,
+        env=env_tied,
+    )
+    (repo / "b.py").write_text("b = 1\n", encoding="utf-8")
+    subprocess.run(["git", "-C", str(repo), "add", "b.py"], check=True, capture_output=True, timeout=15, env=env)
+    subprocess.run(
+        ["git", "-C", str(repo), "commit", "-m", "feat: unvalidated b.py at same second"],
+        check=True,
+        capture_output=True,
+        timeout=15,
+        env=env_tied,
+    )
+    ok_tied, _ = skill_receipts.verify_skills(repo, staged_only=False)
+    assert not ok_tied
