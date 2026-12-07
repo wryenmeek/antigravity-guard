@@ -25,6 +25,11 @@ def resolve_trusted_cwd(raw_cwd: object) -> str | None:
     return os.path.realpath(normalized) if os.path.exists(normalized) else normalized
 
 
+def _canonical_path(path: str) -> str:
+    """Normalizes a path with `os.path.realpath` when present on disk."""
+    return os.path.realpath(path) if os.path.exists(path) else os.path.abspath(path)
+
+
 def _sanitize_cli_dir(cwd: str | None) -> str:
     """Validates an explicit CLI directory string without assuming mocked dirs exist on disk."""
     if not isinstance(cwd, str) or not cwd.strip():
@@ -32,8 +37,7 @@ def _sanitize_cli_dir(cwd: str | None) -> str:
     cleaned = cwd.strip()
     if cleaned.startswith("-") or "\x00" in cleaned or "\n" in cleaned or "\r" in cleaned:
         raise ValueError(f"Invalid working directory path: {cwd!r}")
-    normalized = os.path.normpath(cleaned)
-    return os.path.realpath(normalized) if os.path.exists(normalized) else os.path.abspath(normalized)
+    return _canonical_path(os.path.normpath(cleaned))
 
 
 _GIT_HOOK_ENV_VARS = frozenset({"GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR", "GIT_OBJECT_DIRECTORY"})
@@ -62,8 +66,7 @@ def resolve_worktree_root(raw_cwd: object) -> str | None:
         return None
     res = _run_git(trusted_cwd, "rev-parse", "--show-toplevel", timeout=5)
     if res and res.returncode == 0 and res.stdout.strip():
-        top = res.stdout.strip()
-        return os.path.realpath(top) if os.path.exists(top) else os.path.abspath(top)
+        return _canonical_path(res.stdout.strip())
     return trusted_cwd
 
 
@@ -103,11 +106,6 @@ def _resolve_common_repo_root(start_dir: str) -> str:
             return os.path.dirname(common_dir)
         return os.path.abspath(os.path.join(start_dir, common_dir, ".."))
     return start_dir
-
-
-def _canonical_path(path: str) -> str:
-    """Normalizes a path with `os.path.realpath` when present on disk."""
-    return os.path.realpath(path) if os.path.exists(path) else os.path.abspath(path)
 
 
 def _parse_porcelain_worktrees(stdout: str) -> list[dict[str, str]]:
@@ -152,10 +150,26 @@ def _collect_prune_candidates(repo_root: str, protected: set[str], default_branc
     return sorted(candidates)
 
 
+def _is_path_protected(wt_path: str, protected_paths: set[str]) -> bool:
+    """Returns True if `wt_path` equals or contains any protected path (case-normalized)."""
+    norm_wt = os.path.normcase(wt_path)
+    for protected_path in protected_paths:
+        norm_p = os.path.normcase(protected_path)
+        if norm_p == norm_wt:
+            return True
+        with contextlib.suppress(ValueError):
+            if os.path.commonpath([norm_wt, norm_p]) == norm_wt:
+                return True
+    return False
+
+
 def _is_worktree_safe_to_prune(wt: dict[str, str], protected_paths: set[str]) -> bool:
     """Returns True only when a linked worktree is unlocked, non-protected, and provably clean."""
-    wt_path = _canonical_path(wt["path"])
-    if wt_path in protected_paths or wt.get("locked") == "true":
+    raw_path = wt.get("path")
+    if not raw_path:
+        return False
+    wt_path = _canonical_path(raw_path)
+    if _is_path_protected(wt_path, protected_paths) or wt.get("locked") == "true":
         return False
     if not os.path.exists(wt_path):
         return True
@@ -179,7 +193,7 @@ def _prune_single_candidate(
             return None, False
         wt_path = os.path.abspath(wt["path"])
         if os.path.exists(wt_path):
-            rm_res = _run_git(repo_root, "worktree", "remove", wt_path)
+            rm_res = _run_git(repo_root, "worktree", "remove", "--", wt_path)
             if not (rm_res and rm_res.returncode == 0):
                 return None, False
         else:
@@ -188,7 +202,7 @@ def _prune_single_candidate(
                 return None, False
         pruned_wt = {"branch": branch, "path": wt_path}
 
-    del_res = _run_git(repo_root, "branch", "-D", branch)
+    del_res = _run_git(repo_root, "branch", "-D", "--", branch)
     return pruned_wt, bool(del_res and del_res.returncode == 0)
 
 
@@ -213,7 +227,9 @@ def _detect_protected_branches(repo_root: str, invoking_dir: str | None = None) 
     remote_res = _run_git(repo_root, "symbolic-ref", "refs/remotes/origin/HEAD", "--short")
     remote_head = remote_res.stdout.strip() if remote_res and remote_res.returncode == 0 else ""
     default_branch = remote_head.replace("origin/", "") if remote_head else "main"
-    protected = {"main", "master", "develop", default_branch, current_branch}
+    protected = {"main", "master", "develop", default_branch}
+    if current_branch and current_branch != "HEAD":
+        protected.add(current_branch)
     if invoking_dir:
         inv_res = _run_git(invoking_dir, "rev-parse", "--abbrev-ref", "HEAD")
         inv_branch = inv_res.stdout.strip() if inv_res and inv_res.returncode == 0 else ""
@@ -272,8 +288,8 @@ def prune_merged_branches_and_worktrees(cwd: str | None = None, quiet: bool = Fa
     worktrees = _parse_porcelain_worktrees(wt_res.stdout)
     branch_to_wt = {wt["branch"]: wt for wt in worktrees if "branch" in wt}
     main_wt_path = _canonical_path(worktrees[0]["path"]) if worktrees else _canonical_path(repo_root)
-    invoking_root = resolve_worktree_root(start_dir) or _canonical_path(start_dir)
-    protected_paths = {main_wt_path, _canonical_path(invoking_root)}
+    invoking_root = resolve_worktree_root(start_dir) or start_dir
+    protected_paths = {main_wt_path, invoking_root}
 
     pruned_worktrees: list[dict[str, str]] = []
     pruned_branches: list[str] = []

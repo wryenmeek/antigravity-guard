@@ -182,7 +182,9 @@ def test_prune_preserves_clean_zero_commit_invoking_worktree(tmp_path: Path) -> 
         env=env,
     )
 
-    res = guard_cli.prune_merged_branches_and_worktrees(str(wt_dir), quiet=True)
+    nested_dir = wt_dir / "nested" / "sub"
+    nested_dir.mkdir(parents=True)
+    res = guard_cli.prune_merged_branches_and_worktrees(str(nested_dir), quiet=True)
     assert res["pruned_branches"] == ["feat/stale-merged"]
     assert wt_dir.is_dir()
     head_branch = subprocess.run(
@@ -197,7 +199,7 @@ def test_prune_preserves_clean_zero_commit_invoking_worktree(tmp_path: Path) -> 
 
 
 def test_prune_skips_staged_dirty_and_locked_secondary_worktrees(tmp_path: Path) -> None:
-    """Prune skips staged, unstaged-dirty/untracked, and locked secondary worktrees while removing clean ones."""
+    """Prune skips staged, unstaged-dirty, untracked-only, and locked secondary worktrees while removing clean ones."""
     repo = tmp_path / "repo"
     _init_disposable_repo(repo)
     env = _clean_git_env()
@@ -205,11 +207,13 @@ def test_prune_skips_staged_dirty_and_locked_secondary_worktrees(tmp_path: Path)
     clean_wt = repo / ".worktrees" / "clean-wt"
     staged_wt = repo / ".worktrees" / "staged-wt"
     dirty_wt = repo / ".worktrees" / "dirty-wt"
+    untracked_wt = repo / ".worktrees" / "untracked-only-wt"
     locked_wt = repo / ".worktrees" / "locked-wt"
     for branch, wt in (
         ("feat/clean-merged", clean_wt),
         ("feat/staged-wt", staged_wt),
         ("feat/dirty-wt", dirty_wt),
+        ("feat/untracked-only-wt", untracked_wt),
         ("feat/locked-wt", locked_wt),
     ):
         subprocess.run(
@@ -229,7 +233,9 @@ def test_prune_skips_staged_dirty_and_locked_secondary_worktrees(tmp_path: Path)
         env=env,
     )
     (dirty_wt / "tracked.txt").write_text("unstaged edit\n", encoding="utf-8")
-    (dirty_wt / "untracked.txt").write_text("untracked work\n", encoding="utf-8")
+    nested_untracked = untracked_wt / "sub" / "note.txt"
+    nested_untracked.parent.mkdir(parents=True)
+    nested_untracked.write_text("nested untracked\n", encoding="utf-8")
     subprocess.run(
         ["git", "-C", str(repo), "worktree", "lock", str(locked_wt)],
         check=True,
@@ -245,7 +251,8 @@ def test_prune_skips_staged_dirty_and_locked_secondary_worktrees(tmp_path: Path)
     assert (staged_wt / "staged.txt").read_text(encoding="utf-8") == "staged work\n"
     assert dirty_wt.is_dir()
     assert (dirty_wt / "tracked.txt").read_text(encoding="utf-8") == "unstaged edit\n"
-    assert (dirty_wt / "untracked.txt").read_text(encoding="utf-8") == "untracked work\n"
+    assert untracked_wt.is_dir()
+    assert nested_untracked.read_text(encoding="utf-8") == "nested untracked\n"
     assert locked_wt.is_dir()
 
     branches = subprocess.run(
@@ -258,5 +265,6 @@ def test_prune_skips_staged_dirty_and_locked_secondary_worktrees(tmp_path: Path)
     ).stdout
     assert "feat/staged-wt" in branches
     assert "feat/dirty-wt" in branches
+    assert "feat/untracked-only-wt" in branches
     assert "feat/locked-wt" in branches
     assert "feat/clean-merged" not in branches
