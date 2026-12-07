@@ -253,3 +253,151 @@ def test_verify_skills_non_staged_uses_git_commit_timestamp_not_checkout_mtime(
     )
     res = _run_cli(["verify-skills", "--cwd", str(repo)])
     assert res.returncode == 0, res.stdout + res.stderr
+
+
+def test_subagent_skill_receipts_propagate_into_commit_footers(
+    git_worktree_env: GitWorktreeFixture,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """#37: Child subagent skill reads propagate into collect_pending_footers and load_skill_receipts."""
+    from antigravity_guard import skill_receipts
+
+    repo = git_worktree_env.repo_dir
+    plugin_data = tmp_path / "pdata"
+    monkeypatch.setenv("PLUGIN_DATA", str(plugin_data))
+
+    parent_cid = "aaaaaaaa-bbbb-4ccc-8ddd-111111111111"
+    child_cid = "cccccccc-dddd-4eee-8fff-222222222222"
+    unrelated_cid = "99999999-8888-4777-8666-333333333333"
+
+    # Unrelated historical footer older than parent subagent spawn
+    git_dir = repo / ".git"
+    (git_dir / "SKILL_FOOTERS").write_text(
+        f"validated-by: stale-skill at 2020-01-01T00:00:00Z (sessionId {unrelated_cid}, resultType read_file)\n",
+        encoding="utf-8",
+    )
+
+    for skill_name in ("ce-code-review", "ce-simplify-code"):
+        md = repo / ".github" / "skills" / skill_name / "SKILL.md"
+        md.parent.mkdir(parents=True, exist_ok=True)
+        md.write_text(f"---\nname: {skill_name}\n---\n", encoding="utf-8")
+
+    # Parent spawns subagent
+    spawn_ev = {
+        "conversationId": parent_cid,
+        "cwd": str(repo),
+        "toolCall": {"name": "invoke_subagent", "args": {"TypeName": "self", "Role": "Reviewer"}},
+    }
+    with patch("sys.stdin", io.StringIO(json.dumps(spawn_ev))), patch("sys.stdout", io.StringIO()):
+        cli.handle_post_tool_hook()
+
+    # Child subagent reads both SKILL.md files
+    for skill_name in ("ce-code-review", "ce-simplify-code"):
+        md = repo / ".github" / "skills" / skill_name / "SKILL.md"
+        read_ev = {
+            "conversationId": child_cid,
+            "cwd": str(repo),
+            "toolCall": {"name": "read_file", "args": {"Path": str(md)}},
+        }
+        with patch("sys.stdin", io.StringIO(json.dumps(read_ev))), patch("sys.stdout", io.StringIO()):
+            cli.handle_post_tool_hook()
+
+    transcript = tmp_path / "parent_transcript.jsonl"
+    transcript.write_text(
+        json.dumps({"tool": "invoke_subagent", "result": f"Created the following subagent: {child_cid}"}) + "\n",
+        encoding="utf-8",
+    )
+
+    footers = skill_receipts.collect_pending_footers(repo, session_id=parent_cid, transcript_path=transcript)
+    joined = "\n".join(footers)
+    assert "validated-by: ce-code-review at " in joined
+    assert "validated-by: ce-simplify-code at " in joined
+    assert f"(sessionId {child_cid}, " in joined
+    assert "stale-skill" not in joined
+
+    # Also test $PLUGIN_DATA-only fallback with parent session_id + transcript_path
+    (repo / ".github" / "hooks" / "state" / "skill-receipts.jsonl").unlink()
+    allowed = {parent_cid} | skill_receipts._extract_child_subagent_ids(transcript)
+    loaded = skill_receipts.load_skill_receipts(repo, session_id=parent_cid, allowed_sessions=allowed)
+    assert {r["skill"] for r in loaded if r["skill"] in {"ce-code-review", "ce-simplify-code"}} == {
+        "ce-code-review",
+        "ce-simplify-code",
+    }
+
+
+def test_verify_skills_post_commit_honors_validated_by_trailers_and_pre_commit_receipts(
+    git_worktree_env: GitWorktreeFixture,
+) -> None:
+    """#37: Non-staged verify_skills honors commit `validated-by:` trailers and pre-commit receipts without re-reads."""
+    from antigravity_guard import skill_receipts
+
+    repo = git_worktree_env.repo_dir
+    req_file = repo / ".github" / "required-skills.json"
+    req_file.parent.mkdir(parents=True)
+    req_file.write_text(
+        json.dumps({"rules": [{"pattern": "*.py", "required_skills": ["ce-code-review"], "enforcement": "gate"}]}),
+        encoding="utf-8",
+    )
+    py_file = repo / "app.py"
+    py_file.write_text("x = 1\n", encoding="utf-8")
+    subprocess.run(
+        ["git", "-C", str(repo), "add", "app.py", ".github/required-skills.json"],
+        check=True,
+        capture_output=True,
+        timeout=15,
+        env=_clean_git_env(),
+    )
+    env_t1 = dict(_clean_git_env(), GIT_COMMITTER_DATE="2026-06-01T10:00:00Z", GIT_AUTHOR_DATE="2026-06-01T10:00:00Z")
+    subprocess.run(
+        [
+            "git",
+            "-C",
+            str(repo),
+            "commit",
+            "-m",
+            "feat: initial commit",
+            "-m",
+            "validated-by: ce-code-review at 2026-06-01T09:59:00Z (sessionId s1, resultType read_file)",
+        ],
+        check=True,
+        capture_output=True,
+        timeout=15,
+        env=env_t1,
+    )
+
+    # Case A: Commit trailer alone passes with zero JSONL receipts
+    ok_trailer, msg_trailer = skill_receipts.verify_skills(repo, staged_only=False)
+    assert ok_trailer, msg_trailer
+
+    # Case B: Second commit without trailer, but pre-commit JSONL receipt between commit 1 (10:00) and commit 2 (12:00)
+    py_file.write_text("x = 2\n", encoding="utf-8")
+    subprocess.run(
+        ["git", "-C", str(repo), "add", "app.py"], check=True, capture_output=True, timeout=15, env=_clean_git_env()
+    )
+    env_t2 = dict(_clean_git_env(), GIT_COMMITTER_DATE="2026-06-01T12:00:00Z", GIT_AUTHOR_DATE="2026-06-01T12:00:00Z")
+    subprocess.run(
+        ["git", "-C", str(repo), "commit", "-m", "feat: second commit without trailer"],
+        check=True,
+        capture_output=True,
+        timeout=15,
+        env=env_t2,
+    )
+
+    # Receipt older than commit 1 (09:00) must fail
+    state_file = repo / ".github" / "hooks" / "state" / "skill-receipts.jsonl"
+    state_file.parent.mkdir(parents=True, exist_ok=True)
+    stale_epoch = skill_receipts._parse_iso_epoch("2026-06-01T09:00:00Z")
+    state_file.write_text(
+        json.dumps({"skill": "ce-code-review", "epoch": stale_epoch, "sessionId": "s1"}) + "\n", encoding="utf-8"
+    )
+    ok_stale, _ = skill_receipts.verify_skills(repo, staged_only=False)
+    assert not ok_stale
+
+    # Pre-commit receipt at 11:30 (between prev commit 10:00 and commit 2 12:00) must pass!
+    pre_epoch = skill_receipts._parse_iso_epoch("2026-06-01T11:30:00Z")
+    state_file.write_text(
+        json.dumps({"skill": "ce-code-review", "epoch": pre_epoch, "sessionId": "s2"}) + "\n", encoding="utf-8"
+    )
+    ok_pre, msg_pre = skill_receipts.verify_skills(repo, staged_only=False)
+    assert ok_pre, msg_pre

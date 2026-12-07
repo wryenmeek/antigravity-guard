@@ -24,6 +24,7 @@ _VALIDATED_BY_RE = re.compile(
     r"^validated-by:\s+(?P<skill>\S+)\s+at\s+(?P<ts>\S+)\s+\(sessionId\s+(?P<sid>\S+),\s+resultType\s+(?P<rtype>\S+)\)$",
     re.IGNORECASE,
 )
+_UUID4_RE = re.compile(r"\b[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\b", re.IGNORECASE)
 
 
 def _clean_env() -> dict[str, str]:
@@ -239,39 +240,119 @@ def _read_receipt_jsonl(path: Path) -> list[dict[str, Any]]:
     return rows
 
 
-def load_skill_receipts(repo_root: Path, session_id: str | None = None) -> list[dict[str, Any]]:
-    """Loads repo skill receipts first, falling back to `$PLUGIN_DATA` filtered by repo and session."""
+def _parse_iso_epoch(ts: str) -> float | None:
+    """Parses an ISO-8601 timestamp into UTC epoch seconds, returning None on invalid input."""
+    cleaned = ts.strip()
+    if not cleaned:
+        return None
+    with contextlib.suppress(ValueError):
+        return datetime.fromisoformat(cleaned.replace("Z", "+00:00")).timestamp()
+    return None
+
+
+def _extract_child_subagent_ids(transcript_path: str | Path | None) -> set[str]:
+    """Extracts child subagent UUIDv4 IDs spawned from a parent transcript file."""
+    if not transcript_path:
+        return set()
+    path = Path(transcript_path)
+    if not path.is_file():
+        return set()
+    child_ids: set[str] = set()
+    with contextlib.suppress(OSError):
+        for line in path.read_text(encoding="utf-8", errors="ignore").splitlines():
+            if "Created the following subagent:" in line or "invoke_subagent" in line:
+                child_ids.update(m.lower() for m in _UUID4_RE.findall(line))
+    return child_ids
+
+
+def _read_plugin_data_rows(repo_root: Path) -> list[dict[str, Any]]:
+    """Reads `$PLUGIN_DATA/skill-receipts.jsonl` entries matching `repo_root`."""
+    plugin_data = os.getenv("PLUGIN_DATA", "").strip()
+    if not plugin_data:
+        return []
+    resolved_repo = repo_root.resolve()
+    rows: list[dict[str, Any]] = []
+    for row in _read_receipt_jsonl(Path(plugin_data).resolve() / "skill-receipts.jsonl"):
+        row_repo = str(row.get("repoRoot") or "")
+        if row_repo and Path(row_repo).resolve() != resolved_repo:
+            continue
+        rows.append(row)
+    return rows
+
+
+def _earliest_subagent_epoch(repo_root: Path, session_id: str | None) -> float | None:
+    """Finds earliest `invoke_subagent` receipt epoch recorded by `session_id` in `repo_root`."""
+    if not session_id:
+        return None
+    repo_rows = _read_receipt_jsonl(repo_root.resolve() / ".github" / "hooks" / "state" / "skill-receipts.jsonl")
+    epochs: list[float] = []
+    for row in [*repo_rows, *_read_plugin_data_rows(repo_root)]:
+        if row.get("tool") == "invoke_subagent" and str(row.get("sessionId") or "") == session_id:
+            with contextlib.suppress(TypeError, ValueError):
+                epochs.append(float(row["epoch"]))
+    return min(epochs) if epochs else None
+
+
+def load_skill_receipts(
+    repo_root: Path,
+    session_id: str | None = None,
+    *,
+    allowed_sessions: set[str] | None = None,
+) -> list[dict[str, Any]]:
+    """Loads repo skill receipts first, falling back to `$PLUGIN_DATA` filtered by repo and session/subagents."""
     resolved_repo = repo_root.resolve()
     repo_rows = _read_receipt_jsonl(resolved_repo / ".github" / "hooks" / "state" / "skill-receipts.jsonl")
-    plugin_data = os.getenv("PLUGIN_DATA", "").strip()
+    sids = allowed_sessions if allowed_sessions is not None else ({session_id} if session_id else None)
+    subagent_since = _earliest_subagent_epoch(resolved_repo, session_id) if session_id else None
     plugin_rows: list[dict[str, Any]] = []
-    if plugin_data:
-        for row in _read_receipt_jsonl(Path(plugin_data).resolve() / "skill-receipts.jsonl"):
-            row_repo = str(row.get("repoRoot") or "")
-            if row_repo and Path(row_repo).resolve() != resolved_repo:
+    for row in _read_plugin_data_rows(resolved_repo):
+        if sids:
+            row_sid = str(row.get("sessionId") or "")
+            row_epoch = float(row.get("epoch", 0.0))
+            if row_sid not in sids and (subagent_since is None or row_epoch < subagent_since - 5.0):
                 continue
-            if session_id and str(row.get("sessionId") or "") != session_id:
-                continue
-            plugin_rows.append(row)
+        plugin_rows.append(row)
     return [*repo_rows, *plugin_rows]
 
 
-def collect_pending_footers(repo_root: Path, session_id: str | None = None) -> list[str]:
-    """Reads validated-by footers from `<git-dir>/SKILL_FOOTERS` for commit injection."""
+def _footer_matches_session(
+    match: re.Match[str],
+    allowed_sids: set[str] | None,
+    subagent_since: float | None,
+) -> bool:
+    """Returns True if a `validated-by:` footer belongs to the session or its spawned subagents."""
+    if allowed_sids is None or match.group("sid") in allowed_sids:
+        return True
+    if subagent_since is None:
+        return False
+    ts_epoch = _parse_iso_epoch(match.group("ts"))
+    return ts_epoch is not None and ts_epoch >= subagent_since - 5.0
+
+
+def collect_pending_footers(
+    repo_root: Path,
+    session_id: str | None = None,
+    *,
+    transcript_path: str | Path | None = None,
+) -> list[str]:
+    """Reads validated-by footers from `<git-dir>/SKILL_FOOTERS` for commit injection (including subagents)."""
     footer_file = _resolve_git_dir(repo_root) / "SKILL_FOOTERS"
     if not footer_file.is_file():
         return []
-    footers: list[str] = []
+    allowed_sids = ({session_id} | _extract_child_subagent_ids(transcript_path)) if session_id else None
+    subagent_since = _earliest_subagent_epoch(repo_root, session_id) if session_id else None
+    newest_by_skill: dict[str, tuple[float, str]] = {}
     for raw_line in footer_file.read_text(encoding="utf-8", errors="ignore").splitlines():
         line = raw_line.strip()
         match = _VALIDATED_BY_RE.match(line)
-        if not match:
+        if not match or not _footer_matches_session(match, allowed_sids, subagent_since):
             continue
-        if session_id and match.group("sid") != session_id:
-            continue
-        if line not in footers:
-            footers.append(line)
-    return footers
+        norm_skill = _normalize_skill_name(match.group("skill"))
+        ts_epoch = _parse_iso_epoch(match.group("ts")) or 0.0
+        prev = newest_by_skill.get(norm_skill)
+        if prev is None or ts_epoch >= prev[0]:
+            newest_by_skill[norm_skill] = (ts_epoch, line)
+    return [entry[1] for entry in newest_by_skill.values()]
 
 
 def _git_files(repo_root: Path, staged_only: bool) -> list[str]:
@@ -419,6 +500,125 @@ def validate_required_skills_config(repo_root: Path) -> list[str]:
     return errors
 
 
+def _extract_commit_validated_skills(commit_body: str) -> set[str]:
+    """Extracts normalized skill names from `validated-by:` trailers in a commit message."""
+    skills: set[str] = set()
+    for line in commit_body.splitlines():
+        match = _VALIDATED_BY_RE.match(line.strip())
+        if match:
+            skills.add(_normalize_skill_name(match.group("skill")))
+    return skills
+
+
+def _parent_commit_timestamp(repo_root: Path, sha: str) -> float:
+    """Returns committer timestamp of `sha^` when a file has only one commit, else 0.0."""
+    res = subprocess.run(
+        ["git", "-C", str(repo_root), "log", "-1", "--format=%ct", f"{sha}^"],
+        capture_output=True,
+        text=True,
+        timeout=5,
+        check=False,
+        env=_clean_env(),
+    )
+    if res.returncode == 0 and res.stdout.strip().isdigit():
+        return float(res.stdout.strip())
+    return 0.0
+
+
+def _latest_commit_meta(repo_root: Path, rel_path: str) -> tuple[float, set[str], float] | None:
+    """Returns `(commit_ts, validated_skills, prev_ts)` for the newest commit touching `rel_path`."""
+    res = subprocess.run(
+        ["git", "-C", str(repo_root), "log", "-2", "--format=%H%x1f%ct%x1f%B%x1e", "--", rel_path],
+        capture_output=True,
+        text=True,
+        timeout=5,
+        check=False,
+        env=_clean_env(),
+    )
+    if res.returncode != 0 or not res.stdout.strip():
+        return None
+    records = [rec.strip() for rec in res.stdout.split("\x1e") if rec.strip()]
+    first_parts = records[0].split("\x1f", 2)
+    if len(first_parts) < 2 or not first_parts[1].strip().isdigit():
+        return None
+    sha, commit_ts = first_parts[0].strip(), float(first_parts[1].strip())
+    body = first_parts[2] if len(first_parts) > 2 else ""
+    prev_ts = 0.0
+    if len(records) > 1:
+        second_parts = records[1].split("\x1f", 2)
+        if len(second_parts) >= 2 and second_parts[1].strip().isdigit():
+            prev_ts = float(second_parts[1].strip())
+    elif sha:
+        prev_ts = _parent_commit_timestamp(repo_root, sha)
+    return commit_ts, _extract_commit_validated_skills(body), prev_ts
+
+
+def _commit_context_for_files(repo_root: Path, matched_files: list[str]) -> tuple[float, set[str], float]:
+    """Aggregates `(newest_ts, commit_skills, prev_ts)` for files matched by a skill rule."""
+    metas = [m for f in matched_files if (m := _latest_commit_meta(repo_root, f)) is not None]
+    if not metas:
+        newest_mtime = max((repo_root / f).stat().st_mtime for f in matched_files)
+        return newest_mtime, set(), 0.0
+    newest_ts = max(m[0] for m in metas)
+    commit_skills: set[str] = set()
+    prev_ts = 0.0
+    for ts, skills, pts in metas:
+        if ts == newest_ts:
+            commit_skills.update(skills)
+            prev_ts = max(prev_ts, pts)
+    return newest_ts, commit_skills, prev_ts
+
+
+def _required_skill_commit_context(
+    repo_root: Path,
+    files: list[str],
+    rules: list[dict[str, Any]],
+) -> dict[str, tuple[float, set[str], float]]:
+    """Maps required non-advisory skills to `(newest_ts, commit_validated_skills, prev_ts)`."""
+    required: dict[str, tuple[float, set[str], float]] = {}
+    for rule in rules:
+        if str(rule.get("enforcement", "gate")).lower() == "advisory":
+            continue
+        pattern = str(rule.get("pattern") or "")
+        matched = [f for f in files if pattern and _pattern_matches(f, pattern) and (repo_root / f).is_file()]
+        if not matched:
+            continue
+        newest_ts, commit_skills, prev_ts = _commit_context_for_files(repo_root, matched)
+        for skill in rule.get("required_skills", []):
+            name = str(skill).strip()
+            if not name:
+                continue
+            prev_entry = required.get(name)
+            if prev_entry is None or newest_ts > prev_entry[0]:
+                required[name] = (newest_ts, set(commit_skills), prev_ts)
+            elif newest_ts == prev_entry[0]:
+                prev_entry[1].update(commit_skills)
+                required[name] = (newest_ts, prev_entry[1], max(prev_entry[2], prev_ts))
+    return required
+
+
+def _collect_missing_or_stale_committed_skills(
+    required_ctx: dict[str, tuple[float, set[str], float]],
+    receipts: list[dict[str, Any]],
+) -> list[str]:
+    """Checks committed files against commit `validated-by:` trailers and pre/post-commit receipts."""
+    missing_or_stale: list[str] = []
+    for skill_name, (newest_ts, commit_skills, prev_ts) in sorted(required_ctx.items()):
+        norm_required = _normalize_skill_name(skill_name)
+        if norm_required in commit_skills:
+            continue
+        matching = [
+            float(r.get("epoch", 0.0))
+            for r in receipts
+            if _normalize_skill_name(str(r.get("skill") or "")) == norm_required
+        ]
+        covered = any(ep >= newest_ts or prev_ts < ep <= newest_ts for ep in matching)
+        if not covered:
+            state = "stale receipt" if matching else "missing receipt"
+            missing_or_stale.append(f"{skill_name} ({state})")
+    return missing_or_stale
+
+
 def _collect_missing_or_stale_skills(
     required: dict[str, float],
     receipts: list[dict[str, Any]],
@@ -443,8 +643,9 @@ def verify_skills(
     *,
     staged_only: bool = True,
     session_id: str | None = None,
+    transcript_path: str | Path | None = None,
 ) -> tuple[bool, str]:
-    """Verifies `.github/required-skills.json` receipts exist and are fresher than staged edits."""
+    """Verifies `.github/required-skills.json` receipts or commit trailers cover changed files."""
     repo_root = _resolve_repo_root(cwd)
     config_file = repo_root / ".github" / "required-skills.json"
     if not config_file.is_file():
@@ -455,22 +656,27 @@ def verify_skills(
         return False, "Invalid .github/required-skills.json:\n" + "\n".join(f"  - {e}" for e in config_errors)
 
     cfg = json.loads(config_file.read_text(encoding="utf-8"))
-    rules = cfg.get("rules", []) if isinstance(cfg, dict) else []
+    rules = [r for r in (cfg.get("rules", []) if isinstance(cfg, dict) else []) if isinstance(r, dict)]
     files = _git_files(repo_root, staged_only=staged_only)
-    required = _required_skill_mtimes(
-        repo_root,
-        files,
-        rules if isinstance(rules, list) else [],
-        staged_only=staged_only,
-    )
-    if not required:
-        return True, "No staged files require skill execution receipts."
+    allowed_sessions = ({session_id} | _extract_child_subagent_ids(transcript_path)) if session_id else None
+    receipts = load_skill_receipts(repo_root, session_id=session_id, allowed_sessions=allowed_sessions)
 
-    receipts = load_skill_receipts(repo_root, session_id=session_id)
-    missing_or_stale = _collect_missing_or_stale_skills(required, receipts)
+    if staged_only:
+        required = _required_skill_mtimes(repo_root, files, rules, staged_only=True)
+        if not required:
+            return True, "No staged files require skill execution receipts."
+        missing_or_stale = _collect_missing_or_stale_skills(required, receipts)
+        checked_names = sorted(required)
+    else:
+        required_ctx = _required_skill_commit_context(repo_root, files, rules)
+        if not required_ctx:
+            return True, "No committed files require skill execution receipts."
+        missing_or_stale = _collect_missing_or_stale_committed_skills(required_ctx, receipts)
+        checked_names = sorted(required_ctx)
+
     if missing_or_stale:
         return (
             False,
             f"Missing or stale skill receipts for: {', '.join(missing_or_stale)}. Read each required SKILL.md before committing.",
         )
-    return True, f"Verified fresh skill receipts for: {', '.join(sorted(required))}."
+    return True, f"Verified fresh skill receipts for: {', '.join(checked_names)}."
