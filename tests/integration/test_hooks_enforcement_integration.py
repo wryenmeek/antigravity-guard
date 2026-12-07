@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import io
 import json
+import shlex
 import subprocess
 import sys
 from pathlib import Path
@@ -221,3 +222,116 @@ def test_stop_hook_cli_scopes_session_commits_to_current_branch(
     )
     assert proc_triggered.returncode == 0
     assert json.loads(proc_triggered.stdout).get("decision") == "continue"
+
+
+def test_subagent_skill_receipts_flow_from_post_tool_through_commit_and_post_commit_verify(
+    git_worktree_env: GitWorktreeFixture,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """#37: invoke_subagent SKILL.md reads inject validated-by trailers on commit and pass post-commit verify."""
+    repo = git_worktree_env.repo_dir
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("PLUGIN_DATA", str(tmp_path / "pdata"))
+    parent_cid = "12345678-1234-4234-8234-1234567890aa"
+    child_cid = "87654321-4321-4321-8321-aaaaaaaaaaaa"
+
+    req = repo / ".github" / "required-skills.json"
+    req.parent.mkdir(parents=True)
+    req.write_text(
+        json.dumps(
+            {
+                "rules": [
+                    {
+                        "pattern": "*.py",
+                        "required_skills": ["ce-code-review", "ce-simplify-code"],
+                        "enforcement": "gate",
+                    }
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    for skill in ("ce-code-review", "ce-simplify-code"):
+        md = repo / ".github" / "skills" / skill / "SKILL.md"
+        md.parent.mkdir(parents=True, exist_ok=True)
+        md.write_text(f"---\nname: {skill}\n---\n", encoding="utf-8")
+
+    (repo / "service.py").write_text("def run() -> int:\n    return 1\n", encoding="utf-8")
+    subprocess.run(
+        ["git", "-C", str(repo), "add", "service.py", ".github/required-skills.json"],
+        check=True,
+        capture_output=True,
+        timeout=15,
+        env=_clean_git_env(),
+    )
+
+    # Parent invokes subagent; subagent reads both SKILL.md files
+    spawn_ev = {
+        "conversationId": parent_cid,
+        "cwd": str(repo),
+        "toolCall": {"name": "invoke_subagent", "args": {"TypeName": "self", "Role": "Code Reviewer"}},
+    }
+    with patch("sys.stdin", io.StringIO(json.dumps(spawn_ev))), patch("sys.stdout", io.StringIO()):
+        cli.handle_post_tool_hook()
+
+    for skill in ("ce-code-review", "ce-simplify-code"):
+        md = repo / ".github" / "skills" / skill / "SKILL.md"
+        read_ev = {
+            "conversationId": child_cid,
+            "cwd": str(repo),
+            "toolCall": {"name": "read_file", "args": {"Path": str(md)}},
+        }
+        with patch("sys.stdin", io.StringIO(json.dumps(read_ev))), patch("sys.stdout", io.StringIO()):
+            cli.handle_post_tool_hook()
+
+    transcript = tmp_path / "parent.jsonl"
+    transcript.write_text(
+        json.dumps({"tool": "invoke_subagent", "result": f"Created the following subagent: {child_cid}"}) + "\n",
+        encoding="utf-8",
+    )
+
+    commit_payload = {
+        "conversationId": parent_cid,
+        "cwd": str(repo),
+        "transcriptPath": str(transcript),
+        "toolCall": {"name": "run_command", "args": {"CommandLine": 'git commit -m "feat: add service"'}},
+    }
+    pre_out = io.StringIO()
+    with patch("sys.stdin", io.StringIO(json.dumps(commit_payload))), patch("sys.stdout", pre_out):
+        cli.handle_pre_tool_hook()
+
+    pre_res = json.loads(pre_out.getvalue())
+    assert pre_res["decision"] == "allow", pre_res
+    rewritten_cmd = pre_res["overwrite"]["CommandLine"]
+    assert "validated-by: ce-code-review at " in rewritten_cmd
+    assert "validated-by: ce-simplify-code at " in rewritten_cmd
+
+    # Execute the rewritten git commit command, then run local non-staged verify-skills (verify --verify-skill-receipts seam)
+    subprocess.run(
+        shlex.split(rewritten_cmd),
+        cwd=str(repo),
+        check=True,
+        capture_output=True,
+        timeout=15,
+        env=_clean_git_env(),
+    )
+    post_verify = subprocess.run(
+        [sys.executable, "-m", "antigravity_guard.cli", "verify-skills", "--cwd", str(repo)],
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=15,
+        env=dict(_clean_git_env(), HOME=str(tmp_path), PLUGIN_DATA=str(tmp_path / "pdata")),
+    )
+    assert post_verify.returncode == 0, post_verify.stdout + post_verify.stderr
+
+    # Also verify through `verify --pr <N> --verify-skill-receipts` CLI seam without post-commit re-reads
+    monkeypatch.chdir(repo)
+    with (
+        patch("sys.argv", ["antigravity-guard", "verify", "--pr", "12", "--verify-skill-receipts"]),
+        patch("antigravity_guard.cli.verify_pr_telemetry", return_value=(True, "Telemetry OK", {}, "abc1234")),
+        pytest.raises(SystemExit) as exc_info,
+    ):
+        cli.main()
+    assert exc_info.value.code == 0

@@ -210,6 +210,7 @@ def _check_commit_gates(
     payload: dict[str, Any],
     segments: list[list[str]] | None = None,
     commit_args: list[str] | None = None,
+    transcript_path: str | None = None,
 ) -> dict[str, Any] | None:
     """Blocks `--no-verify` and validates opt-in skill receipts & issue audit gates on commit."""
     if _NO_VERIFY_RE.search(cmd_line):
@@ -223,18 +224,22 @@ def _check_commit_gates(
     if not trusted_cwd:
         return None
 
-    ok_skills, skill_msg = verify_skills(trusted_cwd, staged_only=True, session_id=conv_id or None)
+    ok_skills, skill_msg = verify_skills(
+        trusted_cwd,
+        staged_only=True,
+        session_id=conv_id or None,
+        transcript_path=transcript_path,
+    )
     if not ok_skills:
         return {"decision": "deny", "reason": f"[ANTIGRAVITY SKILL GATE BLOCKED]\n{skill_msg}"}
 
     repo_root = _resolve_repo_root(trusted_cwd)
     extra_staged = _extract_chained_git_add_paths(segments or [], repo_root)
-    transcript = payload.get("transcriptPath")
     ok_issue, issue_msg = verify_issue_audits(
         trusted_cwd,
         mode="commit",
         commit_msg=commit_msg_text or cmd_line,
-        transcript_path=str(transcript) if transcript else None,
+        transcript_path=transcript_path,
         verify_transcripts=True,
         extra_staged_paths=extra_staged,
     )
@@ -243,14 +248,23 @@ def _check_commit_gates(
     return None
 
 
-def _collect_commit_trailers(cmd_line: str, conv_id: str, trusted_cwd: str | None) -> list[str]:
+def _collect_commit_trailers(
+    cmd_line: str,
+    conv_id: str,
+    trusted_cwd: str | None,
+    transcript_path: str | Path | None = None,
+) -> list[str]:
     """Assembles session ID and fresh validated-by footers not already present in cmd_line."""
     trailers: list[str] = []
     if conv_id and "Antigravity-Session-ID" not in cmd_line:
         trailers.append(f"Antigravity-Session-ID: {conv_id}")
     if trusted_cwd:
         repo_root = _resolve_repo_root(trusted_cwd)
-        for footer in collect_pending_footers(repo_root, session_id=conv_id or None):
+        for footer in collect_pending_footers(
+            repo_root,
+            session_id=conv_id or None,
+            transcript_path=transcript_path,
+        ):
             if footer not in cmd_line:
                 trailers.append(footer)
     return trailers
@@ -289,11 +303,26 @@ def _handle_commit_hook(
 ) -> dict[str, Any] | None:
     """Enforces commit pre-gates, `-F` path-traversal safety, and trailer/footer injection."""
     trusted_cwd = resolve_trusted_cwd(raw_cwd) if raw_cwd else None
-    gate_denial = _check_commit_gates(cmd_line, conv_id, trusted_cwd, payload, segments, commit_args)
+    raw_transcript = payload.get("transcriptPath")
+    transcript_path = str(raw_transcript) if raw_transcript else None
+    gate_denial = _check_commit_gates(
+        cmd_line,
+        conv_id,
+        trusted_cwd,
+        payload,
+        segments,
+        commit_args,
+        transcript_path=transcript_path,
+    )
     if gate_denial is not None:
         return gate_denial
 
-    trailers = _collect_commit_trailers(cmd_line, conv_id, trusted_cwd)
+    trailers = _collect_commit_trailers(
+        cmd_line,
+        conv_id,
+        trusted_cwd,
+        transcript_path=transcript_path,
+    )
     if not trailers:
         return None
 
