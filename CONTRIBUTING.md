@@ -28,7 +28,7 @@ Quality, coding, and harness hook standards, architectural contracts, and releas
 2. **Commit Message Path-Traversal Protection**:
    - Resolve `git commit -F <path>` relative to the validated repository root and enforce `is_relative_to(repo_root)`. Deny escapes loudly rather than swallowing `OSError`.
 3. **Complexity & Security Budget**:
-   - Every function in `src/antigravity_guard/` MUST keep McCabe AST complexity `<= 10` (`ruff check --select C901 --config 'lint.mccabe.max-complexity=10' src/`, `0` violations `>= 15` under `infigraph`).
+   - Every function in `src/` MUST keep McCabe AST complexity `<= 10` (enforced automatically by `uv run --locked ruff check .` via `[tool.ruff.lint.mccabe]` in `pyproject.toml`, with `0` violations `>= 15` under `infigraph`).
    - `infigraph check` / `infigraph taint` must report `0` new security or taint findings in `src/antigravity_guard/`.
 4. **Coverage & Dual-Tier Validation**:
    - `pytest --cov=antigravity_guard --cov-fail-under=90` across both `tests/unit/` and `tests/integration/` (real git worktrees, real SQLite protobuf DBs, and clean wheel builds).

@@ -52,11 +52,14 @@ target-version = "py311"
 line-length = 120
 
 [tool.ruff.lint]
-select = ["E", "F", "UP", "B", "SIM", "I", "S"]
+select = ["E", "F", "UP", "B", "SIM", "I", "S", "C901"]
 ignore = ["E501"]
 
+[tool.ruff.lint.mccabe]
+max-complexity = 10
+
 [tool.ruff.lint.per-file-ignores]
-"tests/**/*.py" = ["S101", "S108", "S603", "S607"]
+"tests/**/*.py" = ["C901", "S101", "S108", "S603", "S607"]
 "src/**/*.py" = ["S603", "S607"]
 
 [tool.ty.environment]
