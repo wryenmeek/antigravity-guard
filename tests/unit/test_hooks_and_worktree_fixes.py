@@ -233,3 +233,137 @@ def test_prune_removes_untracked_verified_complete_ledgers_only(
     assert not untracked_done.exists()
     assert untracked_open.exists()
     assert tracked_ledger.exists()
+
+
+def test_parse_porcelain_worktrees_detects_locked() -> None:
+    """`locked` and `locked <reason>` entries set `locked: true` on parsed worktrees."""
+    porcelain = (
+        "worktree /tmp/repo\nbranch refs/heads/main\n\n"
+        "worktree /tmp/repo/.worktrees/w1\nbranch refs/heads/feat/w1\nlocked\n\n"
+        "worktree /tmp/repo/.worktrees/w2\nbranch refs/heads/feat/w2\nlocked active work\n"
+    )
+    parsed = git_worktree._parse_porcelain_worktrees(porcelain)
+    assert len(parsed) == 3
+    assert "locked" not in parsed[0]
+    assert parsed[1]["locked"] == "true"
+    assert parsed[2]["locked"] == "true"
+
+
+def test_prune_skips_when_worktree_status_or_list_unreadable(tmp_path: Path) -> None:
+    """Unknown/unreadable git status or worktree list fails closed without removing worktree or branch."""
+    repo_dir = tmp_path / "repo"
+    wt_dir = repo_dir / ".worktrees" / "wt"
+    repo_dir.mkdir(parents=True)
+    wt_dir.mkdir(parents=True)
+    calls: list[tuple[str, ...]] = []
+
+    def _fake_status_fail(repo_dir_arg: str, *args: str, timeout: int = 10) -> subprocess.CompletedProcess[str] | None:
+        calls.append(args)
+        if args[:2] == ("rev-parse", "--git-common-dir"):
+            return subprocess.CompletedProcess(["git"], 0, str(repo_dir / ".git"), "")
+        if args[:2] == ("rev-parse", "--abbrev-ref"):
+            return subprocess.CompletedProcess(["git"], 0, "main", "")
+        if args[:2] == ("worktree", "list"):
+            return subprocess.CompletedProcess(
+                ["git"],
+                0,
+                f"worktree {repo_dir}\nbranch refs/heads/main\n\nworktree {wt_dir}\nbranch refs/heads/feat/u\n",
+                "",
+            )
+        if args[:2] == ("branch", "--merged"):
+            return subprocess.CompletedProcess(["git"], 0, "  feat/u\n", "")
+        if args[:2] == ("status", "--porcelain"):
+            return subprocess.CompletedProcess(["git"], 128, "", "fatal: unreadable")
+        return subprocess.CompletedProcess(["git"], 0, "", "")
+
+    with patch.object(git_worktree, "_run_git", side_effect=_fake_status_fail):
+        res = git_worktree.prune_merged_branches_and_worktrees(str(repo_dir), quiet=True)
+    assert res["pruned_branches"] == []
+    assert res["pruned_worktrees"] == []
+    assert all(call[:2] not in {("worktree", "remove"), ("branch", "-D")} for call in calls)
+
+    # Also fail closed when `git worktree list --porcelain` fails
+    list_calls: list[tuple[str, ...]] = []
+
+    def _fake_list_fail(repo_dir_arg: str, *args: str, timeout: int = 10) -> subprocess.CompletedProcess[str] | None:
+        list_calls.append(args)
+        if args[:2] == ("rev-parse", "--git-common-dir"):
+            return subprocess.CompletedProcess(["git"], 0, str(repo_dir / ".git"), "")
+        if args[:2] == ("rev-parse", "--abbrev-ref"):
+            return subprocess.CompletedProcess(["git"], 0, "main", "")
+        if args[:2] == ("worktree", "list"):
+            return None
+        return subprocess.CompletedProcess(["git"], 0, "", "")
+
+    with patch.object(git_worktree, "_run_git", side_effect=_fake_list_fail):
+        res_list = git_worktree.prune_merged_branches_and_worktrees(str(repo_dir), quiet=True)
+    assert res_list == {"pruned_branches": [], "pruned_worktrees": [], "pruned_ledgers": []}
+    assert all(call[:2] not in {("worktree", "remove"), ("branch", "-D")} for call in list_calls)
+
+
+def test_prune_single_candidate_fails_closed_on_worktree_remove_error(tmp_path: Path) -> None:
+    """If `git worktree remove` or stale `worktree prune` fails, branch deletion is skipped."""
+    repo_dir = tmp_path / "repo"
+    wt_dir = repo_dir / ".worktrees" / "wt"
+    repo_dir.mkdir(parents=True)
+    wt_dir.mkdir(parents=True)
+    calls: list[tuple[str, ...]] = []
+
+    def _fake_git(repo_dir_arg: str, *args: str, timeout: int = 10) -> subprocess.CompletedProcess[str]:
+        calls.append(args)
+        if args[:2] == ("rev-parse", "--git-common-dir"):
+            return subprocess.CompletedProcess(["git"], 0, str(repo_dir / ".git"), "")
+        if args[:2] == ("rev-parse", "--abbrev-ref"):
+            return subprocess.CompletedProcess(["git"], 0, "main", "")
+        if args[:2] == ("worktree", "list"):
+            return subprocess.CompletedProcess(
+                ["git"],
+                0,
+                f"worktree {repo_dir}\nbranch refs/heads/main\n\nworktree {wt_dir}\nbranch refs/heads/feat/b\n",
+                "",
+            )
+        if args[:2] == ("branch", "--merged"):
+            return subprocess.CompletedProcess(["git"], 0, "  feat/b\n", "")
+        if args[:2] == ("status", "--porcelain"):
+            return subprocess.CompletedProcess(["git"], 0, "", "")
+        if args[:2] == ("worktree", "remove"):
+            return subprocess.CompletedProcess(["git"], 1, "", "error: cannot remove")
+        return subprocess.CompletedProcess(["git"], 0, "", "")
+
+    with patch.object(git_worktree, "_run_git", side_effect=_fake_git):
+        res = git_worktree.prune_merged_branches_and_worktrees(str(repo_dir), quiet=True)
+
+    assert res["pruned_branches"] == []
+    assert res["pruned_worktrees"] == []
+    assert all(call[:2] != ("branch", "-D") for call in calls)
+    assert wt_dir.is_dir()
+
+    # Also fail closed when stale worktree dir is missing on disk and `git worktree prune` fails
+    missing_wt = repo_dir / ".worktrees" / "gone-wt"
+    prune_calls: list[tuple[str, ...]] = []
+
+    def _fake_prune_fail(repo_dir_arg: str, *args: str, timeout: int = 10) -> subprocess.CompletedProcess[str]:
+        prune_calls.append(args)
+        if args[:2] == ("rev-parse", "--git-common-dir"):
+            return subprocess.CompletedProcess(["git"], 0, str(repo_dir / ".git"), "")
+        if args[:2] == ("rev-parse", "--abbrev-ref"):
+            return subprocess.CompletedProcess(["git"], 0, "main", "")
+        if args[:2] == ("worktree", "list"):
+            return subprocess.CompletedProcess(
+                ["git"],
+                0,
+                f"worktree {repo_dir}\nbranch refs/heads/main\n\nworktree {missing_wt}\nbranch refs/heads/feat/g\n",
+                "",
+            )
+        if args[:2] == ("branch", "--merged"):
+            return subprocess.CompletedProcess(["git"], 0, "  feat/g\n", "")
+        if args[:2] == ("worktree", "prune"):
+            return subprocess.CompletedProcess(["git"], 1, "", "error: cannot prune")
+        return subprocess.CompletedProcess(["git"], 0, "", "")
+
+    with patch.object(git_worktree, "_run_git", side_effect=_fake_prune_fail):
+        res_stale = git_worktree.prune_merged_branches_and_worktrees(str(repo_dir), quiet=True)
+
+    assert res_stale["pruned_branches"] == []
+    assert res_stale["pruned_worktrees"] == []
+    assert all(call[:2] != ("branch", "-D") for call in prune_calls)
