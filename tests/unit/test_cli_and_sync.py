@@ -152,7 +152,10 @@ def test_plugin_validate_and_sync_local_removes_legacy_plugin(tmp_path: Path, mo
     monkeypatch.setattr(plugin_sync.shutil, "which", lambda _name: None)
     monkeypatch.delenv("AGY_BIN", raising=False)
 
-    ok, errors = plugin_sync.validate_plugin_bundle(repo_root=repo_root, strict=True)
+    ok_closed, errs_closed = plugin_sync.validate_plugin_bundle(repo_root=repo_root, strict=True)
+    assert not ok_closed and any("--skip-agy" in e for e in errs_closed)
+
+    ok, errors = plugin_sync.validate_plugin_bundle(repo_root=repo_root, strict=True, require_agy=False)
     assert ok and not errors
 
     plugins_root = tmp_path / "home" / ".gemini" / "config" / "plugins"
@@ -316,9 +319,12 @@ def test_agy_strict_cli_absence_is_error_only_when_required(tmp_path: Path, monk
     monkeypatch.setattr(plugin_sync.shutil, "which", lambda _name: None)
     monkeypatch.delenv("AGY_BIN", raising=False)
     assert plugin_sync.find_agy() is None
-    assert plugin_sync._run_agy_strict_cli(tmp_path) == []
-    errors = plugin_sync._run_agy_strict_cli(tmp_path, require_agy=True)
-    assert len(errors) == 1 and "--require-agy" in errors[0]
+    assert plugin_sync._run_agy_strict_cli(tmp_path, require_agy=False) == []
+    for errors in (
+        plugin_sync._run_agy_strict_cli(tmp_path),
+        plugin_sync._run_agy_strict_cli(tmp_path, require_agy=True),
+    ):
+        assert len(errors) == 1 and "--skip-agy" in errors[0]
 
 
 def test_agy_strict_cli_uses_agy_bin_env_and_reports_failures(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

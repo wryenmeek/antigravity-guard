@@ -51,12 +51,14 @@ def find_agy() -> str | None:
     return candidate if candidate and Path(candidate).is_file() else None
 
 
-def _run_agy_strict_cli(plugin_dir: Path, *, require_agy: bool = False) -> list[str]:
-    """Invokes `agy plugin validate --strict --json`; a missing `agy` is an error only when `require_agy`."""
+def _run_agy_strict_cli(plugin_dir: Path, *, require_agy: bool = True) -> list[str]:
+    """Invokes `agy plugin validate --strict --json`; a missing `agy` is an error unless `require_agy` is False."""
     agy_bin = find_agy()
     if agy_bin is None:
         if require_agy:
-            return ["agy CLI not found (set AGY_BIN or add agy to PATH) but --require-agy was given"]
+            return [
+                "agy CLI not found (set AGY_BIN or add agy to PATH); install it or pass --skip-agy to skip this check"
+            ]
         return []
     try:
         proc = subprocess.run(
@@ -75,7 +77,7 @@ def _run_agy_strict_cli(plugin_dir: Path, *, require_agy: bool = False) -> list[
 
 
 def validate_plugin_bundle(
-    repo_root: Path | None = None, strict: bool = True, require_agy: bool = False
+    repo_root: Path | None = None, strict: bool = True, require_agy: bool = True
 ) -> tuple[bool, list[str]]:
     """Validates plugin manifest metadata, version parity, assets, and optional `agy` strict check."""
     root = (repo_root or Path(__file__).resolve().parents[2]).resolve()
@@ -142,7 +144,7 @@ def sync_plugin_local(
 ) -> dict[str, Any]:
     """Synchronizes `plugin/` to `~/.gemini/config/plugins/antigravity-guard/` and removes legacy copy."""
     root = (repo_root or Path(__file__).resolve().parents[2]).resolve()
-    ok, errors = validate_plugin_bundle(repo_root=root, strict=True)
+    ok, errors = validate_plugin_bundle(repo_root=root, strict=True, require_agy=False)
     if not ok:
         raise RuntimeError("Plugin validation failed:\n" + "\n".join(f"  - {e}" for e in errors))
 

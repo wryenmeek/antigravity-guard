@@ -89,7 +89,7 @@ antigravity-guard init-skills [--cwd PATH] [--force] [--auto]
 antigravity-guard verify-issue [--cwd PATH] [--issue N] [--mode commit|strict] [--commit-msg MSG] [--transcript-path PATH] [--no-verify-transcripts]
 antigravity-guard lint-issue [--cwd PATH] (--issue N | --issues SPEC | --all-ready | --file PATH) [--repo owner/repo] [--strict] [--json]
 antigravity-guard prune [--cwd /path/to/repo] [--quiet]
-antigravity-guard validate-plugin [--repo-root PATH] [--strict]
+antigravity-guard validate-plugin [--repo-root PATH] [--strict] [--skip-agy]
 antigravity-guard sync-plugin [--repo-root PATH] [--clean-legacy]
 antigravity-guard version
 ```
@@ -165,7 +165,7 @@ uv run --locked ruff format --check .
 uv run --locked ty check
 uv run --locked actionlint
 uv run --locked pytest -q --cov=antigravity_guard --cov-fail-under=90
-uv run --locked antigravity-guard validate-plugin --strict
+uv run --locked antigravity-guard validate-plugin --strict   # add --skip-agy if the agy CLI is not installed
 ```
 
 ## License

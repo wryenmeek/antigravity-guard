@@ -39,7 +39,7 @@ antigravity-guard lint-issue [--cwd PATH] (--issue N | --issues SPEC | --all-rea
 ### 4. Prune, Validate & Sync Local Plugin
 ```bash
 antigravity-guard prune [--cwd <PATH>] [--quiet]
-antigravity-guard validate-plugin [--repo-root PATH] [--strict]
+antigravity-guard validate-plugin [--repo-root PATH] [--strict] [--skip-agy]
 antigravity-guard sync-plugin [--repo-root PATH] [--clean-legacy]
 ```
 

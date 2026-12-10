@@ -167,7 +167,9 @@ def _add_maintenance_commands(subparsers: argparse._SubParsersAction[argparse.Ar
     p_val.add_argument("--repo-root", type=Path, default=None, help="Repository root containing plugin/")
     p_val.add_argument("--strict", action="store_true", help="Enforce strict Marketplace/agy checks")
     p_val.add_argument(
-        "--require-agy", action="store_true", help="With --strict, fail when the agy CLI is not installed"
+        "--skip-agy",
+        action="store_true",
+        help="With --strict, skip `agy plugin validate` instead of failing when the agy CLI is not installed",
     )
 
     p_sync = subparsers.add_parser("sync-plugin", help="Sync plugin/ locally and remove legacy plugin copy")
@@ -345,10 +347,10 @@ def _run_discover_skills(args: argparse.Namespace) -> int:
 
 
 def _run_validate_plugin(args: argparse.Namespace) -> int:
-    ok, errors = validate_plugin_bundle(repo_root=args.repo_root, strict=args.strict, require_agy=args.require_agy)
+    ok, errors = validate_plugin_bundle(repo_root=args.repo_root, strict=args.strict, require_agy=not args.skip_agy)
     if ok:
-        if args.strict and not args.require_agy and find_agy() is None:
-            sys.stderr.write("NOTE: agy CLI not found; skipped `agy plugin validate --strict` (use --require-agy).\n")
+        if args.strict and args.skip_agy and find_agy() is None:
+            sys.stderr.write("NOTE: agy CLI not found; skipped `agy plugin validate --strict` (--skip-agy).\n")
         print(f"antigravity-guard plugin v{__version__} validated cleanly.")
         return 0
     for err in errors:
