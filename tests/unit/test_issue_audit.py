@@ -369,6 +369,20 @@ def test_in_process_issue_audit_findings_ast_and_stop_hook(
     )
     assert stop_res.get("decision") == "continue"
 
+    # Claude Code payload shape: session_id/stop_hook_active, replies decision=block, honors the loop guard
+    claude_stop = issue_audit.handle_stop_hook(
+        json.dumps({"session_id": PARENT_UUID, "cwd": str(repo), "hook_event_name": "Stop", "stop_hook_active": False})
+    )
+    assert claude_stop.get("decision") == "block"
+    assert (
+        issue_audit.handle_stop_hook(
+            json.dumps(
+                {"session_id": PARENT_UUID, "cwd": str(repo), "hook_event_name": "Stop", "stop_hook_active": True}
+            )
+        )
+        == {}
+    )
+
     # 5. Additional in-process edge branches (merge check + missing artifacts/ledgers + bootstrap)
     from antigravity_guard import hooks as guard_hooks
 

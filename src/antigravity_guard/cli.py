@@ -27,7 +27,7 @@ from antigravity_guard.hooks import (
 )
 from antigravity_guard.issue_audit import handle_stop_hook, verify_issue_audits
 from antigravity_guard.issue_lint import lint_issue, lint_issues_batch, parse_issue_spec
-from antigravity_guard.plugin_sync import sync_plugin_local, validate_plugin_bundle
+from antigravity_guard.plugin_sync import find_agy, sync_plugin_local, validate_plugin_bundle
 from antigravity_guard.skill_audit import audit_skills, format_audit_report, init_required_skills
 from antigravity_guard.skill_discovery import discover_skills, format_discovery_report
 from antigravity_guard.skill_receipts import verify_skills
@@ -166,6 +166,9 @@ def _add_maintenance_commands(subparsers: argparse._SubParsersAction[argparse.Ar
     p_val = subparsers.add_parser("validate-plugin", help="Validate plugin manifest and assets")
     p_val.add_argument("--repo-root", type=Path, default=None, help="Repository root containing plugin/")
     p_val.add_argument("--strict", action="store_true", help="Enforce strict Marketplace/agy checks")
+    p_val.add_argument(
+        "--require-agy", action="store_true", help="With --strict, fail when the agy CLI is not installed"
+    )
 
     p_sync = subparsers.add_parser("sync-plugin", help="Sync plugin/ locally and remove legacy plugin copy")
     p_sync.add_argument("--repo-root", type=Path, default=None, help="Repository root containing plugin/")
@@ -342,8 +345,10 @@ def _run_discover_skills(args: argparse.Namespace) -> int:
 
 
 def _run_validate_plugin(args: argparse.Namespace) -> int:
-    ok, errors = validate_plugin_bundle(repo_root=args.repo_root, strict=args.strict)
+    ok, errors = validate_plugin_bundle(repo_root=args.repo_root, strict=args.strict, require_agy=args.require_agy)
     if ok:
+        if args.strict and not args.require_agy and find_agy() is None:
+            sys.stderr.write("NOTE: agy CLI not found; skipped `agy plugin validate --strict` (use --require-agy).\n")
         print(f"antigravity-guard plugin v{__version__} validated cleanly.")
         return 0
     for err in errors:

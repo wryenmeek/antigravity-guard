@@ -150,14 +150,7 @@ def test_plugin_validate_and_sync_local_removes_legacy_plugin(tmp_path: Path, mo
     )
 
     monkeypatch.setattr(plugin_sync.shutil, "which", lambda _name: None)
-    orig_exists = Path.is_file
-
-    def fake_is_file(self: Path) -> bool:
-        if str(self) == "/Users/wryen/.local/bin/agy":
-            return False
-        return orig_exists(self)
-
-    monkeypatch.setattr(Path, "is_file", fake_is_file)
+    monkeypatch.delenv("AGY_BIN", raising=False)
 
     ok, errors = plugin_sync.validate_plugin_bundle(repo_root=repo_root, strict=True)
     assert ok and not errors
@@ -310,3 +303,39 @@ def test_hooks_and_worktree_edge_cases(tmp_path: Path) -> None:
     assert link.is_symlink()
     plugin_sync._ensure_symlink(target, link)
     assert link.resolve() == target.resolve()
+
+
+def _agy_stub(tmp_path: Path, exit_code: int) -> Path:
+    stub = tmp_path / "agy-stub"
+    stub.write_text(f"#!/bin/sh\necho stub-output\nexit {exit_code}\n", encoding="utf-8")
+    stub.chmod(0o755)
+    return stub
+
+
+def test_agy_strict_cli_absence_is_error_only_when_required(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(plugin_sync.shutil, "which", lambda _name: None)
+    monkeypatch.delenv("AGY_BIN", raising=False)
+    assert plugin_sync.find_agy() is None
+    assert plugin_sync._run_agy_strict_cli(tmp_path) == []
+    errors = plugin_sync._run_agy_strict_cli(tmp_path, require_agy=True)
+    assert len(errors) == 1 and "--require-agy" in errors[0]
+
+
+def test_agy_strict_cli_uses_agy_bin_env_and_reports_failures(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(plugin_sync.shutil, "which", lambda _name: None)
+    monkeypatch.setenv("AGY_BIN", str(_agy_stub(tmp_path, 0)))
+    assert plugin_sync._run_agy_strict_cli(tmp_path) == []
+    monkeypatch.setenv("AGY_BIN", str(_agy_stub(tmp_path, 3)))
+    errors = plugin_sync._run_agy_strict_cli(tmp_path)
+    assert len(errors) == 1 and "stub-output" in errors[0]
+
+
+def test_agy_strict_cli_timeout_fails_closed(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("AGY_BIN", str(_agy_stub(tmp_path, 0)))
+
+    def boom(*_a: object, **_k: object) -> None:
+        raise plugin_sync.subprocess.TimeoutExpired(cmd="agy", timeout=15)
+
+    monkeypatch.setattr(plugin_sync.subprocess, "run", boom)
+    errors = plugin_sync._run_agy_strict_cli(tmp_path)
+    assert len(errors) == 1 and "could not run" in errors[0]

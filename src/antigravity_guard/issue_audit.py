@@ -16,6 +16,7 @@ from typing import Any
 from antigravity_guard.skill_receipts import _clean_env, _git_files, _resolve_repo_root
 
 _UUID4_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$")
+_SESSION_ID_SAFE_RE = re.compile(r"[A-Za-z0-9._-]{4,128}")
 _CLOSE_ISSUE_RE = re.compile(r"(?i)\b(?:closes|fixes|resolves)\s+#(\d+)\b")
 _BOOTSTRAP_PREFIXES = ("tests/", ".infigraph/", "docs/", "references/")
 _BOOTSTRAP_FILES = frozenset(
@@ -374,8 +375,8 @@ def verify_issue_audits(
 
 
 def _session_commit_files(repo_root: Path, conv_id: str) -> list[str]:
-    """Lists non-bootstrap files touched in recent commits carrying `Antigravity-Session-ID: <conv_id>`."""
-    if not conv_id:
+    """Lists non-bootstrap files touched in recent commits carrying an Antigravity/Claude/External session trailer."""
+    if not conv_id or not _SESSION_ID_SAFE_RE.fullmatch(conv_id):
         return []
     merge_base = _find_default_merge_base(repo_root)
     commit_range = f"{merge_base}..HEAD" if merge_base and merge_base != "HEAD" else "HEAD"
@@ -387,7 +388,8 @@ def _session_commit_files(repo_root: Path, conv_id: str) -> list[str]:
             "log",
             "-n",
             "20",
-            f"--grep=Antigravity-Session-ID: {conv_id}",
+            "--extended-regexp",
+            f"--grep=(Antigravity|Claude|External)-Session-ID: {conv_id}",
             "--name-only",
             "--format=",
             commit_range,
@@ -404,16 +406,21 @@ def _session_commit_files(repo_root: Path, conv_id: str) -> list[str]:
 
 
 def handle_stop_hook(stdin_text: str | None = None) -> dict[str, Any]:
-    """Antigravity Stop hook reminding once if session commits leave SEEDED_OPEN/failing audits."""
+    """Stop hook reminding once if session commits leave SEEDED_OPEN/failing audits.
+
+    Accepts Antigravity payloads (`conversationId`, `continuationActive`, `transcriptPath`, replies `continue`) and
+    Claude Code payloads (`session_id`, `stop_hook_active`, `transcript_path`, replies `block`).
+    """
     raw = stdin_text if stdin_text is not None else sys.stdin.read()
     try:
         payload = json.loads(raw)
     except json.JSONDecodeError:
         return {}
-    if not isinstance(payload, dict) or payload.get("continuationActive"):
+    if not isinstance(payload, dict) or payload.get("continuationActive") or payload.get("stop_hook_active"):
         return {}
 
-    conv_id = str(payload.get("conversationId") or "").strip()
+    is_claude = "session_id" in payload or "hook_event_name" in payload
+    conv_id = str(payload.get("conversationId") or payload.get("session_id") or "").strip()
     raw_cwd = payload.get("cwd") or (payload.get("workspacePaths") or [None])[0]
     if not raw_cwd:
         return {}
@@ -425,16 +432,17 @@ def handle_stop_hook(stdin_text: str | None = None) -> dict[str, Any]:
     ledgers = sorted((repo_root / ".infigraph" / "reviews").glob("issue_*_audit.json"))
     if not ledgers:
         return {}
-    transcript = payload.get("transcriptPath")
+    transcript = payload.get("transcriptPath") or payload.get("transcript_path")
     passed, detail = verify_issue_audits(
         repo_root,
         mode="strict",
         transcript_path=str(transcript) if transcript else None,
-        verify_transcripts=True,
+        # Subagent transcript checks read Antigravity's brain/ logs; they cannot validate a Claude session.
+        verify_transcripts=not is_claude,
     )
     if passed:
         return {}
     return {
-        "decision": "continue",
+        "decision": "block" if is_claude else "continue",
         "reason": f"[ANTIGRAVITY STOP GUARD]\nSession {conv_id} made production commits while issue audits remain incomplete:\n{detail}",
     }

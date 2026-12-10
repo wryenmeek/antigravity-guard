@@ -82,15 +82,15 @@ Status: draft analysis. Code claims cite `file:line` and were read directly. Cla
 - The current `plugin/hooks.json` wraps everything under `"antigravity-guard-hook"` (`plugin/hooks.json:2`). That is not Claude's shape.
 - Hook commands call `antigravity-guard hook-pre-tool` (`cli.py:162-164`) by name. This needs the package on `PATH`. Claude plugins can reference `${CLAUDE_PLUGIN_ROOT}` (confirmed), but the Python package still has to be installed. This is an open decision (see below).
 - `validate_plugin_bundle` (`plugin_sync.py:66-92`) checks only the Antigravity bundle. It needs a Claude manifest check, and `claude plugin validate` (confirmed: exits 0 on success, 1 on failure, 2 on error).
-- `plugin_sync.py:50` hardcodes `/Users/wryen/.local/bin/agy`. That is a personal path in source and should be removed.
-- **Strict validation passes when `agy` is absent.** `_run_agy_strict_cli` returns no errors when the binary is not found (`plugin_sync.py:50-52`). `validate_plugin_bundle` runs it only after the other checks pass (`:66-92`). So `validate-plugin --strict` succeeds on a machine without `agy`. The hardcoded fallback has the same effect on any other machine.
+- **Fixed:** `plugin_sync.py` hardcoded `/Users/wryen/.local/bin/agy`. It now uses `AGY_BIN` or `PATH` (`find_agy`).
+- **Fixed (opt-in):** strict validation used to pass silently when `agy` was absent. `validate-plugin --strict --require-agy` now fails in that case, and plain `--strict` prints a NOTE that the `agy` check was skipped. A timeout or OSError running `agy` is now an error instead of a crash. Default behavior is unchanged so contributors without `agy` still pass.
 
 ## Fail-open hazard
 
 - `_evaluate_pre_tool_payload` returns `allow` unless `toolCall.name == "run_command"` (`hooks.py:446-450`). Under a Claude payload, `toolCall` is missing, so every `Bash` call is allowed.
 - `handle_pre_tool_hook` also allows on any JSON parse error (`hooks.py:477-481`).
 - Result: if the hooks are wired into Claude settings by hand, the pre-tool guards do nothing and give no warning. The `cwd` lookup works (`hooks.py:92-99`), but nothing else does.
-- **The Stop guard is inert under Claude.** `handle_stop_hook` reads only `conversationId`, and `_session_commit_files` returns nothing when that is empty (`issue_audit.py:378-379`). No audit gate runs, and nothing warns.
+- **Fixed:** the Stop guard was inert under Claude. `handle_stop_hook` now reads `session_id`, `stop_hook_active` and `transcript_path`, matches `Antigravity-`, `Claude-` or `External-Session-ID` commits, and replies `decision: "block"` for Claude payloads. For Claude payloads it skips subagent-transcript verification, because that reads Antigravity `brain/` logs and would always fail. Ledger checks still run. The issue-audit port decision is still open.
 - **The PostToolUse receipt hook is a no-op under Claude.** `handle_post_tool_hook` reads only `toolCall` (`hooks.py:497-500`), so no skill receipt is written, and nothing warns.
 - **The validator fails open without `agy`.** See [Packaging](#packaging).
 - Recommendation: until an adapter exists, the handlers should deny on unrecognised payloads, or refuse to register under Claude. Fail-closed matters here because the gates are the product.
@@ -108,7 +108,7 @@ Ordered so each step can be tested before the next.
 7. **Telemetry** (M). Add a Claude transcript reader and per-model Anthropic pricing. Keep the posting path.
 8. **Issue audits** (L). Make the transcript verifier pluggable. Decide on the UUID requirement for Claude subagent IDs.
 9. **Discovery roots** (S). Add `~/.claude/skills`, `.claude/skills`, and Claude plugin skill dirs.
-10. **Packaging and validation** (M). Claude manifest, marketplace entry, validator, and the hardcoded path removal. Strict validation should fail when `agy` is missing.
+10. **Packaging and validation** (M). Claude manifest, marketplace entry, validator, and the hardcoded path removal. `--require-agy` exists; decide whether CI should pass it.
 11. **Tests and docs** (S–M). Claude payload fixtures for every hook. Coverage stays at the 90% gate. Correct `USER_GUIDE.md` FAQ wording: Claude is recognised for trailers only.
 
 Estimated total: roughly 3–4 weeks of focused work for one engineer, with items 2 and 8 carrying most of the risk.

@@ -45,25 +45,38 @@ def _check_required_plugin_assets(plugin_dir: Path, manifest: dict[str, Any]) ->
     return errors
 
 
-def _run_agy_strict_cli(plugin_dir: Path) -> list[str]:
-    """Invokes `agy plugin validate --strict --json` when `agy` CLI is available locally."""
-    agy_bin = shutil.which("agy") or "/Users/wryen/.local/bin/agy"
-    if not Path(agy_bin).is_file():
+def find_agy() -> str | None:
+    """Returns the `agy` CLI path from `AGY_BIN` or `PATH`, or None when it is not installed."""
+    candidate = os.environ.get("AGY_BIN") or shutil.which("agy")
+    return candidate if candidate and Path(candidate).is_file() else None
+
+
+def _run_agy_strict_cli(plugin_dir: Path, *, require_agy: bool = False) -> list[str]:
+    """Invokes `agy plugin validate --strict --json`; a missing `agy` is an error only when `require_agy`."""
+    agy_bin = find_agy()
+    if agy_bin is None:
+        if require_agy:
+            return ["agy CLI not found (set AGY_BIN or add agy to PATH) but --require-agy was given"]
         return []
-    proc = subprocess.run(
-        [agy_bin, "plugin", "validate", "--strict", "--json", str(plugin_dir)],
-        capture_output=True,
-        text=True,
-        timeout=15,
-        check=False,
-    )
+    try:
+        proc = subprocess.run(
+            [agy_bin, "plugin", "validate", "--strict", "--json", str(plugin_dir)],
+            capture_output=True,
+            text=True,
+            timeout=15,
+            check=False,
+        )
+    except (subprocess.TimeoutExpired, OSError) as exc:
+        return [f"agy plugin validate --strict could not run: {exc}"]
     if proc.returncode != 0:
         detail = proc.stdout.strip() or proc.stderr.strip()
         return [f"agy plugin validate --strict failed: {detail}"]
     return []
 
 
-def validate_plugin_bundle(repo_root: Path | None = None, strict: bool = True) -> tuple[bool, list[str]]:
+def validate_plugin_bundle(
+    repo_root: Path | None = None, strict: bool = True, require_agy: bool = False
+) -> tuple[bool, list[str]]:
     """Validates plugin manifest metadata, version parity, assets, and optional `agy` strict check."""
     root = (repo_root or Path(__file__).resolve().parents[2]).resolve()
     plugin_dir = root / "plugin"
@@ -87,7 +100,7 @@ def validate_plugin_bundle(repo_root: Path | None = None, strict: bool = True) -
             errors.append("Missing `suggestedPrompts` in plugin/plugin.json")
         errors.extend(_check_required_plugin_assets(plugin_dir, manifest))
         if not errors:
-            errors.extend(_run_agy_strict_cli(plugin_dir))
+            errors.extend(_run_agy_strict_cli(plugin_dir, require_agy=require_agy))
 
     return not errors, errors
 
