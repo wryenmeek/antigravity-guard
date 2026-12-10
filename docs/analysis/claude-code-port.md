@@ -1,0 +1,150 @@
+# Claude Code port: feature inventory and gap analysis
+
+Status: draft analysis, uncommitted. Code claims cite `file:line` and were read directly. Claude Code contract claims were first written from memory and marked **[verify]**. They were checked against the docs on 2026-12-10; see [Verification results](#verification-results-2026-12-10). Re-checked against source on 2026-12-10: the citations match, and the gaps found on review are listed under [Packaging](#packaging) and [Fail-open](#fail-open-hazard).
+
+## Summary
+
+- The gate logic is harness-neutral. Git parsing, commit-trailer rules, `.github/required-skills.json` matching, issue-ledger checks, lint, PR provenance, and telemetry aggregation do not depend on Antigravity.
+- Antigravity is bound in three places:
+  1. **Hook protocol** in `hooks.py`: tool names, argument keys, session and transcript keys, and decision output.
+  2. **Local data sources**: the Antigravity SQLite conversation DBs for token telemetry, the `~/.gemini/antigravity/brain/` subagent transcripts for issue audits, and `PLUGIN_DATA` for receipts.
+  3. **Packaging**: `plugin/` is synced to `~/.gemini/config/plugins/` and validated with `agy`.
+- Porting means adding a harness adapter for the hook protocol, a Claude transcript reader, Claude plugin packaging, and a few new receipt sources. The gate logic can stay as it is.
+- **Current safety hazard:** if the handlers receive a Claude Code payload, they fail open. That needs the hooks wired into Claude settings by hand, since `plugin/hooks.json` uses an Antigravity-only shape that Claude Code would not load. See [Fail-open](#fail-open-hazard).
+
+## Feature inventory
+
+| # | Feature | Entry point | Antigravity coupling | Claude Code path | Effort |
+|---|---|---|---|---|---|
+| 1 | No-verify block, `-F` path-traversal guard, trailer injection (`Antigravity-Session-ID`, `validated-by`) | `hooks.py:206-337` | Reads `toolCall.name == run_command`, `toolCall.args.CommandLine`, `conversationId`. Rewrites via `overwrite.CommandLine` | Map `Bash` / `tool_input.command` / `session_id`. Rewrite via `updatedInput` (confirmed; replaces the whole input object) | M |
+| 2 | Skill gate (staged files need fresh skill receipts) | `skill_receipts.py:692`, `hooks.py:227-234` | Receipt sources are `read_file`, `view_file`, `run_command` (invoke-skill.sh), `invoke_subagent` (`skill_receipts.py:134-147`) | Add `Read`, `Skill`, and the subagent tool. See [Receipts](#skill-receipts) | M |
+| 3 | Issue gate (`.infigraph/reviews/issue_N_audit.json`, commit mode) | `issue_audit.py:327-373` | Subagent transcript at `~/.gemini/antigravity/brain/<id>/.system_generated/logs/transcript.jsonl` (`issue_audit.py:84-86`). Parent transcript shape: `tool_calls`, `GENERIC`, `status` (`issue_audit.py:49-76`) | Needs a Claude subagent transcript reader and a link check. UUIDv4 requirement cannot match Claude agent IDs (17-character hex-like IDs; confirmed in local transcripts) | L |
+| 4 | Direct-push guard to main/master | `hooks.py:71-89, 340-356` | Payload only | Adapter only | S |
+| 5 | Merge guards: worktree block, open-ledger check, PR telemetry | `hooks.py:359-443` | Payload only; `gh` calls are harness-neutral | Adapter only | S |
+| 6 | Post-merge prune | `hooks.py:486-513`, `git_worktree.py` | Payload `toolCall.name` | Adapter only | S |
+| 7 | Stop guard (session made commits with incomplete audits) | `issue_audit.py:406-440` | Keys `continuationActive`, `conversationId`, `transcriptPath`. Returns `decision: continue`. Queries commits with `--grep=Antigravity-Session-ID:` (`issue_audit.py:390`) | Map `stop_hook_active`, `session_id`, `transcript_path`. Block output is `decision: "block"` with `reason` (confirmed). Grep must also match `Claude-Session-ID` | S |
+| 8 | Token telemetry (`post`) | `telemetry.py:89-173, 503-543` | Reads Antigravity SQLite protobuf from `~/.gemini/antigravity{,-ide,-cli}/conversations/*.db` (`telemetry.py:28-32`). Gemini pricing (`:176-178`). 75% cache formula (`:161`) | Replace the DB reader with a Claude JSONL usage reader. Add Anthropic per-model pricing. Keep the posting path | M |
+| 9 | PR provenance (`verify`) | `telemetry.py:338-369` | Antigravity session regex is UUID-only (`:22`). Harness-neutral otherwise | Keep. External trailers already accepted (`:24`) | S |
+| 10 | External attestation (`Claude-Session-ID`) | `telemetry.py:193-206` | Already implemented; attestation only, no token data | Keep. Documented as "recognized", not costed | — |
+| 11 | Issue lint (`lint-issue`) | `issue_lint.py` | Not reviewed in depth this pass. Uses `.infigraph/` and GitHub conventions | Probably neutral; confirm | ? |
+| 12 | Skill discovery and audit | `skill_discovery.py:26-43`, `skill_audit.py` | Roots: `~/.gemini/config/skills`, `~/.gemini/antigravity/builtin/skills`, `~/.agents/skills`, `~/.gemini/config/plugins/*/skills`, repo `.github/skills` and `skills` | Add `~/.claude/skills`, `.claude/skills`, and Claude plugin skill dirs | S |
+| 13 | Plugin distribution | `plugin_sync.py:105-143`, `cli.py:166-172` | Copies to `~/.gemini/config/plugins/antigravity-guard/`. Symlinks into `~/.gemini/antigravity/bin`. `agy plugin validate --strict` (`:48-63`) | Claude plugin layout and marketplace. Keep the `agy` path for Antigravity | M |
+| 14 | GitHub Action (`action.yml`) | `cli.py:220-224` | `verify` runs in CI on GitHub data. Post needs local transcripts, so the same limit applies | Works unchanged for verify. Post stays local | S |
+| 15 | Git hooks (`.githooks/`) | git itself | None known. Not reviewed this pass | Should work under Claude CLI, since Claude's Bash runs real `git commit`. Confirm | S |
+
+## Protocol mapping
+
+| Concept | Antigravity today | Claude Code (checked 2026-12-10 unless noted) |
+|---|---|---|
+| Shell tool | `run_command`, args `CommandLine`, `Cwd` | `Bash`, `tool_input.command`, top-level `cwd` |
+| File read | `read_file` / `view_file`, args `AbsolutePath` / `Path` / `path` (`skill_receipts.py:97`) | `Read`, `tool_input.file_path` |
+| Subagent | `invoke_subagent`, args `TypeName`, `Role` | `Agent` (renamed from `Task` in 2.1.63; `Task` still works as an alias), `subagent_type` (required) |
+| Skill activation | Read of `SKILL.md`, or `scripts/invoke-skill.sh` | `Skill` tool, `tool_input.skill` |
+| Session | `conversationId` | `session_id` |
+| Transcript | `transcriptPath` (Antigravity JSONL) | `transcript_path` (Claude JSONL) |
+| Working dir | `cwd` or `workspacePaths[0]` (`hooks.py:92-99`) | `cwd`. **Already works** |
+| Deny | `{"decision":"deny","reason":...}` (`hooks.py:196-219`) | PreToolUse: `hookSpecificOutput.permissionDecision: "deny"` + `permissionDecisionReason`, or exit 2 with stderr |
+| Rewrite command | `{"decision":"allow","overwrite":{"CommandLine":...}}` (`hooks.py:293, 337`) | `hookSpecificOutput.updatedInput` (confirmed: `{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"allow","updatedInput":{...}}}`; it replaces the whole input object, so unchanged fields must be kept) |
+| Stop continue | `{"decision":"continue","reason":...}` (`issue_audit.py:437-440`) | Stop `decision: "block"` with `reason`, (confirmed; `reason` is required) |
+| Continuation flag | `continuationActive` | `stop_hook_active` (confirmed: true when Claude is already continuing from a Stop hook) |
+| Persistent data dir | `PLUGIN_DATA` env (`skill_receipts.py:199`) | `CLAUDE_PLUGIN_DATA` (confirmed: resolves to `~/.claude/plugins/data/<id>/`, created on first reference, set in hook processes). The code reads `PLUGIN_DATA`, so it must change |
+| Plugin manifest | `plugin/plugin.json` | `.claude-plugin/plugin.json` |
+| Hook registry | `plugin/hooks.json`, keyed by plugin name | `hooks/hooks.json` with top-level `hooks` event map (confirmed) |
+| Plugin root var | none | `${CLAUDE_PLUGIN_ROOT}` (confirmed) |
+
+## Skill receipts
+
+- `_SKILL_PATH_RE` (`skill_receipts.py:20`) already matches `skills/<name>/SKILL.md` anywhere in a path. That includes `.claude/skills`.
+- **Gap 1:** `extract_skill_from_read` only reads `AbsolutePath`, `Path`, or `path` (`:97`). Claude's `file_path` is ignored, so no receipt is written.
+- **Gap 2:** `_is_allowed_skill_file` (`:83-92`) only accepts the repo, `~/.gemini`, `~/.agents`, and `~/.agent`. Files under `~/.claude` are rejected even after gap 1 is fixed.
+- **Gap 3:** the `Skill` tool and the subagent tool have no receipt mapping. `invoke_subagent` is the only subagent source today.
+- Receipt storage works from any harness. It writes to `.github/hooks/state/skill-receipts.jsonl`, `<git-dir>/SKILL_FOOTERS`, and `$PLUGIN_DATA` if set (`:196-204`). If `PLUGIN_DATA` is not set under Claude, the `$PLUGIN_DATA` fallback is silently skipped.
+- Footers are keyed by `sessionId`, which comes from `conversationId` (`:228`). That key must be `session_id` under Claude.
+
+## Issue audits
+
+- The subagent check requires a **UUIDv4** (`issue_audit.py:18, 81`). Claude subagent IDs are 17 characters long and hex-like (for example `a694206ec0b317e88`), so they are not UUIDv4 (confirmed in local transcripts). The schema must change, or the check must accept another format.
+- The subagent transcript is looked up only under `~/.gemini/antigravity/brain/` (`:84-86`). A Claude port needs a second location, or an adapter that reads Claude's subagent JSONL. The docs confirm the location: `~/.claude/projects/<project>/<session>/subagents/agent-<id>.jsonl`.
+- The parent link check expects Antigravity's entry shape: `tool_calls`, `tool` or `name`, `type: GENERIC`, `status` (`:49-76`). A Claude transcript has `message.content` blocks, so the parser must change.
+- A Claude port needs a decision here. Either port the full adversarial audit gate, or make the transcript verifier pluggable per harness.
+
+## Telemetry
+
+- Claude Code writes per-session JSONL transcripts. Assistant messages should carry `message.usage` with `input_tokens`, `cache_creation_input_tokens`, `cache_read_input_tokens`, and `output_tokens`, plus `message.model`. These fields are confirmed in local transcripts, but the docs do not give the JSONL schema, so treat it as unstable. Cache writes also split into `cache_creation.ephemeral_5m_input_tokens` and `ephemeral_1h_input_tokens`. **A reader must dedupe**: Claude writes one `assistant` line per content block, and lines from the same API response share `message.id` and `requestId`. Summing every line overstates output tokens about 3.3x on this machine (207.9M raw vs 63.0M deduped). Group by (`message.id`, `requestId`) and keep the last line (it has the maximum `output_tokens` in 99.8% of multi-line groups).
+- The Antigravity formula (`telemetry.py:161`) treats cached input as 25% billed. Anthropic cache reads are 0.1x base input on most models, and 0.05x on Opus 5.5 and Sonnet 5.5, 0.025x on Fable 5.2. Cache writes are 1.25x for 5-minute and 2x for 1-hour (confirmed; see [Verification results](#verification-results-2026-12-10)). Haiku 5.5 costs more above 100,000 prompt tokens, counting cache reads and writes. No other model has a prompt-length tier. The formula must be per-harness, with a per-model price table.
+- `generate_and_post_telemetry` (`:509-543`) takes a session that has no local DB as a failure. A Claude session must be read from its transcript, not from a DB.
+- **Current behaviour for Claude commits:** they are attestation-only. `direct_session_ids` only collects `Antigravity-Session-ID` (`:513`), so a PR of Claude commits posts a zero-token report that still passes verify. That matches the current design, but it means Claude cost is never reported.
+- Posting still needs local transcripts. CI cannot read `~/.claude`. This is the same limit that exists today for Antigravity.
+
+## Packaging
+
+- Add `.claude-plugin/plugin.json`, `hooks/hooks.json` (Claude event-map shape), and `skills/`. Keep `plugin/` as the single source, and generate the Claude layout from it or add a second target.
+- The current `plugin/hooks.json` wraps everything under `"antigravity-guard-hook"` (`plugin/hooks.json:2`). That is not Claude's shape.
+- Hook commands call `antigravity-guard hook-pre-tool` (`cli.py:162-164`) by name. This needs the package on `PATH`. Claude plugins can reference `${CLAUDE_PLUGIN_ROOT}` (confirmed), but the Python package still has to be installed. This is an open decision (see below).
+- `validate_plugin_bundle` (`plugin_sync.py:66-92`) checks only the Antigravity bundle. It needs a Claude manifest check, and `claude plugin validate` (confirmed: exits 0 on success, 1 on failure, 2 on error).
+- `plugin_sync.py:50` hardcodes `/Users/wryen/.local/bin/agy`. That is a personal path in source and should be removed.
+- **Strict validation passes when `agy` is absent.** `_run_agy_strict_cli` returns no errors when the binary is not found (`plugin_sync.py:50-52`). `validate_plugin_bundle` runs it only after the other checks pass (`:66-92`). So `validate-plugin --strict` succeeds on a machine without `agy`. The hardcoded fallback has the same effect on any other machine.
+
+## Fail-open hazard
+
+- `_evaluate_pre_tool_payload` returns `allow` unless `toolCall.name == "run_command"` (`hooks.py:446-450`). Under a Claude payload, `toolCall` is missing, so every `Bash` call is allowed.
+- `handle_pre_tool_hook` also allows on any JSON parse error (`hooks.py:477-481`).
+- Result: if the hooks are wired into Claude settings by hand, the pre-tool guards do nothing and give no warning. The `cwd` lookup works (`hooks.py:92-99`), but nothing else does.
+- **The Stop guard is inert under Claude.** `handle_stop_hook` reads only `conversationId`, and `_session_commit_files` returns nothing when that is empty (`issue_audit.py:378-379`). No audit gate runs, and nothing warns.
+- **The PostToolUse receipt hook is a no-op under Claude.** `handle_post_tool_hook` reads only `toolCall` (`hooks.py:497-500`), so no skill receipt is written, and nothing warns.
+- **The validator fails open without `agy`.** See [Packaging](#packaging).
+- Recommendation: until an adapter exists, the handlers should deny on unrecognised payloads, or refuse to register under Claude. Fail-closed matters here because the gates are the product.
+
+## Work items
+
+Ordered so each step can be tested before the next.
+
+1. **Harness adapter** (M). Normalise a PreToolUse, PostToolUse, or Stop payload into one internal event: tool, command or file, cwd, session id, transcript path. Render the decision per harness. Keep the Antigravity output as-is. Add a fail-closed default for unknown payloads.
+2. **Verify the Claude contract** (S, blocking). Checked 2026-12-10 (see [Verification results](#verification-results-2026-12-10)). The transcript JSONL schema is undocumented, so it is verified empirically (see the Transcript schema row): it is consistent across 3,868 local files. The Skill hook payload is confirmed by a live PreToolUse capture (see the Skill row).
+3. **Claude hook wiring** (S). Add `hooks/hooks.json` in Claude's shape. Decide how the CLI is found (see open decisions).
+4. **Commit rewrite under Claude** (M). Re-express trailer injection with `updatedInput`, which is supported. It replaces the whole input object, so keep unchanged fields. Otherwise the injection must move to a git `commit-msg` hook, which covers every harness.
+5. **Skill receipts** (M). Accept `file_path`. Add `~/.claude` to allowed roots. Add receipts for `Skill` and the Claude subagent tool. Map the PostToolUse payload too, since it reads only `toolCall` today.
+6. **Stop guard** (S). Map `stop_hook_active` and `session_id`. Grep for both `Antigravity-Session-ID` and `Claude-Session-ID`. Until then, an unmapped Stop payload should be reported, not passed over silently.
+7. **Telemetry** (M). Add a Claude transcript reader and per-model Anthropic pricing. Keep the posting path.
+8. **Issue audits** (L). Make the transcript verifier pluggable. Decide on the UUID requirement for Claude subagent IDs.
+9. **Discovery roots** (S). Add `~/.claude/skills`, `.claude/skills`, and Claude plugin skill dirs.
+10. **Packaging and validation** (M). Claude manifest, marketplace entry, validator, and the hardcoded path removal. Strict validation should fail when `agy` is missing.
+11. **Tests and docs** (S–M). Claude payload fixtures for every hook. Coverage stays at the 90% gate. Correct `USER_GUIDE.md` FAQ wording: Claude is recognised for trailers only.
+
+Estimated total: roughly 3–4 weeks of focused work for one engineer, with items 2 and 8 carrying most of the risk.
+
+## Open decisions
+
+1. **Scope:** dual-harness (Antigravity and Claude via the adapter) or Claude-only? Dual keeps the existing product intact. Recommended.
+2. **CLI delivery:** hook commands need `antigravity-guard` on `PATH`. Options are a documented `pip`/`uv tool install` prerequisite, or a bundled launcher. Zero runtime dependencies (ADR-0001) constrains the second option.
+3. **Issue audit under Claude:** port the full adversarial gate, or ship Claude with receipts and trailers only and leave the ledger gate Antigravity-only?
+4. **Claude cost reporting:** report Claude token cost as the Antigravity path does, or keep attestation-only?
+
+## Verification results (2026-12-10)
+
+Sources: Claude Code docs and pricing pages, fetched with WebFetch by a docs agent. Quotes are as extracted, so check exact wording before publishing. Local checks read installed plugins and this machine's transcripts.
+
+| Item | Status | Source |
+|---|---|---|
+| PreToolUse rewrite | Confirmed | [hooks](https://code.claude.com/docs/en/hooks.md): `{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"allow","updatedInput":{...}}}`. `updatedInput` replaces the whole input object. |
+| PreToolUse deny | Confirmed | [hooks](https://code.claude.com/docs/en/hooks.md): `permissionDecision: "deny"` with `permissionDecisionReason`. Or exit 2, with the reason on stderr. |
+| Stop block and loop guard | Confirmed | [hooks](https://code.claude.com/docs/en/hooks.md): `{"decision":"block","reason":"..."}`. `stop_hook_active` is true when Claude is already continuing from a Stop hook. Local hook files also use a `SubagentStop` event, which the docs were not checked for. |
+| Common hook input | Partly confirmed | [hooks](https://code.claude.com/docs/en/hooks.md): common fields are `session_id`, `transcript_path`, `cwd`, and `hook_event_name`. `tool_name`, `tool_input`, and `tool_use_id` are per-event. |
+| Subagent tool | Confirmed (renamed) | [sub-agents](https://code.claude.com/docs/en/sub-agents.md): the tool is `Agent`. `Task` was renamed in 2.1.63 and still works as an alias. `subagent_type` is required. Local transcripts use `Agent`. |
+| Read input | Confirmed | [hooks](https://code.claude.com/docs/en/hooks.md): `tool_input.file_path`. Local transcripts agree. |
+| Skill tool | Confirmed by live capture; not documented | [tools-reference](https://code.claude.com/docs/en/tools-reference.md). The hooks reference has no Skill entry. Local transcripts: `skill` (477 uses) and optional `args` (267 uses). A mid-session logging hook wrote nothing (config not reloaded). A fresh `claude -p` session with a PreToolUse hook on `Skill` (2026-12-10) captured: common fields (`session_id`, `transcript_path`, `cwd`, `permission_mode`, `hook_event_name`, `tool_name`, `tool_use_id`, plus `prompt_id`, `effort`, `scratchpad_dir`) and `tool_input` = `{"skill": "caveman", "args": "hook payload test"}`. So the Skill name is at `tool_input.skill` and the optional arguments at `tool_input.args`. Only PreToolUse was captured; the PostToolUse shape is unverified. |
+| Plugin layout and hooks | Confirmed | [components](https://code.claude.com/docs/en/plugins/components.md): `.claude-plugin/plugin.json`; `hooks/hooks.json` with a top-level `"hooks"` key; `${CLAUDE_PLUGIN_ROOT}` works in hook commands. |
+| Persistent data | Confirmed | [components](https://code.claude.com/docs/en/plugins/components.md): `CLAUDE_PLUGIN_DATA` resolves to `~/.claude/plugins/data/<id>/`, is created on first reference, and is set in hook processes. |
+| `claude plugin validate` | Confirmed | [cli-reference](https://code.claude.com/docs/en/plugins/cli-reference.md): exits 0 on success, 1 on failure, 2 on unexpected error. |
+| Transcript usage fields | Confirmed locally across 3,868 files; schema undocumented | Scanned 793,036 lines, 0 unparseable. All 216,806 `assistant` lines have `message.model`, `message.id`, `message.content` and `message.usage` with `input_tokens` and `output_tokens`. `cache_creation_input_tokens`, `cache_read_input_tokens` and the `cache_creation.ephemeral_5m/1h_input_tokens` split are present on 215,878; the 928 lines without them are all non-Anthropic model IDs (`claude-gpt-*`), so a reader must default missing cache fields to 0. Optional keys: `service_tier`, `speed`, `server_tool_use`, `iterations`, `fallback_credit`. CLI versions 2.1.170 to 2.1.337 seen. The docs give file locations only. |
+| Transcript line layout | Confirmed locally; undocumented | Each line is JSON with a `type`. 35 types occur; `assistant` (216,806) and `user` (130,707) carry the conversation, the rest are metadata (`attachment`, `api-request`, `last-prompt`, `system`, and others) that a reader must skip. `assistant` lines carry `uuid`, `parentUuid`, `timestamp`, `sessionId`, `cwd`, `gitBranch`, `version`, `isSidechain`, and `agentId` on subagent lines. Content blocks are `tool_use` (`id`, `name`, `input`), `thinking`, `text`, `server_tool_use`, `advisor_tool_result`. 113,407 of 113,414 `tool_use` ids have a matching `tool_result` in a `user` line (`message.content[].tool_use_id`); 7 are unpaired. **Duplicate usage:** one response is split across several `assistant` lines sharing `message.id` + `requestId` (71,385 multi-line groups); usage can differ between them, so dedupe before summing. |
+| Subagent transcripts | Confirmed | [sub-agents](https://code.claude.com/docs/en/sub-agents.md): `~/.claude/projects/{project}/{sessionId}/subagents/agent-{agentId}.jsonl`. Local `agentId` values are 17 characters and hex-like, not UUIDv4. In `subagents/`, 2,961 of 3,278 files match `agent-<17 hex>.jsonl`; the other 317 are all named `journal.jsonl` (not an agent transcript), so a reader must filter by filename. |
+| Cache multipliers | Confirmed | [prompt-caching](https://platform.claude.com/docs/en/build-with-claude/prompt-caching.md): 5-minute write 1.25x base input; 1-hour write 2x; read 0.1x "on most models". |
+| Cache-read exceptions | Confirmed | [pricing](https://platform.claude.com/docs/en/about-claude/pricing.md): hits are 0.05x on Opus 5.5 and Sonnet 5.5, and 0.025x on Fable 5.2. |
+| Prices, per million tokens (input / output) | Confirmed | [models overview](https://platform.claude.com/docs/en/models/overview.md), [pricing](https://platform.claude.com/docs/en/about-claude/pricing.md): Opus 5.5 $4 / $20; Sonnet 5.5 $2 / $10; Fable 5.2 $8 / $40; Haiku 5.5 $0.10 / $0.50 up to 100K prompt tokens, $0.50 / $2.50 above that. Haiku 5.5 cache writes are $0.125 (5m) and $0.20 (1h), and hits are $0.01. Above 100K tokens they are $0.625, $1, and $0.05. Only Haiku 5.5 has a prompt-length tier. |
+| Model names in transcripts | Confirmed; not all are Anthropic IDs | Local transcripts include `claude-gpt-6-luna`, `claude-gpt-6.1-sol`, and `claude-gpt-5.6-luna`, which are not in Anthropic's price list. A per-model price table needs an explicit path for unknown models. Local files only. |
+
+## Not reviewed this pass
+
+- `issue_lint.py`, `skill_audit.py`, `github.py`, `.githooks/`, `action.yml`, `tests/`, and `docs/adr/0001` were not read in depth.
+- The `claude-code-guide` agent and two web searches were blocked by a classifier outage. The [verify] items were checked on 2026-12-10; see [Verification results](#verification-results-2026-12-10). The JSONL schema is not in the docs; it was verified against local files (see the Transcript rows) and is still unstable. The Skill PreToolUse payload was confirmed by live capture.
