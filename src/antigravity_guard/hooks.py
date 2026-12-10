@@ -15,6 +15,8 @@ from antigravity_guard.git_worktree import resolve_git_context, resolve_trusted_
 from antigravity_guard.issue_audit import handle_stop_hook, verify_issue_audits
 from antigravity_guard.skill_receipts import (
     CLAUDE_SHELL_TOOLS,
+    SessionTrailerLabel,
+    _is_claude_payload,
     _resolve_repo_root,
     capture_post_tool_skill_receipt,
     collect_pending_footers,
@@ -255,7 +257,7 @@ def _collect_commit_trailers(
     conv_id: str,
     trusted_cwd: str | None,
     transcript_path: str | Path | None = None,
-    trailer_label: str = "Antigravity",
+    trailer_label: SessionTrailerLabel = "Antigravity",
 ) -> list[str]:
     """Assembles session ID and fresh validated-by footers not already present in cmd_line."""
     trailers: list[str] = []
@@ -449,11 +451,6 @@ def _handle_merge_hook(
 
 _CLAUDE_MARK = "_claude_harness"
 _SESSION_TRAILER_HEAD_RE = re.compile(r"\w+-Session-ID:")
-
-
-def _is_claude_payload(payload: dict[str, Any]) -> bool:
-    """Claude Code payloads carry `hook_event_name` / `session_id` / `tool_name`; Antigravity's use `toolCall`."""
-    return "toolCall" not in payload and ("hook_event_name" in payload or "tool_name" in payload)
 
 
 def _normalize_claude_pre_tool(payload: dict[str, Any]) -> dict[str, Any]:

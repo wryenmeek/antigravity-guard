@@ -13,7 +13,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from fnmatch import fnmatch
 from pathlib import Path, PurePosixPath
-from typing import Any
+from typing import Any, Literal, get_args
 
 from antigravity_guard.git_worktree import _GIT_HOOK_ENV_VARS, resolve_trusted_cwd, resolve_worktree_root
 
@@ -26,6 +26,9 @@ _VALIDATED_BY_RE = re.compile(
     re.IGNORECASE,
 )
 CLAUDE_SHELL_TOOLS = frozenset({"Bash"})
+SessionTrailerLabel = Literal["Antigravity", "Claude", "External"]
+SESSION_TRAILER_LABELS: tuple[str, ...] = get_args(SessionTrailerLabel)
+SESSION_TRAILER_ALTERNATION = "|".join(SESSION_TRAILER_LABELS)
 _UUID4_RE = re.compile(r"\b[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\b", re.IGNORECASE)
 
 
@@ -216,9 +219,14 @@ def record_skill_receipt(
     return record
 
 
+def _is_claude_payload(payload: dict[str, Any]) -> bool:
+    """Claude Code payloads carry `hook_event_name` / `session_id` / `tool_name`; Antigravity's use `toolCall`."""
+    return "toolCall" not in payload and ("hook_event_name" in payload or "tool_name" in payload)
+
+
 def capture_post_tool_skill_receipt(payload: dict[str, Any], repo_root: Path) -> dict[str, Any] | None:
     """Evaluates a PostToolUse hook payload and writes a matching skill/subagent receipt."""
-    if "toolCall" not in payload and "tool_name" in payload:
+    if _is_claude_payload(payload):
         tool_name = str(payload.get("tool_name") or "")
         raw_args = payload.get("tool_input")
         session_id = str(payload.get("session_id") or "")

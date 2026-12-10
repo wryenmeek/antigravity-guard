@@ -10,6 +10,7 @@ from typing import Any
 
 from antigravity_guard.skill_discovery import discover_skills
 from antigravity_guard.skill_receipts import (
+    SESSION_TRAILER_ALTERNATION,
     _clean_env,
     _normalize_skill_name,
     _pattern_matches,
@@ -18,7 +19,7 @@ from antigravity_guard.skill_receipts import (
 )
 
 _VALIDATED_LINE_RE = re.compile(r"^validated-by:\s*(?P<skill>\S+)", re.IGNORECASE | re.MULTILINE)
-_SESSION_TRAILER_RE = re.compile(r"^(?:Antigravity|Claude|External)-Session-ID:\s*\S+", re.IGNORECASE | re.MULTILINE)
+_SESSION_TRAILER_RE = re.compile(rf"^(?:{SESSION_TRAILER_ALTERNATION})-Session-ID:\s*\S+", re.IGNORECASE | re.MULTILINE)
 _UNBOUNDED_GLOBS = frozenset({"*", "**", "**/*", "./**/*"})
 
 

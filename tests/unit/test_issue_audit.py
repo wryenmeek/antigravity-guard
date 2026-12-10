@@ -617,3 +617,36 @@ def test_claude_parent_reports_agent_streams_and_handles_oserror(tmp_path: Path)
     line = json.dumps({"toolUseResult": {"agentId": agent_id}, "note": "a b"}, ensure_ascii=False)
     parent.write_text(line + "\n", encoding="utf-8")
     assert issue_audit._claude_parent_reports_agent(parent, agent_id) is True
+
+
+@pytest.mark.parametrize("label", ["Antigravity", "Claude", "External"])
+def test_session_commit_files_matches_every_session_trailer_label(tmp_path: Path, label: str) -> None:
+    from antigravity_guard import issue_audit
+
+    env = _clean_git_env()
+    env.update({"GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@example.com"})
+    env.update({"GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@example.com"})
+
+    def git(*args: str) -> None:
+        subprocess.run(["git", "-C", str(tmp_path), *args], check=True, capture_output=True, env=env, timeout=15)
+
+    git("init", "-q")
+    (tmp_path / "mod.py").write_text("x = 1\n", encoding="utf-8")
+    git("add", "mod.py")
+    git("commit", "-q", "-m", f"feat: add mod\n\n{label}-Session-ID: sess-1234")
+
+    assert issue_audit._session_commit_files(tmp_path, "sess-1234") == ["mod.py"]
+    assert issue_audit._session_commit_files(tmp_path, "other-9999") == []
+
+
+def test_stop_hook_claude_detection_uses_shared_predicate(tmp_path: Path) -> None:
+    """A payload with only `session_id` is not Claude-shaped, so it takes the Antigravity (continue) path."""
+    from antigravity_guard import issue_audit
+    from antigravity_guard.skill_receipts import _is_claude_payload
+
+    stop_payload = {"hook_event_name": "Stop", "session_id": "sess-1234", "cwd": str(tmp_path)}
+    assert _is_claude_payload(stop_payload)
+    assert not _is_claude_payload({"session_id": "sess-1234", "cwd": str(tmp_path)})
+    assert not _is_claude_payload({"toolCall": {}, "session_id": "sess-1234"})
+    # No commits for the session: both shapes return the no-op reply.
+    assert issue_audit.handle_stop_hook(json.dumps(stop_payload)) == {}

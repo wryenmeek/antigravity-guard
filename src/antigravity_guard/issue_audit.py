@@ -13,7 +13,13 @@ import sys
 from pathlib import Path
 from typing import Any
 
-from antigravity_guard.skill_receipts import _clean_env, _git_files, _resolve_repo_root
+from antigravity_guard.skill_receipts import (
+    SESSION_TRAILER_ALTERNATION,
+    _clean_env,
+    _git_files,
+    _is_claude_payload,
+    _resolve_repo_root,
+)
 
 _UUID4_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$")
 _CLAUDE_AGENT_ID_RE = re.compile(r"^[0-9a-f]{17}$")
@@ -430,7 +436,7 @@ def _session_commit_files(repo_root: Path, conv_id: str) -> list[str]:
             "-n",
             "20",
             "--extended-regexp",
-            f"--grep=(Antigravity|Claude|External)-Session-ID: {conv_id}",
+            f"--grep=({SESSION_TRAILER_ALTERNATION})-Session-ID: {conv_id}",
             "--name-only",
             "--format=",
             commit_range,
@@ -460,7 +466,7 @@ def handle_stop_hook(stdin_text: str | None = None) -> dict[str, Any]:
     if not isinstance(payload, dict) or payload.get("continuationActive") or payload.get("stop_hook_active"):
         return {}
 
-    is_claude = "session_id" in payload or "hook_event_name" in payload
+    is_claude = _is_claude_payload(payload)
     conv_id = str(payload.get("conversationId") or payload.get("session_id") or "").strip()
     raw_cwd = payload.get("cwd") or (payload.get("workspacePaths") or [None])[0]
     if not raw_cwd:
