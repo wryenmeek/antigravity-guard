@@ -12,13 +12,21 @@ import subprocess
 import sys
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple
 
 from antigravity_guard import claude_usage
 
 RECEIPT_START = "<!-- ANTIGRAVITY-TELEMETRY-RECEIPT-START"
 RECEIPT_END = "ANTIGRAVITY-TELEMETRY-RECEIPT-END -->"
 DEFAULT_TIMEOUT_SEC = 60
+
+
+class ClaudeSpend(NamedTuple):
+    """Estimated Claude Code session spend paired with the price source that produced it."""
+
+    estimates: list[dict[str, Any]]
+    price_source: str
+
 
 _METADATA_SQL = "SELECT idx, data FROM gen_metadata ORDER BY idx"
 _SESSION_ID_RE = re.compile(r"Antigravity-Session-ID:\s*([a-f0-9\-]{36})", re.IGNORECASE)
@@ -458,11 +466,12 @@ def _build_telemetry_markdown(
     covered_sessions: list[dict[str, Any]],
     totals: dict[str, Any],
     external_sessions: list[dict[str, str]] | None = None,
-    estimates: list[dict[str, Any]] | None = None,
-    price_source: str = "",
+    claude_spend: ClaudeSpend | None = None,
 ) -> str:
     """Renders deterministic markdown telemetry report and embedded JSON receipt without hardcoded data."""
     ext_list = external_sessions or []
+    estimates = claude_spend.estimates if claude_spend else []
+    price_source = claude_spend.price_source if claude_spend else ""
     covered_ids = sorted({str(s["cid"]).lower() for s in covered_sessions})
     external_ids = sorted({e["session_id"] for e in ext_list})
     receipt_obj = {
@@ -538,14 +547,14 @@ def _resolve_repo_slug(repo: str | None, cwd: str | None, timeout: int) -> str:
     return os.getenv("GITHUB_REPOSITORY") or "unknown/repository"
 
 
-def _estimate_claude_sessions(external_sessions: list[dict[str, str]]) -> tuple[list[dict[str, Any]], str]:
+def _estimate_claude_sessions(external_sessions: list[dict[str, str]]) -> ClaudeSpend:
     """Prices Claude Code sessions whose local transcripts are found; others stay attestation-only."""
     sids = sorted({e["session_id"] for e in external_sessions if e["tool"] == "Claude Code"})
     if not sids:
-        return [], ""
+        return ClaudeSpend([], "")
     table, source = claude_usage.load_prices()
     found = [est for sid in sids if (est := claude_usage.session_estimated_spend(sid, table)) is not None]
-    return found, source
+    return ClaudeSpend(found, source)
 
 
 def generate_and_post_telemetry(
@@ -577,15 +586,14 @@ def generate_and_post_telemetry(
 
     repo_slug = _resolve_repo_slug(repo, cwd, timeout)
     totals = _aggregate_session_totals(covered_sessions)
-    estimates, price_source = _estimate_claude_sessions(external_sessions)
+    claude_spend = _estimate_claude_sessions(external_sessions)
     md = _build_telemetry_markdown(
         pr_num,
         repo_slug,
         covered_sessions,
         totals,
         external_sessions=external_sessions,
-        estimates=estimates,
-        price_source=price_source,
+        claude_spend=claude_spend,
     )
 
     comment_cmd = ["gh", "pr", "comment", str(pr_num), "--body", md]

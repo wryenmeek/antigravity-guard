@@ -88,16 +88,18 @@ def _is_valid_subagent_id(subagent_id: Any) -> bool:
 
 def _claude_parent_reports_agent(parent_log: Path, agent_id: str) -> bool:
     """Confirms a non-error tool-result line in the parent Claude transcript carries `toolUseResult.agentId`."""
-    if not parent_log.is_file():
+    try:
+        with parent_log.open(encoding="utf-8", errors="ignore") as fh:
+            for raw_line in fh:
+                if agent_id not in raw_line.lower():
+                    continue
+                with contextlib.suppress(json.JSONDecodeError):
+                    entry = json.loads(raw_line)
+                    result = entry.get("toolUseResult") if isinstance(entry, dict) else None
+                    if isinstance(result, dict) and str(result.get("agentId", "")).lower() == agent_id:
+                        return True
+    except OSError:
         return False
-    for raw_line in parent_log.read_text(encoding="utf-8", errors="ignore").splitlines():
-        if agent_id not in raw_line.lower():
-            continue
-        with contextlib.suppress(json.JSONDecodeError):
-            entry = json.loads(raw_line)
-            result = entry.get("toolUseResult") if isinstance(entry, dict) else None
-            if isinstance(result, dict) and str(result.get("agentId", "")).lower() == agent_id:
-                return True
     return False
 
 

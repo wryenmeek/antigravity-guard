@@ -10,7 +10,7 @@ Status: draft analysis. Code claims cite `file:line` and were read directly. Cla
   2. **Local data sources**: the Antigravity SQLite conversation DBs for token telemetry, the `~/.gemini/antigravity/brain/` subagent transcripts for issue audits, and `PLUGIN_DATA` for receipts.
   3. **Packaging**: `plugin/` is synced to `~/.gemini/config/plugins/` and validated with `agy`.
 - Porting means adding a harness adapter for the hook protocol, a Claude transcript reader, Claude plugin packaging, and a few new receipt sources. The gate logic can stay as it is.
-- **Current safety hazard:** if the handlers receive a Claude Code payload, they fail open. That needs the hooks wired into Claude settings by hand, since `plugin/hooks.json` uses an Antigravity-only shape that Claude Code would not load. See [Fail-open](#fail-open-hazard).
+- **Remaining safety hazard:** Claude PreToolUse, PostToolUse, and Stop payloads are normalized (`hooks.py:541-542`, `:559-560`; `issue_audit.py:461-486`). The pre-tool handler still allows on a JSON parse error (`hooks.py:537-539`), and on any payload that is neither Antigravity nor Claude-shaped (`_is_claude_payload`, `hooks.py:453-455`, falls through to allow at `:506-508`). The Claude hook wiring is `hooks/hooks.json`; `plugin/hooks.json` stays Antigravity-only. See [Fail-open](#fail-open-hazard).
 
 ## Feature inventory
 
@@ -80,35 +80,34 @@ Status: draft analysis. Code claims cite `file:line` and were read directly. Cla
 
 - Add `.claude-plugin/plugin.json`, `hooks/hooks.json` (Claude event-map shape), and `skills/`. Keep `plugin/` as the single source, and generate the Claude layout from it or add a second target.
 - The current `plugin/hooks.json` wraps everything under `"antigravity-guard-hook"` (`plugin/hooks.json:2`). That is not Claude's shape.
-- Hook commands call `antigravity-guard hook-pre-tool` (`cli.py:162-164`) by name. This needs the package on `PATH`. Claude plugins can reference `${CLAUDE_PLUGIN_ROOT}` (confirmed), but the Python package still has to be installed. This is an open decision (see below).
+- Hook commands call `antigravity-guard hook-pre-tool` (`cli.py:162-164`) by name. This needs the package on `PATH`. Claude plugins can reference `${CLAUDE_PLUGIN_ROOT}` (confirmed), but the Python package still has to be installed. This is settled: the CLI is a documented install prerequisite (see [Decisions](#decisions-2026-12-10), item 2, and ADR-0010).
 - `validate_plugin_bundle` (`plugin_sync.py:66-92`) checks only the Antigravity bundle. It needs a Claude manifest check, and `claude plugin validate` (confirmed: exits 0 on success, 1 on failure, 2 on error).
 - **Fixed:** `plugin_sync.py` hardcoded `/Users/wryen/.local/bin/agy`. It now uses `AGY_BIN` or `PATH` (`find_agy`).
-- **Fixed (opt-in):** strict validation used to pass silently when `agy` was absent. `validate-plugin --strict --require-agy` now fails in that case, and plain `--strict` prints a NOTE that the `agy` check was skipped. A timeout or OSError running `agy` is now an error instead of a crash. Default behavior is unchanged so contributors without `agy` still pass.
+- **Fixed:** strict validation used to pass silently when `agy` was absent. `validate-plugin --strict` now fails in that case unless `--skip-agy` is passed, because `validate_plugin_bundle` defaults to `require_agy=True` and `cli.py` passes `require_agy=not args.skip_agy` (`cli.py:170`, `:352-353`; `plugin_sync.py:58-64`). `--skip-agy` prints a NOTE that the `agy` check was skipped. A timeout or OSError running `agy` is now an error instead of a crash. Contributors without `agy` must pass `--skip-agy` (see CONTRIBUTING.md:53). `.githooks/pre-commit` does not pass it today (see the open item below).
 
 ## Fail-open hazard
 
-- `_evaluate_pre_tool_payload` returns `allow` unless `toolCall.name == "run_command"` (`hooks.py:446-450`). Under a Claude payload, `toolCall` is missing, so every `Bash` call is allowed.
-- `handle_pre_tool_hook` also allows on any JSON parse error (`hooks.py:477-481`).
-- Result: if the hooks are wired into Claude settings by hand, the pre-tool guards do nothing and give no warning. The `cwd` lookup works (`hooks.py:92-99`), but nothing else does.
-- **Fixed:** the Stop guard was inert under Claude. `handle_stop_hook` now reads `session_id`, `stop_hook_active` and `transcript_path`, matches `Antigravity-`, `Claude-` or `External-Session-ID` commits, and replies `decision: "block"` for Claude payloads. For Claude payloads it skips subagent-transcript verification, because that reads Antigravity `brain/` logs and would always fail. Ledger checks still run. The issue-audit port decision is still open.
-- **The PostToolUse receipt hook is a no-op under Claude.** `handle_post_tool_hook` reads only `toolCall` (`hooks.py:497-500`), so no skill receipt is written, and nothing warns.
+- **Fixed:** `_evaluate_pre_tool_payload` used to allow every Claude `Bash` call. Claude payloads are now normalized and rendered by `_render_claude_pre_tool` (`hooks.py:475-501`, `:541-542`).
+- **Open:** `handle_pre_tool_hook` still allows on any JSON parse error (`hooks.py:537-539`).
+- **Fixed:** the Stop guard was inert under Claude. `handle_stop_hook` now reads `session_id`, `stop_hook_active` and `transcript_path`, matches `Antigravity-`, `Claude-` or `External-Session-ID` commits, and replies `decision: "block"` for Claude payloads. Claude subagent IDs are verified through `_verify_claude_subagent` (`issue_audit.py:104-114`, reached via `_verify_subagent_transcript` at `:117-123`); verify_transcripts is passed as True for every payload (`issue_audit.py:479`).
+- **Fixed:** the PostToolUse receipt hook was a no-op under Claude. It now normalizes Claude payloads (`hooks.py:559-560`; `skill_receipts.py:220-223`, with `~/.claude` roots at `:89`, `file_path` at `:98`, Skill/Agent at `:143-146`; tests at `tests/unit/test_hooks_claude.py:109,124`).
 - **The validator fails open without `agy`.** See [Packaging](#packaging).
-- Recommendation: until an adapter exists, the handlers should deny on unrecognised payloads, or refuse to register under Claude. Fail-closed matters here because the gates are the product.
+- Recommendation: deny on parse errors and on unrecognised payloads. The adapter exists, so this is now the one open fail-open. Fail-closed matters here because the gates are the product.
 
 ## Work items
 
 Ordered so each step can be tested before the next.
 
-1. **Harness adapter** (M) — **PreToolUse and PostToolUse done** (`hooks.py`: `_normalize_claude_pre_tool`, `_render_claude_pre_tool`, `Claude-Session-ID` trailer, `updatedInput`; tests in `tests/unit/test_hooks_claude.py`). Remaining: receipts (item 5), unknown-payload fail-closed default. Normalise a PreToolUse, PostToolUse, or Stop payload into one internal event: tool, command or file, cwd, session id, transcript path. Render the decision per harness. Keep the Antigravity output as-is. Add a fail-closed default for unknown payloads.
+1. **Harness adapter** (M) — **PreToolUse and PostToolUse done** (`hooks.py`: `_normalize_claude_pre_tool`, `_render_claude_pre_tool`, `Claude-Session-ID` trailer, `updatedInput`; tests in `tests/unit/test_hooks_claude.py`). Remaining: unknown-payload and parse-error fail-closed default. Normalise a PreToolUse, PostToolUse, or Stop payload into one internal event: tool, command or file, cwd, session id, transcript path. Render the decision per harness. Keep the Antigravity output as-is. Add a fail-closed default for unknown payloads.
 2. **Verify the Claude contract** (S, blocking). Checked 2026-12-10 (see [Verification results](#verification-results-2026-12-10)). The transcript JSONL schema is undocumented, so it is verified empirically (see the Transcript usage fields row): it is consistent across 3,868 local files. The Skill hook payload is confirmed by a live PreToolUse capture (see the Skill row).
-3. **Claude hook wiring** (S) — **done** (`hooks/hooks.json`, requires `antigravity-guard` on PATH; documented install prerequisite). Add `hooks/hooks.json` in Claude's shape. Decide how the CLI is found (see open decisions).
+3. **Claude hook wiring** (S) — **done** (`hooks/hooks.json`, requires `antigravity-guard` on PATH; documented install prerequisite). Add `hooks/hooks.json` in Claude's shape. The CLI is found on PATH; this is settled in [Decisions](#decisions-2026-12-10), item 2.
 4. **Commit rewrite under Claude** (M). Re-express trailer injection with `updatedInput`, which is supported. It replaces the whole input object, so keep unchanged fields. Otherwise the injection must move to a git `commit-msg` hook, which covers every harness.
 5. **Skill receipts** (M) — **done** (`Read`/`Skill`/`Agent`/`Bash` PostToolUse, `~/.claude` root, `CLAUDE_PLUGIN_DATA`; tests in `tests/unit/test_hooks_claude.py`). Accept `file_path`. Add `~/.claude` to allowed roots. Add receipts for `Skill` and the Claude subagent tool. Map the PostToolUse payload too, since it reads only `toolCall` today.
-6. **Stop guard** (S). Map `stop_hook_active` and `session_id`. Grep for both `Antigravity-Session-ID` and `Claude-Session-ID`. Until then, an unmapped Stop payload should be reported, not passed over silently.
+6. **Stop guard** (S) — **done** (`issue_audit.py` `handle_stop_hook`: reads `session_id`, `stop_hook_active`, `transcript_path`; `_session_commit_files` greps `(Antigravity|Claude|External)-Session-ID`; Claude payloads reply `decision: "block"`; tests in `tests/unit/test_issue_audit.py::test_in_process_issue_audit_findings_ast_and_stop_hook`). Open: an unrecognised Stop payload still returns `{}` silently (no cwd, or non-dict JSON).
 7. **Telemetry** (M) — **done** (`claude_usage.py`: transcript parser, scraped/validated/cached prices with embedded fallback, per-request Haiku tiers; `post` adds a labeled Claude Estimated Spend section; pinned fixture `tests/fixtures/claude_pricing.md`). Add a Claude transcript reader and per-model Anthropic pricing. Keep the posting path.
 8. **Issue audits** (L). Make the transcript verifier pluggable. Decide on the UUID requirement for Claude subagent IDs.
 9. **Discovery roots** (S) — **done** (`~/.claude/skills`, `~/.claude/plugins/cache/*/*/*/skills`, `<repo>/.claude/skills`; catalog-only, never symlinked into `~/.gemini`). Add `~/.claude/skills`, `.claude/skills`, and Claude plugin skill dirs.
-10. **Packaging and validation** (M) — root `.claude-plugin/plugin.json` (skills → `./plugin/skills`) added and version-parity checked by `validate-plugin`; `claude plugin validate .` passes. Marketplace entry and README install line still open. Claude manifest, marketplace entry, validator, and the hardcoded path removal. `--require-agy` exists; decide whether CI should pass it.
+10. **Packaging and validation** (M) — root `.claude-plugin/plugin.json` (skills → `./plugin/skills`) added and version-parity checked by `validate-plugin`; `claude plugin validate .` passes. Marketplace entry and README install line still open. Claude manifest, marketplace entry, validator, and the hardcoded path removal. Strict validation requires `agy` by default; `--skip-agy` opts out (`cli.py:170`). CI passes `--skip-agy` (`ci.yml:46`, `:95`).
 11. **Tests and docs** (S–M). Claude payload fixtures for every hook. Coverage stays at the 90% gate. Correct `USER_GUIDE.md` FAQ wording: Claude is recognised for trailers only.
 
 Estimated total: roughly 3–4 weeks of focused work for one engineer, with items 2 and 8 carrying most of the risk.
@@ -125,7 +124,7 @@ Settled in a grilling session. Recorded in [ADR-0010](../adr/0010-claude-code-se
 6. **Plugin layout:** root `.claude-plugin/` (manifest and marketplace) sharing `plugin/skills/`. `validate-plugin` checks both bundles and keeps versions in lockstep.
 7. **Vocabulary:** `GLOSSARY.md` adds **Harness** and **Estimated Spend** and narrows **External Session Attestation** to tools that are not a Harness.
 
-Still open: whether CI and pre-commit should pass `--require-agy`.
+Still open: whether CI should drop `--skip-agy` once `agy` is available in CI, and whether `.githooks/pre-commit` (which runs `validate-plugin --strict` without `--skip-agy`, so it fails closed when `agy` is missing) should pass it. `.pre-commit-config.yaml` does not run `validate-plugin`.
 
 ## Verification results (2026-12-10)
 

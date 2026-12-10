@@ -94,9 +94,10 @@ def normalize_model_id(model: str) -> str:
 
 
 def _row_prices(cells: list[str], index: dict[str, int]) -> Price | None:
+    """Cells must cover max(index.values()); `_parse_row` guarantees this."""
     vals: dict[str, float] = {}
     for field, col in _COLUMNS.items():
-        match = _PRICE_RE.search(_SUP_RE.sub("", cells[index[col]])) if index[col] < len(cells) else None
+        match = _PRICE_RE.search(_SUP_RE.sub("", cells[index[col]]))
         if match is None:
             return None
         vals[field] = float(match.group(1))

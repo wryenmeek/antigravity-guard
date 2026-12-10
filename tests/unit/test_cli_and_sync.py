@@ -124,8 +124,8 @@ def test_cli_main_dispatch_commands(tmp_path: Path, monkeypatch: pytest.MonkeyPa
         assert exc.value.code == 0
 
 
-def test_plugin_validate_and_sync_local_removes_legacy_plugin(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """sync_plugin_local installs plugin bundle, writes installed_version.json, and deletes legacy plugin."""
+def _make_valid_bundle(tmp_path: Path) -> Path:
+    """Create a fully valid plugin bundle and return the repo root."""
     repo_root = tmp_path / "repo"
     plugin_dir = repo_root / "plugin"
     (plugin_dir / "assets").mkdir(parents=True)
@@ -148,12 +148,19 @@ def test_plugin_validate_and_sync_local_removes_legacy_plugin(tmp_path: Path, mo
         ),
         encoding="utf-8",
     )
+    return repo_root
+
+
+def test_plugin_validate_and_sync_local_removes_legacy_plugin(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """sync_plugin_local installs plugin bundle, writes installed_version.json, and deletes legacy plugin."""
+    repo_root = _make_valid_bundle(tmp_path)
+    plugin_dir = repo_root / "plugin"
 
     monkeypatch.setattr(plugin_sync.shutil, "which", lambda _name: None)
     monkeypatch.delenv("AGY_BIN", raising=False)
 
     ok_closed, errs_closed = plugin_sync.validate_plugin_bundle(repo_root=repo_root, strict=True)
-    assert not ok_closed and any("--skip-agy" in e for e in errs_closed)
+    assert not ok_closed and len(errs_closed) == 1 and "--skip-agy" in errs_closed[0]
 
     ok, errors = plugin_sync.validate_plugin_bundle(repo_root=repo_root, strict=True, require_agy=False)
     assert ok and not errors
@@ -315,50 +322,42 @@ def _agy_stub(tmp_path: Path, exit_code: int) -> Path:
     return stub
 
 
-def test_agy_strict_cli_absence_is_error_only_when_required(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(plugin_sync.shutil, "which", lambda _name: None)
-    monkeypatch.delenv("AGY_BIN", raising=False)
-    assert plugin_sync.find_agy() is None
-    assert plugin_sync._run_agy_strict_cli(tmp_path, require_agy=False) == []
-    for errors in (
-        plugin_sync._run_agy_strict_cli(tmp_path),
-        plugin_sync._run_agy_strict_cli(tmp_path, require_agy=True),
-    ):
-        assert len(errors) == 1 and "--skip-agy" in errors[0]
-
-
 def test_agy_strict_cli_uses_agy_bin_env_and_reports_failures(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    repo_root = _make_valid_bundle(tmp_path)
     monkeypatch.setattr(plugin_sync.shutil, "which", lambda _name: None)
     monkeypatch.setenv("AGY_BIN", str(_agy_stub(tmp_path, 0)))
-    assert plugin_sync._run_agy_strict_cli(tmp_path) == []
+    assert plugin_sync.validate_plugin_bundle(repo_root=repo_root, strict=True) == (True, [])
     monkeypatch.setenv("AGY_BIN", str(_agy_stub(tmp_path, 3)))
-    errors = plugin_sync._run_agy_strict_cli(tmp_path)
-    assert len(errors) == 1 and "stub-output" in errors[0]
+    ok, errors = plugin_sync.validate_plugin_bundle(repo_root=repo_root, strict=True)
+    assert not ok and len(errors) == 1 and "stub-output" in errors[0]
 
 
 def test_agy_strict_cli_timeout_fails_closed(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    repo_root = _make_valid_bundle(tmp_path)
     monkeypatch.setenv("AGY_BIN", str(_agy_stub(tmp_path, 0)))
 
     def boom(*_a: object, **_k: object) -> None:
         raise plugin_sync.subprocess.TimeoutExpired(cmd="agy", timeout=15)
 
     monkeypatch.setattr(plugin_sync.subprocess, "run", boom)
-    errors = plugin_sync._run_agy_strict_cli(tmp_path)
-    assert len(errors) == 1 and "could not run" in errors[0]
+    ok, errors = plugin_sync.validate_plugin_bundle(repo_root=repo_root, strict=True)
+    assert not ok and len(errors) == 1 and "could not run" in errors[0]
 
 
 def test_claude_manifest_checks(tmp_path: Path) -> None:
-    assert plugin_sync._check_claude_manifest(tmp_path) == []
-    d = tmp_path / ".claude-plugin"
+    repo_root = _make_valid_bundle(tmp_path)
+    assert plugin_sync.validate_plugin_bundle(repo_root=repo_root, strict=False) == (True, [])
+    d = repo_root / ".claude-plugin"
     d.mkdir()
     (d / "plugin.json").write_text("{bad", encoding="utf-8")
-    assert "Invalid .claude-plugin/plugin.json" in plugin_sync._check_claude_manifest(tmp_path)[0]
+    ok, errs = plugin_sync.validate_plugin_bundle(repo_root=repo_root, strict=False)
+    assert not ok and any("Invalid .claude-plugin/plugin.json" in e for e in errs)
     (d / "plugin.json").write_text(json.dumps({"name": "x", "version": "0"}), encoding="utf-8")
-    errs = plugin_sync._check_claude_manifest(tmp_path)
-    assert len(errs) == 3
-    (tmp_path / "hooks").mkdir()
-    (tmp_path / "hooks" / "hooks.json").write_text("{}", encoding="utf-8")
+    ok, errs = plugin_sync.validate_plugin_bundle(repo_root=repo_root, strict=False)
+    assert not ok and len(errs) == 3
+    (repo_root / "hooks").mkdir()
+    (repo_root / "hooks" / "hooks.json").write_text("{}", encoding="utf-8")
     (d / "plugin.json").write_text(
         json.dumps({"name": "antigravity-guard", "version": plugin_sync.__version__}), encoding="utf-8"
     )
-    assert plugin_sync._check_claude_manifest(tmp_path) == []
+    assert plugin_sync.validate_plugin_bundle(repo_root=repo_root, strict=False) == (True, [])

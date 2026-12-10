@@ -25,6 +25,7 @@ _VALIDATED_BY_RE = re.compile(
     r"^validated-by:\s+(?P<skill>\S+)\s+at\s+(?P<ts>\S+)\s+\(sessionId\s+(?P<sid>\S+),\s+resultType\s+(?P<rtype>\S+)\)$",
     re.IGNORECASE,
 )
+CLAUDE_SHELL_TOOLS = frozenset({"Bash"})
 _UUID4_RE = re.compile(r"\b[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\b", re.IGNORECASE)
 
 
@@ -137,7 +138,7 @@ def _extract_receipt_event(tool_name: str, args: dict[str, Any], repo_root: Path
     if tool_name in {"read_file", "view_file", "Read"}:
         skill, skill_path = extract_skill_from_read(args, repo_root)
         return {"skill": skill, "path": skill_path} if skill else None
-    if tool_name in {"run_command", "Bash"}:
+    if tool_name == "run_command" or tool_name in CLAUDE_SHELL_TOOLS:
         skill, script_path = extract_skill_from_command(args, repo_root)
         return {"skill": skill, "path": script_path} if skill else None
     if tool_name == "Skill":

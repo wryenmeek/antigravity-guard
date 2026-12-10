@@ -29,25 +29,22 @@ def _bash(command: str, cwd: str, **extra: Any) -> dict[str, Any]:
     }
 
 
-def test_is_claude_payload_distinguishes_harnesses() -> None:
-    assert hooks._is_claude_payload({"tool_name": "Bash"})
-    assert hooks._is_claude_payload({"hook_event_name": "Stop"})
-    assert not hooks._is_claude_payload({"toolCall": {"name": "run_command"}})
-    assert not hooks._is_claude_payload({})
+def test_antigravity_payload_keeps_native_deny_shape(tmp_path: Path) -> None:
+    payload = {
+        "toolCall": {"name": "run_command", "args": {"CommandLine": "git commit --no-verify -m x"}},
+        "cwd": str(tmp_path),
+    }
+    result = _run_pre(payload)
+    assert result["decision"] == "deny"
+    assert "hookSpecificOutput" not in result
 
 
-def test_normalize_maps_bash_to_run_command() -> None:
-    norm = hooks._normalize_claude_pre_tool(_bash("git status", "/r", transcript_path="/t.jsonl"))
-    assert norm["toolCall"] == {"name": "run_command", "args": {"CommandLine": "git status"}}
-    assert norm["conversationId"] == "abcd-1234"
-    assert norm["cwd"] == "/r"
-    assert norm["transcriptPath"] == "/t.jsonl"
+def test_empty_payload_is_allowed() -> None:
+    assert _run_pre({}) == {"decision": "allow"}
 
 
-def test_normalize_tolerates_malformed_input() -> None:
-    norm = hooks._normalize_claude_pre_tool({"tool_name": "Read", "tool_input": "oops"})
-    assert norm["toolCall"]["name"] == "Read"
-    assert norm["toolCall"]["args"] == {"CommandLine": ""}
+def test_malformed_claude_tool_input_is_tolerated(tmp_path: Path) -> None:
+    assert _run_pre({"tool_name": "Bash", "tool_input": "oops", "cwd": str(tmp_path)}) == {}
 
 
 def test_non_shell_tool_is_allowed_with_empty_output(tmp_path: Path) -> None:
@@ -68,40 +65,23 @@ def test_no_verify_is_denied_in_claude_shape(tmp_path: Path) -> None:
     assert "--no-verify" in spec["permissionDecisionReason"]
 
 
-def test_render_overwrite_keeps_other_tool_input_fields() -> None:
-    original = {"tool_input": {"command": "git commit -m a", "description": "d", "timeout": 5}}
-    out = hooks._render_claude_pre_tool(
-        {"decision": "allow", "overwrite": {"CommandLine": "git commit -m a -m t"}}, original
-    )
-    spec = out["hookSpecificOutput"]
-    assert spec["permissionDecision"] == "allow"
-    assert spec["updatedInput"] == {"command": "git commit -m a -m t", "description": "d", "timeout": 5}
-
-
-def test_render_plain_allow_is_empty() -> None:
-    assert hooks._render_claude_pre_tool({"decision": "allow"}, {}) == {}
-
-
-def test_collect_trailers_uses_claude_label() -> None:
-    trailers = hooks._collect_commit_trailers("git commit -m x", "sid-1", None, trailer_label="Claude")
-    assert trailers == ["Claude-Session-ID: sid-1"]
-    assert (
-        hooks._collect_commit_trailers(
-            "git commit -m 'Claude-Session-ID: sid-1'", "sid-1", None, trailer_label="Claude"
-        )
-        == []
-    )
+def test_collect_trailers_skips_unsafe_session_id() -> None:
+    assert hooks._collect_commit_trailers("git commit -m x", "x$(touch y)", None, trailer_label="Claude") == []
 
 
 def test_claude_commit_gets_claude_trailer_via_updated_input(tmp_path: Path) -> None:
-    with (
-        patch.object(hooks, "_check_commit_gates", return_value=None),
-        patch.object(hooks, "resolve_trusted_cwd", return_value=None),
-    ):
-        result = _run_pre(_bash('git commit -m "msg"', str(tmp_path)))
+    payload = _bash('git commit -m "msg"', str(tmp_path))
+    payload["tool_input"]["timeout"] = 5
+    result = _run_pre(payload)
     updated = result["hookSpecificOutput"]["updatedInput"]
     assert updated["description"] == "x"
+    assert updated["timeout"] == 5
     assert updated["command"].endswith('-m "Claude-Session-ID: abcd-1234"')
+
+
+def test_existing_claude_trailer_is_not_duplicated(tmp_path: Path) -> None:
+    result = _run_pre(_bash('git commit -m "Claude-Session-ID: other"', str(tmp_path)))
+    assert result == {}
 
 
 def test_post_tool_claude_payload_is_accepted(tmp_path: Path) -> None:

@@ -14,6 +14,7 @@ from typing import Any
 from antigravity_guard.git_worktree import resolve_git_context, resolve_trusted_cwd
 from antigravity_guard.issue_audit import handle_stop_hook, verify_issue_audits
 from antigravity_guard.skill_receipts import (
+    CLAUDE_SHELL_TOOLS,
     _resolve_repo_root,
     capture_post_tool_skill_receipt,
     collect_pending_footers,
@@ -23,6 +24,7 @@ from antigravity_guard.skill_receipts import (
 _NO_VERIFY_RE = re.compile(r"(?:^|\s)(?:--no-verify|-n)(?:\s|$)")
 _DASH_F_RE = re.compile(r"(?:^|\s)-F\s+(?:\"([^\"]+)\"|'([^']+)'|([^\s]+))")
 _REPO_FLAG_RE = re.compile(r"(?:-R|--repo)\s+([^\s]+)")
+_SESSION_ID_SAFE_RE = re.compile(r"[A-Za-z0-9._-]{4,128}")
 _SHELL_OPS = frozenset({";", "&", "&&", "|", "||"})
 _GIT_ARG_FLAGS = frozenset({"-C", "-c", "--git-dir", "--work-tree", "--namespace", "--super-prefix"})
 _MERGE_ABORT_FLAGS = frozenset({"--abort", "--continue", "--quit"})
@@ -257,7 +259,7 @@ def _collect_commit_trailers(
 ) -> list[str]:
     """Assembles session ID and fresh validated-by footers not already present in cmd_line."""
     trailers: list[str] = []
-    if conv_id and f"{trailer_label}-Session-ID" not in cmd_line:
+    if conv_id and _SESSION_ID_SAFE_RE.fullmatch(conv_id) and f"{trailer_label}-Session-ID" not in cmd_line:
         trailers.append(f"{trailer_label}-Session-ID: {conv_id}")
     if trusted_cwd:
         repo_root = _resolve_repo_root(trusted_cwd)
@@ -447,7 +449,6 @@ def _handle_merge_hook(
 
 _CLAUDE_MARK = "_claude_harness"
 _SESSION_TRAILER_HEAD_RE = re.compile(r"\w+-Session-ID:")
-_CLAUDE_SHELL_TOOLS = frozenset({"Bash"})
 
 
 def _is_claude_payload(payload: dict[str, Any]) -> bool:
@@ -459,7 +460,7 @@ def _normalize_claude_pre_tool(payload: dict[str, Any]) -> dict[str, Any]:
     """Re-expresses a Claude PreToolUse payload in the internal (Antigravity-shaped) form."""
     tool_input = payload.get("tool_input")
     tool_input = tool_input if isinstance(tool_input, dict) else {}
-    name = "run_command" if payload.get("tool_name") in _CLAUDE_SHELL_TOOLS else str(payload.get("tool_name", ""))
+    name = "run_command" if payload.get("tool_name") in CLAUDE_SHELL_TOOLS else str(payload.get("tool_name", ""))
     out: dict[str, Any] = {
         "toolCall": {"name": name, "args": {"CommandLine": str(tool_input.get("command", ""))}},
         "conversationId": str(payload.get("session_id", "")),

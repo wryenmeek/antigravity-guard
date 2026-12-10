@@ -33,7 +33,7 @@ A verifiable summary attached to a pull request reporting billed token spend, pr
 _Avoid_: bare receipt, cost comment, spend log
 
 **Harness**:
-A coding-agent runtime that Antigravity Guard integrates with natively, so its sessions receive Commit Receipts, Skill Receipts, and Lifecycle Guards. Antigravity and Claude Code are the Harnesses.
+A coding-agent runtime that Antigravity Guard integrates with natively. Antigravity and Claude Code are the Harnesses.
 _Avoid_: tool, agent, platform, IDE
 
 **External Session Attestation**:

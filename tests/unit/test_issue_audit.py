@@ -604,3 +604,16 @@ def test_claude_subagent_id_verified_against_parent_transcript(tmp_path):
     parent.write_text(json.dumps({"toolUseResult": {"agentId": agent_id}}) + "\n", encoding="utf-8")
     assert issue_audit._verify_subagent_transcript(agent_id, parent) == []
     assert issue_audit._verify_subagent_transcript("not-an-id", parent)
+
+
+def test_claude_parent_reports_agent_streams_and_handles_oserror(tmp_path: Path) -> None:
+    from antigravity_guard import issue_audit
+
+    agent_id = "a1b2c3d4e5f6a7b8c"
+    assert issue_audit._claude_parent_reports_agent(tmp_path, agent_id) is False  # directory -> OSError
+    assert issue_audit._claude_parent_reports_agent(tmp_path / "missing.jsonl", agent_id) is False
+
+    parent = tmp_path / "parent.jsonl"
+    line = json.dumps({"toolUseResult": {"agentId": agent_id}, "note": "a b"}, ensure_ascii=False)
+    parent.write_text(line + "\n", encoding="utf-8")
+    assert issue_audit._claude_parent_reports_agent(parent, agent_id) is True

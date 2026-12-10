@@ -4,9 +4,11 @@ import json
 import time
 from pathlib import Path
 from typing import Any
+from unittest.mock import MagicMock, patch
 
 import pytest
 
+import antigravity_guard.cli as guard_cli
 from antigravity_guard import claude_usage as cu
 from antigravity_guard import telemetry
 
@@ -149,34 +151,43 @@ def test_find_transcript_rejects_unsafe_and_missing(tmp_path: Path) -> None:
     assert cu.parse_transcript(tmp_path / "nope.jsonl") == {}
 
 
-def test_estimate_section_and_receipt_in_report() -> None:
-    est = [
-        {
-            "session_id": "sid-abc-123",
-            "requests": 2,
-            "models": ["claude-sonnet-5-5"],
-            "unpriced_models": ["claude-gpt-6-luna"],
-            "tokens": {"input": 1, "write_5m": 2, "write_1h": 3, "read": 4, "output": 5},
-            "estimated_cost_usd": 1.5,
-        }
-    ]
-    assert telemetry._build_estimated_spend_section([], "x") == ""
-    md = telemetry._build_telemetry_markdown(
-        7,
-        "o/r",
-        [],
-        telemetry._aggregate_session_totals([]),
-        external_sessions=[{"sha": "abc", "session_id": "sid-abc-123", "tool": "Claude Code"}],
-        estimates=est,
-        price_source="embedded list prices dated 2026-12-10",
-    )
-    assert "Claude Estimated Spend" in md and "Not Billed Tokens" in md and "unpriced: claude-gpt-6-luna" in md
-    assert '"claude_estimated_spend_usd": 1.5' in md
+def _post_report(monkeypatch: pytest.MonkeyPatch, home: Path, trailer: str) -> str:
+    """Runs the public report path for one commit trailer and returns the posted comment body."""
+    monkeypatch.setenv("HOME", str(home))
+    commits = [{"oid": "abcdef1234", "messageHeadline": "feat: estimate", "messageBody": trailer}]
+    captured: list[list[str]] = []
+
+    def fake_run(cmd: list[str], **_kwargs: object) -> MagicMock:
+        captured.append(cmd)
+        return MagicMock(returncode=0, stdout="https://github.com/o/r/pull/7#issuecomment-1", stderr="")
+
+    with (
+        patch.object(guard_cli, "get_pr_commits", return_value=commits),
+        patch("subprocess.run", side_effect=fake_run),
+    ):
+        assert telemetry.generate_and_post_telemetry(7, repo="o/r") is True
+    cmd = next(c for c in captured if c[:3] == ["gh", "pr", "comment"])
+    return cmd[cmd.index("--body") + 1]
 
 
-def test_estimate_claude_sessions_only_prices_claude(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
-    monkeypatch.setattr(cu, "load_prices", lambda: (cu.EMBEDDED_PRICES, "src"))
-    monkeypatch.setattr(cu, "session_estimated_spend", lambda sid, table: {"session_id": sid})
-    assert telemetry._estimate_claude_sessions([{"sha": "a", "session_id": "x1x1", "tool": "Other"}]) == ([], "")
-    got, src = telemetry._estimate_claude_sessions([{"sha": "a", "session_id": "abcd", "tool": "Claude Code"}])
-    assert got == [{"session_id": "abcd"}] and src == "src"
+def test_report_includes_claude_estimate_and_receipt(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    _write_session(tmp_path, "sid-abc-123")
+    body = _post_report(monkeypatch, tmp_path, "Claude-Session-ID: sid-abc-123")
+    assert "Claude Estimated Spend" in body and "Not Billed Tokens" in body
+    assert "unpriced: claude-gpt-6-luna" in body
+    # sonnet 0.00492 + haiku 0.0020625 = 0.0069825, rounded to cents
+    assert '"claude_estimated_spend_usd": 0.01' in body
+    assert "embedded" in body
+
+
+def test_report_omits_estimate_for_non_claude_session(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    _write_session(tmp_path, "x1x1")
+    body = _post_report(monkeypatch, tmp_path, "External-Session-ID: x1x1 (Other)")
+    assert "Claude Estimated Spend" not in body
+    assert "External / Non-Antigravity Session Attestation" in body
+
+
+def test_report_omits_estimate_when_claude_transcript_missing(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    body = _post_report(monkeypatch, tmp_path, "Claude-Session-ID: sid-abc-123")
+    assert "Claude Estimated Spend" not in body
+    assert "External / Non-Antigravity Session Attestation" in body
