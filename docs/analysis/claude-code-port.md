@@ -101,14 +101,14 @@ Ordered so each step can be tested before the next.
 
 1. **Harness adapter** (M) — **PreToolUse and PostToolUse done** (`hooks.py`: `_normalize_claude_pre_tool`, `_render_claude_pre_tool`, `Claude-Session-ID` trailer, `updatedInput`; tests in `tests/unit/test_hooks_claude.py`). Remaining: receipts (item 5), unknown-payload fail-closed default. Normalise a PreToolUse, PostToolUse, or Stop payload into one internal event: tool, command or file, cwd, session id, transcript path. Render the decision per harness. Keep the Antigravity output as-is. Add a fail-closed default for unknown payloads.
 2. **Verify the Claude contract** (S, blocking). Checked 2026-12-10 (see [Verification results](#verification-results-2026-12-10)). The transcript JSONL schema is undocumented, so it is verified empirically (see the Transcript usage fields row): it is consistent across 3,868 local files. The Skill hook payload is confirmed by a live PreToolUse capture (see the Skill row).
-3. **Claude hook wiring** (S). Add `hooks/hooks.json` in Claude's shape. Decide how the CLI is found (see open decisions).
+3. **Claude hook wiring** (S) — **done** (`hooks/hooks.json`, requires `antigravity-guard` on PATH; documented install prerequisite). Add `hooks/hooks.json` in Claude's shape. Decide how the CLI is found (see open decisions).
 4. **Commit rewrite under Claude** (M). Re-express trailer injection with `updatedInput`, which is supported. It replaces the whole input object, so keep unchanged fields. Otherwise the injection must move to a git `commit-msg` hook, which covers every harness.
 5. **Skill receipts** (M) — **done** (`Read`/`Skill`/`Agent`/`Bash` PostToolUse, `~/.claude` root, `CLAUDE_PLUGIN_DATA`; tests in `tests/unit/test_hooks_claude.py`). Accept `file_path`. Add `~/.claude` to allowed roots. Add receipts for `Skill` and the Claude subagent tool. Map the PostToolUse payload too, since it reads only `toolCall` today.
 6. **Stop guard** (S). Map `stop_hook_active` and `session_id`. Grep for both `Antigravity-Session-ID` and `Claude-Session-ID`. Until then, an unmapped Stop payload should be reported, not passed over silently.
 7. **Telemetry** (M). Add a Claude transcript reader and per-model Anthropic pricing. Keep the posting path.
 8. **Issue audits** (L). Make the transcript verifier pluggable. Decide on the UUID requirement for Claude subagent IDs.
 9. **Discovery roots** (S). Add `~/.claude/skills`, `.claude/skills`, and Claude plugin skill dirs.
-10. **Packaging and validation** (M). Claude manifest, marketplace entry, validator, and the hardcoded path removal. `--require-agy` exists; decide whether CI should pass it.
+10. **Packaging and validation** (M) — root `.claude-plugin/plugin.json` (skills → `./plugin/skills`) added and version-parity checked by `validate-plugin`; `claude plugin validate .` passes. Marketplace entry and README install line still open. Claude manifest, marketplace entry, validator, and the hardcoded path removal. `--require-agy` exists; decide whether CI should pass it.
 11. **Tests and docs** (S–M). Claude payload fixtures for every hook. Coverage stays at the 90% gate. Correct `USER_GUIDE.md` FAQ wording: Claude is recognised for trailers only.
 
 Estimated total: roughly 3–4 weeks of focused work for one engineer, with items 2 and 8 carrying most of the risk.

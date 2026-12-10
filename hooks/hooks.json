@@ -1,0 +1,21 @@
+{
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "Bash",
+        "hooks": [{ "type": "command", "command": "antigravity-guard hook-pre-tool", "timeout": 30 }]
+      }
+    ],
+    "PostToolUse": [
+      {
+        "matcher": "Bash|Read|Skill|Agent|Task",
+        "hooks": [{ "type": "command", "command": "antigravity-guard hook-post-tool", "timeout": 30 }]
+      }
+    ],
+    "Stop": [
+      {
+        "hooks": [{ "type": "command", "command": "antigravity-guard hook-stop", "timeout": 30 }]
+      }
+    ]
+  }
+}

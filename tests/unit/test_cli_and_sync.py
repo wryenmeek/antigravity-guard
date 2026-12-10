@@ -339,3 +339,20 @@ def test_agy_strict_cli_timeout_fails_closed(tmp_path: Path, monkeypatch: pytest
     monkeypatch.setattr(plugin_sync.subprocess, "run", boom)
     errors = plugin_sync._run_agy_strict_cli(tmp_path)
     assert len(errors) == 1 and "could not run" in errors[0]
+
+
+def test_claude_manifest_checks(tmp_path: Path) -> None:
+    assert plugin_sync._check_claude_manifest(tmp_path) == []
+    d = tmp_path / ".claude-plugin"
+    d.mkdir()
+    (d / "plugin.json").write_text("{bad", encoding="utf-8")
+    assert "Invalid .claude-plugin/plugin.json" in plugin_sync._check_claude_manifest(tmp_path)[0]
+    (d / "plugin.json").write_text(json.dumps({"name": "x", "version": "0"}), encoding="utf-8")
+    errs = plugin_sync._check_claude_manifest(tmp_path)
+    assert len(errs) == 3
+    (tmp_path / "hooks").mkdir()
+    (tmp_path / "hooks" / "hooks.json").write_text("{}", encoding="utf-8")
+    (d / "plugin.json").write_text(
+        json.dumps({"name": "antigravity-guard", "version": plugin_sync.__version__}), encoding="utf-8"
+    )
+    assert plugin_sync._check_claude_manifest(tmp_path) == []

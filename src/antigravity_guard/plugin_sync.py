@@ -93,6 +93,7 @@ def validate_plugin_bundle(
     py_ver = _read_pyproject_version(root)
     if py_ver is not None and py_ver != __version__:
         errors.append(f"pyproject.toml version {py_ver!r} != __version__ {__version__!r}")
+    errors.extend(_check_claude_manifest(root))
     if strict:
         if not manifest.get("displayName"):
             errors.append("Missing `displayName` in plugin/plugin.json")
@@ -103,6 +104,25 @@ def validate_plugin_bundle(
             errors.extend(_run_agy_strict_cli(plugin_dir, require_agy=require_agy))
 
     return not errors, errors
+
+
+def _check_claude_manifest(root: Path) -> list[str]:
+    """Checks the optional root `.claude-plugin/plugin.json` (Claude Code) for name/version parity."""
+    path = root / ".claude-plugin" / "plugin.json"
+    if not path.is_file():
+        return []
+    try:
+        manifest = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        return [f"Invalid .claude-plugin/plugin.json: {exc}"]
+    errors: list[str] = []
+    if manifest.get("name") != "antigravity-guard":
+        errors.append(f"Expected .claude-plugin name 'antigravity-guard', got {manifest.get('name')!r}")
+    if manifest.get("version") != __version__:
+        errors.append(f".claude-plugin version {manifest.get('version')!r} != __version__ {__version__!r}")
+    if not (root / "hooks" / "hooks.json").is_file():
+        errors.append("Missing hooks/hooks.json for the Claude Code plugin")
+    return errors
 
 
 def _ensure_symlink(target: Path, link_path: Path) -> None:
