@@ -282,11 +282,11 @@ def test_telemetry_varints_and_error_branches(tmp_path: Path) -> None:
 
 
 def test_hooks_and_worktree_edge_cases(tmp_path: Path) -> None:
-    """Exercise invalid JSON hooks, non-run_command passthrough, and sanitizer error."""
+    """Exercise invalid JSON hooks (fail closed), non-run_command passthrough, and sanitizer error."""
     out = io.StringIO()
     with patch("sys.stdin", io.StringIO("not json")), patch("sys.stdout", out):
         cli.handle_pre_tool_hook()
-    assert json.loads(out.getvalue()) == {"decision": "allow"}
+    assert json.loads(out.getvalue())["decision"] == "deny"
 
     out2 = io.StringIO()
     with (

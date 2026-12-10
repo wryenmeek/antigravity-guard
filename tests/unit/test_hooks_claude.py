@@ -39,8 +39,23 @@ def test_antigravity_payload_keeps_native_deny_shape(tmp_path: Path) -> None:
     assert "hookSpecificOutput" not in result
 
 
-def test_empty_payload_is_allowed() -> None:
-    assert _run_pre({}) == {"decision": "allow"}
+def _assert_fail_closed(result: dict) -> None:
+    assert result["decision"] == "deny"
+    assert result["hookSpecificOutput"]["permissionDecision"] == "deny"
+    assert result["hookSpecificOutput"]["hookEventName"] == "PreToolUse"
+
+
+def test_unrecognised_payload_is_denied() -> None:
+    _assert_fail_closed(_run_pre({}))
+    _assert_fail_closed(_run_pre({"unrelated": "shape"}))
+
+
+def test_unparseable_or_non_object_payload_is_denied() -> None:
+    for raw in ("not json", "", "[1, 2]", "null"):
+        out = io.StringIO()
+        with patch("sys.stdin", io.StringIO(raw)), patch("sys.stdout", out):
+            hooks.handle_pre_tool_hook()
+        _assert_fail_closed(json.loads(out.getvalue()))
 
 
 def test_malformed_claude_tool_input_is_tolerated(tmp_path: Path) -> None:

@@ -10,7 +10,7 @@ Status: draft analysis. Code claims cite `file:line` and were read directly. Cla
   2. **Local data sources**: the Antigravity SQLite conversation DBs for token telemetry, the `~/.gemini/antigravity/brain/` subagent transcripts for issue audits, and `PLUGIN_DATA` for receipts.
   3. **Packaging**: `plugin/` is synced to `~/.gemini/config/plugins/` and validated with `agy`.
 - Porting means adding a harness adapter for the hook protocol, a Claude transcript reader, Claude plugin packaging, and a few new receipt sources. The gate logic can stay as it is.
-- **Remaining safety hazard:** Claude PreToolUse, PostToolUse, and Stop payloads are normalized (`hooks.py:541-542`, `:559-560`; `issue_audit.py:461-486`). The pre-tool handler still allows on a JSON parse error (`hooks.py:537-539`), and on any payload that is neither Antigravity nor Claude-shaped (`_is_claude_payload`, `hooks.py:453-455`, falls through to allow at `:506-508`). The Claude hook wiring is `hooks/hooks.json`; `plugin/hooks.json` stays Antigravity-only. See [Fail-open](#fail-open-hazard).
+- **Remaining safety hazard:** Claude PreToolUse, PostToolUse, and Stop payloads are normalized (`hooks.py` `_normalize_claude_pre_tool`; `issue_audit.py` `handle_stop_hook`). The pre-tool handler now fails closed: it denies a JSON parse error, a non-object payload, and a payload that is neither Antigravity nor Claude-shaped (`hooks.py` `handle_pre_tool_hook`, `_deny_unparseable`). The Stop and PostToolUse handlers still return `{}` on unrecognised input. The Claude hook wiring is `hooks/hooks.json`; `plugin/hooks.json` stays Antigravity-only. See [Fail-open](#fail-open-hazard).
 
 ## Feature inventory
 
@@ -88,17 +88,17 @@ Status: draft analysis. Code claims cite `file:line` and were read directly. Cla
 ## Fail-open hazard
 
 - **Fixed:** `_evaluate_pre_tool_payload` used to allow every Claude `Bash` call. Claude payloads are now normalized and rendered by `_render_claude_pre_tool` (`hooks.py:475-501`, `:541-542`).
-- **Open:** `handle_pre_tool_hook` still allows on any JSON parse error (`hooks.py:537-539`).
+- **Fixed:** `handle_pre_tool_hook` denies on a JSON parse error, a non-object payload, and an unrecognised payload shape (`_deny_unparseable` emits both the Antigravity top-level `decision` and Claude `hookSpecificOutput`; tests in `tests/unit/test_hooks_claude.py`).
 - **Fixed:** the Stop guard was inert under Claude. `handle_stop_hook` now reads `session_id`, `stop_hook_active` and `transcript_path`, matches `Antigravity-`, `Claude-` or `External-Session-ID` commits, and replies `decision: "block"` for Claude payloads. Claude subagent IDs are verified through `_verify_claude_subagent` (`issue_audit.py:104-114`, reached via `_verify_subagent_transcript` at `:117-123`); verify_transcripts is passed as True for every payload (`issue_audit.py:479`).
 - **Fixed:** the PostToolUse receipt hook was a no-op under Claude. It now normalizes Claude payloads (`hooks.py:559-560`; `skill_receipts.py:220-223`, with `~/.claude` roots at `:89`, `file_path` at `:98`, Skill/Agent at `:143-146`; tests at `tests/unit/test_hooks_claude.py:109,124`).
 - **The validator fails open without `agy`.** See [Packaging](#packaging).
-- Recommendation: deny on parse errors and on unrecognised payloads. The adapter exists, so this is now the one open fail-open. Fail-closed matters here because the gates are the product.
+- Recommendation (done for PreToolUse): deny on parse errors and on unrecognised payloads. Fail-closed matters here because the gates are the product. Stop and PostToolUse still pass unrecognised input through.
 
 ## Work items
 
 Ordered so each step can be tested before the next.
 
-1. **Harness adapter** (M) — **PreToolUse and PostToolUse done** (`hooks.py`: `_normalize_claude_pre_tool`, `_render_claude_pre_tool`, `Claude-Session-ID` trailer, `updatedInput`; tests in `tests/unit/test_hooks_claude.py`). Remaining: unknown-payload and parse-error fail-closed default. Normalise a PreToolUse, PostToolUse, or Stop payload into one internal event: tool, command or file, cwd, session id, transcript path. Render the decision per harness. Keep the Antigravity output as-is. Add a fail-closed default for unknown payloads.
+1. **Harness adapter** (M) — **PreToolUse and PostToolUse done** (`hooks.py`: `_normalize_claude_pre_tool`, `_render_claude_pre_tool`, `Claude-Session-ID` trailer, `updatedInput`; tests in `tests/unit/test_hooks_claude.py`). PreToolUse unknown-payload and parse-error fail-closed default done. Normalise a PreToolUse, PostToolUse, or Stop payload into one internal event: tool, command or file, cwd, session id, transcript path. Render the decision per harness. Keep the Antigravity output as-is. Add a fail-closed default for unknown payloads.
 2. **Verify the Claude contract** (S, blocking). Checked 2026-12-10 (see [Verification results](#verification-results-2026-12-10)). The transcript JSONL schema is undocumented, so it is verified empirically (see the Transcript usage fields row): it is consistent across 3,868 local files. The Skill hook payload is confirmed by a live PreToolUse capture (see the Skill row).
 3. **Claude hook wiring** (S) — **done** (`hooks/hooks.json`, requires `antigravity-guard` on PATH; documented install prerequisite). Add `hooks/hooks.json` in Claude's shape. The CLI is found on PATH; this is settled in [Decisions](#decisions-2026-12-10), item 2.
 4. **Commit rewrite under Claude** (M). Re-express trailer injection with `updatedInput`, which is supported. It replaces the whole input object, so keep unchanged fields. Otherwise the injection must move to a git `commit-msg` hook, which covers every harness.

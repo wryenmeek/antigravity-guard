@@ -528,18 +528,35 @@ def _evaluate_pre_tool_payload(payload: dict[str, Any]) -> dict[str, Any]:
     return {"decision": "allow"}
 
 
+def _deny_unparseable(reason: str) -> dict[str, Any]:
+    """Fail-closed reply understood by both harnesses (top-level Antigravity form and Claude `hookSpecificOutput`)."""
+    return {
+        "decision": "deny",
+        "reason": reason,
+        "hookSpecificOutput": {
+            "hookEventName": "PreToolUse",
+            "permissionDecision": "deny",
+            "permissionDecisionReason": reason,
+        },
+    }
+
+
 def handle_pre_tool_hook() -> None:
-    """Antigravity PreToolUse stdin/stdout JSON hook entrypoint."""
+    """PreToolUse stdin/stdout JSON hook entrypoint; denies input it cannot classify instead of allowing it."""
     try:
         payload = json.load(sys.stdin)
     except Exception:
-        sys.stdout.write(json.dumps({"decision": "allow"}))
+        sys.stdout.write(json.dumps(_deny_unparseable("antigravity-guard could not parse the PreToolUse payload.")))
         return
-    payload = payload if isinstance(payload, dict) else {}
+    if not isinstance(payload, dict):
+        sys.stdout.write(json.dumps(_deny_unparseable("antigravity-guard received a non-object PreToolUse payload.")))
+        return
     if _is_claude_payload(payload):
         result = _render_claude_pre_tool(_evaluate_pre_tool_payload(_normalize_claude_pre_tool(payload)), payload)
-    else:
+    elif "toolCall" in payload:
         result = _evaluate_pre_tool_payload(payload)
+    else:
+        result = _deny_unparseable("antigravity-guard did not recognise the PreToolUse payload shape.")
     sys.stdout.write(json.dumps(result))
 
 
