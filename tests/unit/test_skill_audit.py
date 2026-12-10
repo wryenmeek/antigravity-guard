@@ -183,3 +183,19 @@ def test_parse_recent_commits_counts_claude_and_external_session_trailers(
         "external.txt": True,
         "none.txt": False,
     }
+
+
+def test_required_skills_cover_every_plugin_manifest_and_hook_file() -> None:
+    """Both the Antigravity and Claude Code plugin bundles must be matched by a rule in required-skills.json."""
+    from antigravity_guard.skill_receipts import _pattern_matches
+
+    repo_root = Path(__file__).resolve().parents[2]
+    rules = json.loads((repo_root / ".github" / "required-skills.json").read_text(encoding="utf-8"))["rules"]
+    plugin_files = [
+        "plugin/plugin.json",
+        "plugin/hooks.json",
+        ".claude-plugin/plugin.json",
+        "hooks/hooks.json",
+    ]
+    uncovered = [f for f in plugin_files if not any(_pattern_matches(f, r["pattern"]) for r in rules)]
+    assert uncovered == []
