@@ -113,12 +113,19 @@ Ordered so each step can be tested before the next.
 
 Estimated total: roughly 3–4 weeks of focused work for one engineer, with items 2 and 8 carrying most of the risk.
 
-## Open decisions
+## Decisions (2026-12-10)
 
-1. **Scope:** dual-harness (Antigravity and Claude via the adapter) or Claude-only? Dual keeps the existing product intact. Recommended.
-2. **CLI delivery:** hook commands need `antigravity-guard` on `PATH`. Options are a documented `pip`/`uv tool install` prerequisite, or a bundled launcher. Zero runtime dependencies (ADR-0001) constrains the second option.
-3. **Issue audit under Claude:** port the full adversarial gate, or ship Claude with receipts and trailers only and leave the ledger gate Antigravity-only?
-4. **Claude cost reporting:** report Claude token cost as the Antigravity path does, or keep attestation-only?
+Settled in a grilling session. Recorded in [ADR-0010](../adr/0010-claude-code-second-harness-with-scraped-list-prices.md) and `GLOSSARY.md`.
+
+1. **Scope:** dual-harness. Antigravity stays intact and Claude Code is added through the payload adapter.
+2. **CLI delivery:** documented install prerequisite (`uv tool install` or `pip install`). No bundled launcher.
+3. **Issue audit under Claude:** port the full gate now. The ledger's `subagent_conversation_id` accepts a UUIDv4 or a 17-hex Claude agent ID. Claude subagent logs are found through the parent transcript's `toolUseResult.agentId` and `<session>/subagents/agent-<id>.jsonl`, checked on a real transcript on 2026-12-10. This does not need the `SubagentStop` payload, so that live test is no longer a prerequisite.
+4. **Claude cost reporting:** a labeled Estimated Spend. It prices each request by its own prompt size for tiered models and by 5m/1h cache TTL, assumes standard rates (batch and fast mode are not detectable), and shows unknown models as unpriced. It is never summed with Billed Tokens.
+5. **Price source:** the Anthropic API has no list-price endpoint (Models API has no price fields; the Usage and Cost API is org-wide, Admin-key only, and cannot price a session). Scrape the pricing page's markdown table by header name, validate bounds, cache 24h, fall back to an embedded dated table, show source and date, and pin a fixture test against layout drift.
+6. **Plugin layout:** root `.claude-plugin/` (manifest and marketplace) sharing `plugin/skills/`. `validate-plugin` checks both bundles and keeps versions in lockstep.
+7. **Vocabulary:** `GLOSSARY.md` adds **Harness** and **Estimated Spend** and narrows **External Session Attestation** to tools that are not a Harness.
+
+Still open: whether CI and pre-commit should pass `--require-agy`.
 
 ## Verification results (2026-12-10)
 
