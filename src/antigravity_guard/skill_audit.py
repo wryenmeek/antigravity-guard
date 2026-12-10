@@ -18,7 +18,7 @@ from antigravity_guard.skill_receipts import (
 )
 
 _VALIDATED_LINE_RE = re.compile(r"^validated-by:\s*(?P<skill>\S+)", re.IGNORECASE | re.MULTILINE)
-_SESSION_TRAILER_RE = re.compile(r"^Antigravity-Session-ID:\s*\S+", re.IGNORECASE | re.MULTILINE)
+_SESSION_TRAILER_RE = re.compile(r"^(?:Antigravity|Claude|External)-Session-ID:\s*\S+", re.IGNORECASE | re.MULTILINE)
 _UNBOUNDED_GLOBS = frozenset({"*", "**", "**/*", "./**/*"})
 
 
