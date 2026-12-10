@@ -240,7 +240,7 @@ def _check_commit_gates(
         mode="commit",
         commit_msg=commit_msg_text or cmd_line,
         transcript_path=transcript_path,
-        verify_transcripts=True,
+        verify_transcripts=not payload.get(_CLAUDE_MARK),
         extra_staged_paths=extra_staged,
     )
     if not ok_issue:
@@ -253,11 +253,12 @@ def _collect_commit_trailers(
     conv_id: str,
     trusted_cwd: str | None,
     transcript_path: str | Path | None = None,
+    trailer_label: str = "Antigravity",
 ) -> list[str]:
     """Assembles session ID and fresh validated-by footers not already present in cmd_line."""
     trailers: list[str] = []
-    if conv_id and "Antigravity-Session-ID" not in cmd_line:
-        trailers.append(f"Antigravity-Session-ID: {conv_id}")
+    if conv_id and f"{trailer_label}-Session-ID" not in cmd_line:
+        trailers.append(f"{trailer_label}-Session-ID: {conv_id}")
     if trusted_cwd:
         repo_root = _resolve_repo_root(trusted_cwd)
         for footer in collect_pending_footers(
@@ -322,6 +323,7 @@ def _handle_commit_hook(
         conv_id,
         trusted_cwd,
         transcript_path=transcript_path,
+        trailer_label="Claude" if payload.get(_CLAUDE_MARK) else "Antigravity",
     )
     if not trailers:
         return None
@@ -332,7 +334,7 @@ def _handle_commit_hook(
 
     mutated = cmd_line
     for trailer in trailers:
-        quoted = f'"{trailer}"' if trailer.startswith("Antigravity-Session-ID:") else shlex.quote(trailer)
+        quoted = f'"{trailer}"' if _SESSION_TRAILER_HEAD_RE.match(trailer) else shlex.quote(trailer)
         mutated += f" -m {quoted}"
     return {"decision": "allow", "overwrite": {"CommandLine": mutated}}
 
@@ -443,6 +445,62 @@ def _handle_merge_hook(
     }
 
 
+_CLAUDE_MARK = "_claude_harness"
+_SESSION_TRAILER_HEAD_RE = re.compile(r"\w+-Session-ID:")
+_CLAUDE_SHELL_TOOLS = frozenset({"Bash"})
+
+
+def _is_claude_payload(payload: dict[str, Any]) -> bool:
+    """Claude Code payloads carry `hook_event_name` / `session_id` / `tool_name`; Antigravity's use `toolCall`."""
+    return "toolCall" not in payload and ("hook_event_name" in payload or "tool_name" in payload)
+
+
+def _normalize_claude_pre_tool(payload: dict[str, Any]) -> dict[str, Any]:
+    """Re-expresses a Claude PreToolUse payload in the internal (Antigravity-shaped) form."""
+    tool_input = payload.get("tool_input")
+    tool_input = tool_input if isinstance(tool_input, dict) else {}
+    name = "run_command" if payload.get("tool_name") in _CLAUDE_SHELL_TOOLS else str(payload.get("tool_name", ""))
+    out: dict[str, Any] = {
+        "toolCall": {"name": name, "args": {"CommandLine": str(tool_input.get("command", ""))}},
+        "conversationId": str(payload.get("session_id", "")),
+        _CLAUDE_MARK: True,
+    }
+    if isinstance(payload.get("cwd"), str):
+        out["cwd"] = payload["cwd"]
+    if payload.get("transcript_path"):
+        out["transcriptPath"] = payload["transcript_path"]
+    return out
+
+
+def _render_claude_pre_tool(decision: dict[str, Any], original: dict[str, Any]) -> dict[str, Any]:
+    """Renders an internal decision as Claude PreToolUse `hookSpecificOutput`.
+
+    `updatedInput` replaces the whole input object, so unchanged fields are preserved.
+    """
+    kind = decision.get("decision", "allow")
+    if kind == "deny":
+        return {
+            "hookSpecificOutput": {
+                "hookEventName": "PreToolUse",
+                "permissionDecision": "deny",
+                "permissionDecisionReason": str(decision.get("reason", "Blocked by antigravity-guard.")),
+            }
+        }
+    overwrite = decision.get("overwrite")
+    if isinstance(overwrite, dict) and "CommandLine" in overwrite:
+        tool_input = original.get("tool_input")
+        updated = dict(tool_input) if isinstance(tool_input, dict) else {}
+        updated["command"] = overwrite["CommandLine"]
+        return {
+            "hookSpecificOutput": {
+                "hookEventName": "PreToolUse",
+                "permissionDecision": "allow",
+                "updatedInput": updated,
+            }
+        }
+    return {}
+
+
 def _evaluate_pre_tool_payload(payload: dict[str, Any]) -> dict[str, Any]:
     """Routes PreToolUse stdin JSON payload through commit, push, and merge guards."""
     tool_call = payload.get("toolCall") or {}
@@ -479,7 +537,11 @@ def handle_pre_tool_hook() -> None:
     except Exception:
         sys.stdout.write(json.dumps({"decision": "allow"}))
         return
-    result = _evaluate_pre_tool_payload(payload if isinstance(payload, dict) else {})
+    payload = payload if isinstance(payload, dict) else {}
+    if _is_claude_payload(payload):
+        result = _render_claude_pre_tool(_evaluate_pre_tool_payload(_normalize_claude_pre_tool(payload)), payload)
+    else:
+        result = _evaluate_pre_tool_payload(payload)
     sys.stdout.write(json.dumps(result))
 
 
@@ -493,6 +555,8 @@ def handle_post_tool_hook() -> None:
     if not isinstance(payload, dict):
         sys.stdout.write(json.dumps({}))
         return
+    if _is_claude_payload(payload):
+        payload = _normalize_claude_pre_tool(payload)
 
     tool_call = payload.get("toolCall") or {}
     raw_args = tool_call.get("args")

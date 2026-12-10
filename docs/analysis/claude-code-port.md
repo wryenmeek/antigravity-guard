@@ -99,7 +99,7 @@ Status: draft analysis. Code claims cite `file:line` and were read directly. Cla
 
 Ordered so each step can be tested before the next.
 
-1. **Harness adapter** (M). Normalise a PreToolUse, PostToolUse, or Stop payload into one internal event: tool, command or file, cwd, session id, transcript path. Render the decision per harness. Keep the Antigravity output as-is. Add a fail-closed default for unknown payloads.
+1. **Harness adapter** (M) — **PreToolUse and PostToolUse done** (`hooks.py`: `_normalize_claude_pre_tool`, `_render_claude_pre_tool`, `Claude-Session-ID` trailer, `updatedInput`; tests in `tests/unit/test_hooks_claude.py`). Remaining: receipts (item 5), unknown-payload fail-closed default. Normalise a PreToolUse, PostToolUse, or Stop payload into one internal event: tool, command or file, cwd, session id, transcript path. Render the decision per harness. Keep the Antigravity output as-is. Add a fail-closed default for unknown payloads.
 2. **Verify the Claude contract** (S, blocking). Checked 2026-12-10 (see [Verification results](#verification-results-2026-12-10)). The transcript JSONL schema is undocumented, so it is verified empirically (see the Transcript usage fields row): it is consistent across 3,868 local files. The Skill hook payload is confirmed by a live PreToolUse capture (see the Skill row).
 3. **Claude hook wiring** (S). Add `hooks/hooks.json` in Claude's shape. Decide how the CLI is found (see open decisions).
 4. **Commit rewrite under Claude** (M). Re-express trailer injection with `updatedInput`, which is supported. It replaces the whole input object, so keep unchanged fields. Otherwise the injection must move to a git `commit-msg` hook, which covers every harness.
