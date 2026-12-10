@@ -143,3 +143,26 @@ def test_discover_skills_cli_json(tmp_path: Path) -> None:
     assert proc.returncode == 0
     data = json.loads(proc.stdout)
     assert "skills" in data and "total" in data
+
+
+def test_claude_roots_are_discovered_and_never_linked(tmp_path: Path) -> None:
+    home = tmp_path / "home"
+    repo = tmp_path / "repo"
+    _write_skill(home / ".claude" / "skills", "personal", "---\nname: personal\ndescription: P\n---\n")
+    _write_skill(
+        home / ".claude" / "plugins" / "cache" / "mk" / "plug" / "1.0.0" / "skills",
+        "from-plugin",
+        "---\nname: from-plugin\ndescription: F\n---\n",
+    )
+    _write_skill(repo / ".claude" / "skills", "project", "---\nname: project\ndescription: R\n---\n")
+
+    catalog = skill_discovery.discover_skills(repo, home=home, link_missing=True)
+    by_id = {s["id"]: s for s in catalog["skills"]}
+
+    assert by_id["personal"]["sources"] == ["claude"]
+    assert by_id["from-plugin"]["sources"] == ["claude-plugin"]
+    assert by_id["project"]["sources"] == ["repo"]
+    assert catalog["unlinked"] == [] and catalog["linked_now"] == []
+    assert not (home / ".gemini" / "config" / "skills").exists() or not any(
+        (home / ".gemini" / "config" / "skills").iterdir()
+    )

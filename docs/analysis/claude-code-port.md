@@ -107,7 +107,7 @@ Ordered so each step can be tested before the next.
 6. **Stop guard** (S). Map `stop_hook_active` and `session_id`. Grep for both `Antigravity-Session-ID` and `Claude-Session-ID`. Until then, an unmapped Stop payload should be reported, not passed over silently.
 7. **Telemetry** (M). Add a Claude transcript reader and per-model Anthropic pricing. Keep the posting path.
 8. **Issue audits** (L). Make the transcript verifier pluggable. Decide on the UUID requirement for Claude subagent IDs.
-9. **Discovery roots** (S). Add `~/.claude/skills`, `.claude/skills`, and Claude plugin skill dirs.
+9. **Discovery roots** (S) — **done** (`~/.claude/skills`, `~/.claude/plugins/cache/*/*/*/skills`, `<repo>/.claude/skills`; catalog-only, never symlinked into `~/.gemini`). Add `~/.claude/skills`, `.claude/skills`, and Claude plugin skill dirs.
 10. **Packaging and validation** (M) — root `.claude-plugin/plugin.json` (skills → `./plugin/skills`) added and version-parity checked by `validate-plugin`; `claude plugin validate .` passes. Marketplace entry and README install line still open. Claude manifest, marketplace entry, validator, and the hardcoded path removal. `--require-agy` exists; decide whether CI should pass it.
 11. **Tests and docs** (S–M). Claude payload fixtures for every hook. Coverage stays at the 90% gate. Correct `USER_GUIDE.md` FAQ wording: Claude is recognised for trailers only.
 
