@@ -583,3 +583,24 @@ def test_stop_hook_falls_back_to_head_when_no_default_branch_exists(tmp_path: Pa
         json.dumps({"conversationId": PARENT_UUID, "cwd": str(repo), "continuationActive": False})
     )
     assert stop_res.get("decision") == "continue"
+
+
+def test_claude_subagent_id_verified_against_parent_transcript(tmp_path):
+    from antigravity_guard import issue_audit
+
+    agent_id = "a1b2c3d4e5f607182"
+    parent = tmp_path / "sess.jsonl"
+    sub_dir = tmp_path / "sess" / "subagents"
+    sub_dir.mkdir(parents=True)
+
+    # No parent transcript, missing subagent log, then unreported agent: all rejected.
+    assert issue_audit._verify_subagent_transcript(agent_id, None)
+    parent.write_text("{}\n", encoding="utf-8")
+    assert issue_audit._verify_subagent_transcript(agent_id, parent)
+    (sub_dir / f"agent-{agent_id}.jsonl").write_text("{}\n", encoding="utf-8")
+    assert issue_audit._verify_subagent_transcript(agent_id, parent)
+
+    # Parent reports the agent in a toolUseResult: accepted.
+    parent.write_text(json.dumps({"toolUseResult": {"agentId": agent_id}}) + "\n", encoding="utf-8")
+    assert issue_audit._verify_subagent_transcript(agent_id, parent) == []
+    assert issue_audit._verify_subagent_transcript("not-an-id", parent)

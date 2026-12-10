@@ -16,6 +16,7 @@ from typing import Any
 from antigravity_guard.skill_receipts import _clean_env, _git_files, _resolve_repo_root
 
 _UUID4_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$")
+_CLAUDE_AGENT_ID_RE = re.compile(r"^[0-9a-f]{17}$")
 _SESSION_ID_SAFE_RE = re.compile(r"[A-Za-z0-9._-]{4,128}")
 _CLOSE_ISSUE_RE = re.compile(r"(?i)\b(?:closes|fixes|resolves)\s+#(\d+)\b")
 _BOOTSTRAP_PREFIXES = ("tests/", ".infigraph/", "docs/", "references/")
@@ -77,11 +78,49 @@ def _parent_has_subagent_invocation(parent_log: Path, subagent_uuid: str) -> boo
     return False
 
 
+def _is_valid_subagent_id(subagent_id: Any) -> bool:
+    """A UUIDv4 (Antigravity conversation) or a 17-hex Claude Code agent ID."""
+    if not isinstance(subagent_id, str):
+        return False
+    clean = subagent_id.strip().lower()
+    return bool(_UUID4_RE.match(clean) or _CLAUDE_AGENT_ID_RE.match(clean))
+
+
+def _claude_parent_reports_agent(parent_log: Path, agent_id: str) -> bool:
+    """Confirms a non-error tool-result line in the parent Claude transcript carries `toolUseResult.agentId`."""
+    if not parent_log.is_file():
+        return False
+    for raw_line in parent_log.read_text(encoding="utf-8", errors="ignore").splitlines():
+        if agent_id not in raw_line.lower():
+            continue
+        with contextlib.suppress(json.JSONDecodeError):
+            entry = json.loads(raw_line)
+            result = entry.get("toolUseResult") if isinstance(entry, dict) else None
+            if isinstance(result, dict) and str(result.get("agentId", "")).lower() == agent_id:
+                return True
+    return False
+
+
+def _verify_claude_subagent(agent_id: str, parent_transcript: Path | None) -> list[str]:
+    """Validates a Claude agent ID: `<session>/subagents/agent-<id>.jsonl` exists and the parent reports it."""
+    if parent_transcript is None:
+        return [f"Cannot verify Claude subagent {agent_id}: no parent transcript path was provided"]
+    sub_dir = (parent_transcript.parent / parent_transcript.stem / "subagents").resolve()
+    sub_log = (sub_dir / f"agent-{agent_id}.jsonl").resolve()
+    if not sub_log.is_relative_to(sub_dir) or not sub_log.is_file():
+        return [f"Missing Claude subagent transcript log for {agent_id} at {sub_log}"]
+    if not _claude_parent_reports_agent(parent_transcript, agent_id):
+        return [f"Subagent {agent_id} was not reported by active parent transcript {parent_transcript}"]
+    return []
+
+
 def _verify_subagent_transcript(subagent_id: Any, parent_transcript: Path | None) -> list[str]:
-    """Validates strict UUIDv4 subagent ID, local transcript file, and parent invocation link (S2)."""
-    if not isinstance(subagent_id, str) or not _UUID4_RE.match(subagent_id.strip().lower()):
-        return [f"Invalid or non-UUIDv4 subagent_conversation_id: {subagent_id!r}"]
-    clean_id = subagent_id.strip().lower()
+    """Validates the subagent ID shape, its local transcript file, and the parent invocation link (S2)."""
+    if not _is_valid_subagent_id(subagent_id):
+        return [f"Invalid subagent_conversation_id (need UUIDv4 or 17-hex Claude agent ID): {subagent_id!r}"]
+    clean_id = str(subagent_id).strip().lower()
+    if _CLAUDE_AGENT_ID_RE.match(clean_id):
+        return _verify_claude_subagent(clean_id, parent_transcript)
     brain_root = Path(os.path.expanduser("~/.gemini/antigravity/brain")).resolve()
     sub_log = (brain_root / clean_id / ".system_generated" / "logs" / "transcript.jsonl").resolve()
     if not sub_log.is_relative_to(brain_root) or not sub_log.is_file():
@@ -191,8 +230,8 @@ def _validate_subagent_field(
 ) -> list[str]:
     if verify_transcripts:
         return _verify_subagent_transcript(sub_id, parent_transcript)
-    if not isinstance(sub_id, str) or not _UUID4_RE.match(sub_id.strip().lower()):
-        return [f"{ledger_name} has invalid UUIDv4 subagent_conversation_id: {sub_id!r}"]
+    if not _is_valid_subagent_id(sub_id):
+        return [f"{ledger_name} has invalid subagent_conversation_id (UUIDv4 or 17-hex agent ID): {sub_id!r}"]
     return []
 
 
@@ -437,8 +476,7 @@ def handle_stop_hook(stdin_text: str | None = None) -> dict[str, Any]:
         repo_root,
         mode="strict",
         transcript_path=str(transcript) if transcript else None,
-        # Subagent transcript checks read Antigravity's brain/ logs; they cannot validate a Claude session.
-        verify_transcripts=not is_claude,
+        verify_transcripts=True,
     )
     if passed:
         return {}

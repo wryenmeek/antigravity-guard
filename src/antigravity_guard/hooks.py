@@ -240,7 +240,7 @@ def _check_commit_gates(
         mode="commit",
         commit_msg=commit_msg_text or cmd_line,
         transcript_path=transcript_path,
-        verify_transcripts=not payload.get(_CLAUDE_MARK),
+        verify_transcripts=True,
         extra_staged_paths=extra_staged,
     )
     if not ok_issue:
