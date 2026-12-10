@@ -116,3 +116,49 @@ def test_post_tool_claude_payload_is_accepted(tmp_path: Path) -> None:
     with patch("sys.stdin", io.StringIO(json.dumps(payload))), patch("sys.stdout", out):
         hooks.handle_post_tool_hook()
     assert json.loads(out.getvalue()) == {}
+
+
+def _post(tool: str, tool_input: dict[str, Any], cwd: Path) -> dict[str, Any] | None:
+    from antigravity_guard.skill_receipts import capture_post_tool_skill_receipt
+
+    payload = {"hook_event_name": "PostToolUse", "session_id": "sid-9", "tool_name": tool, "tool_input": tool_input}
+    return capture_post_tool_skill_receipt(payload, cwd)
+
+
+def test_claude_skill_tool_records_receipt_and_strips_plugin_prefix(tmp_path: Path) -> None:
+    rec = _post("Skill", {"skill": "my-plugin:tdd"}, tmp_path)
+    assert rec is not None
+    assert rec["skill"] == "tdd"
+    assert rec["sessionId"] == "sid-9"
+
+
+def test_claude_skill_tool_without_name_is_ignored(tmp_path: Path) -> None:
+    assert _post("Skill", {}, tmp_path) is None
+
+
+def test_claude_agent_tool_records_subagent_receipt(tmp_path: Path) -> None:
+    rec = _post("Agent", {"subagent_type": "Explore", "description": "find x", "prompt": "p"}, tmp_path)
+    assert rec is not None
+    assert rec["skill"] == "subagent:Explore"
+    assert rec["role"] == "find x"
+
+
+def test_claude_read_of_skill_md_records_receipt(tmp_path: Path) -> None:
+    skill = tmp_path / ".claude" / "skills" / "tdd" / "SKILL.md"
+    skill.parent.mkdir(parents=True)
+    skill.write_text("---\nname: tdd\n---\n")
+    rec = _post("Read", {"file_path": str(skill)}, tmp_path)
+    assert rec is not None
+    assert rec["skill"] == "tdd"
+
+
+def test_claude_read_of_other_file_is_ignored(tmp_path: Path) -> None:
+    assert _post("Read", {"file_path": str(tmp_path / "a.py")}, tmp_path) is None
+
+
+def test_claude_plugin_data_env_is_used(tmp_path: Path, monkeypatch: Any) -> None:
+    data = tmp_path / "data"
+    monkeypatch.delenv("PLUGIN_DATA", raising=False)
+    monkeypatch.setenv("CLAUDE_PLUGIN_DATA", str(data))
+    _post("Skill", {"skill": "tdd"}, tmp_path)
+    assert (data / "skill-receipts.jsonl").is_file()

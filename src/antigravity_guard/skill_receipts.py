@@ -86,6 +86,7 @@ def _is_allowed_skill_file(target: Path, repo_root: Path) -> bool:
     allowed_roots = [
         resolved_repo,
         Path(os.path.expanduser("~/.gemini")).resolve(),
+        Path(os.path.expanduser("~/.claude")).resolve(),
         Path(os.path.expanduser("~/.agents")).resolve(),
         Path(os.path.expanduser("~/.agent")).resolve(),
     ]
@@ -94,7 +95,7 @@ def _is_allowed_skill_file(target: Path, repo_root: Path) -> bool:
 
 def extract_skill_from_read(args: dict[str, Any], repo_root: Path) -> tuple[str | None, Path | None]:
     """Extracts `(skill_name, skill_path)` from `read_file` or `view_file` args."""
-    raw = str(args.get("AbsolutePath") or args.get("Path") or args.get("path") or "").strip()
+    raw = str(args.get("AbsolutePath") or args.get("Path") or args.get("path") or args.get("file_path") or "").strip()
     if not raw:
         return None, None
     path_match = _SKILL_PATH_RE.search(raw)
@@ -133,15 +134,18 @@ def extract_skill_from_command(args: dict[str, Any], repo_root: Path) -> tuple[s
 
 def _extract_receipt_event(tool_name: str, args: dict[str, Any], repo_root: Path) -> dict[str, Any] | None:
     """Identifies skill or subagent activation metadata from one PostToolUse tool call."""
-    if tool_name in {"read_file", "view_file"}:
+    if tool_name in {"read_file", "view_file", "Read"}:
         skill, skill_path = extract_skill_from_read(args, repo_root)
         return {"skill": skill, "path": skill_path} if skill else None
-    if tool_name == "run_command":
+    if tool_name in {"run_command", "Bash"}:
         skill, script_path = extract_skill_from_command(args, repo_root)
         return {"skill": skill, "path": script_path} if skill else None
-    if tool_name == "invoke_subagent":
-        type_name = str(args.get("TypeName") or "subagent").strip()
-        role = str(args.get("Role") or "").strip()
+    if tool_name == "Skill":
+        skill = str(args.get("skill") or "").strip().rsplit(":", 1)[-1]
+        return {"skill": skill, "path": None} if skill else None
+    if tool_name in {"invoke_subagent", "Agent", "Task"}:
+        type_name = str(args.get("TypeName") or args.get("subagent_type") or "subagent").strip()
+        role = str(args.get("Role") or args.get("description") or "").strip()
         skill_label = f"subagent:{type_name}"
         return {"skill": skill_label, "path": None, "typeName": type_name, "role": role}
     return None
@@ -170,6 +174,11 @@ def _file_sha256(path: Path | None) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
+def _plugin_data_dir() -> str:
+    """Persistent plugin data dir: Antigravity `PLUGIN_DATA`, else Claude Code `CLAUDE_PLUGIN_DATA`."""
+    return (os.getenv("PLUGIN_DATA") or os.getenv("CLAUDE_PLUGIN_DATA") or "").strip()
+
+
 def record_skill_receipt(
     *,
     skill: str,
@@ -196,7 +205,7 @@ def record_skill_receipt(
     repo_jsonl = repo_root / ".github" / "hooks" / "state" / "skill-receipts.jsonl"
     _append_jsonl_line(repo_jsonl, record)
 
-    plugin_data = os.getenv("PLUGIN_DATA", "").strip()
+    plugin_data = _plugin_data_dir()
     if plugin_data:
         _append_jsonl_line(Path(plugin_data).resolve() / "skill-receipts.jsonl", record)
 
@@ -208,9 +217,15 @@ def record_skill_receipt(
 
 def capture_post_tool_skill_receipt(payload: dict[str, Any], repo_root: Path) -> dict[str, Any] | None:
     """Evaluates a PostToolUse hook payload and writes a matching skill/subagent receipt."""
-    tool_call = payload.get("toolCall") or {}
-    tool_name = str(tool_call.get("name") or "")
-    raw_args = tool_call.get("args")
+    if "toolCall" not in payload and "tool_name" in payload:
+        tool_name = str(payload.get("tool_name") or "")
+        raw_args = payload.get("tool_input")
+        session_id = str(payload.get("session_id") or "")
+    else:
+        tool_call = payload.get("toolCall") or {}
+        tool_name = str(tool_call.get("name") or "")
+        raw_args = tool_call.get("args")
+        session_id = str(payload.get("conversationId") or "")
     args = raw_args if isinstance(raw_args, dict) else {}
     event = _extract_receipt_event(tool_name, args, repo_root)
     if event is None:
@@ -225,7 +240,7 @@ def capture_post_tool_skill_receipt(payload: dict[str, Any], repo_root: Path) ->
         skill=str(event["skill"]),
         tool_name=tool_name,
         repo_root=repo_root,
-        session_id=str(payload.get("conversationId") or ""),
+        session_id=session_id,
         artifact_path=event.get("path"),
         extra=extra,
     )
@@ -314,7 +329,7 @@ def _allowed_session_ids(
 
 def _read_plugin_data_rows(repo_root: Path) -> list[dict[str, Any]]:
     """Reads `$PLUGIN_DATA/skill-receipts.jsonl` entries matching `repo_root`."""
-    plugin_data = os.getenv("PLUGIN_DATA", "").strip()
+    plugin_data = _plugin_data_dir()
     if not plugin_data:
         return []
     resolved_repo = repo_root.resolve()

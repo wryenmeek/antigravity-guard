@@ -555,6 +555,7 @@ def handle_post_tool_hook() -> None:
     if not isinstance(payload, dict):
         sys.stdout.write(json.dumps({}))
         return
+    original = payload
     if _is_claude_payload(payload):
         payload = _normalize_claude_pre_tool(payload)
 
@@ -578,7 +579,7 @@ def handle_post_tool_hook() -> None:
 
     trusted = resolve_trusted_cwd(raw_cwd) if raw_cwd else None
     if trusted:
-        capture_post_tool_skill_receipt(payload, _resolve_repo_root(trusted))
+        capture_post_tool_skill_receipt(original, _resolve_repo_root(trusted))
 
     sys.stdout.write(json.dumps({}))
 
