@@ -7,7 +7,7 @@
           {
             "type": "command",
             "command": "antigravity-guard hook-pre-tool",
-            "timeout": 30
+            "timeout": 60
           }
         ]
       }

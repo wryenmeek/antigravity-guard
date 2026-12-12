@@ -45,6 +45,9 @@ _WRAPPER_ARG_FLAGS: dict[str, frozenset[str]] = {
 _MAX_UNWRAP_DEPTH = 4
 _GH_ARG_FLAGS = frozenset({"-R", "--repo", "--hostname"})
 _PROTECTED_BRANCHES = frozenset({"main", "master"})
+# Per-call `gh` budget for the merge gate. A PreToolUse hook that outlives hooks/hooks.json `timeout` is treated by
+# Claude Code as non-blocking (fail-open), so worst case (PR view + 3 telemetry calls + repo slug) must stay below it.
+_GATE_GH_TIMEOUT_SEC = 8
 _GIT_ARG_FLAGS = frozenset({"-C", "-c", "--git-dir", "--work-tree", "--namespace", "--super-prefix"})
 _MERGE_ABORT_FLAGS = frozenset({"--abort", "--continue", "--quit"})
 _ADD_WILDCARD_ARGS = frozenset({"-A", "--all", "-u", "--update", ".", ".."})
@@ -565,12 +568,14 @@ def _resolve_gh_merge_pr_num(merge_seg: list[str], raw_cwd: str | None, repo_slu
     if explicit is not None:
         return explicit
     trusted = resolve_trusted_cwd(raw_cwd) if raw_cwd else None
-    return _cli_mod().resolve_pr_number(_gh_merge_target(merge_seg), repo=repo_slug, cwd=trusted)
+    return _cli_mod().resolve_pr_number(
+        _gh_merge_target(merge_seg), repo=repo_slug, cwd=trusted, timeout=_GATE_GH_TIMEOUT_SEC
+    )
 
 
 def _telemetry_denial(pr_num: int, repo_slug: str | None) -> dict[str, Any] | None:
     """Denies a merge unless the PR carries a passing telemetry report."""
-    passed, msg, _, _ = _cli_mod().verify_pr_telemetry(pr_num, repo=repo_slug)
+    passed, msg, _, _ = _cli_mod().verify_pr_telemetry(pr_num, repo=repo_slug, timeout=_GATE_GH_TIMEOUT_SEC)
     if passed:
         return None
     return {
@@ -734,10 +739,13 @@ def _evaluate_pre_tool_payload(payload: dict[str, Any]) -> dict[str, Any]:
 
     segments = _split_shell_segments(cmd_line)
     commit_args = _find_commit_segment(segments)
+    rewrite: dict[str, Any] | None = None
     if commit_args is not None:
         decision = _handle_commit_hook(cmd_line, conv_id, raw_cwd, payload, segments, commit_args)
-        if decision is not None:
+        if decision is not None and decision.get("decision") == "deny":
             return decision
+        # A trailer rewrite must not short-circuit the push/merge gates for the rest of a chained command.
+        rewrite = decision
     if _has_push_segment(segments):
         decision = _handle_push_hook(cmd_line, raw_cwd)
         if decision is not None:
@@ -747,7 +755,7 @@ def _evaluate_pre_tool_payload(payload: dict[str, Any]) -> dict[str, Any]:
         decision = _handle_merge_hook(cmd_line, raw_cwd, payload, merge_seg)
         if decision is not None:
             return decision
-    return {"decision": "allow"}
+    return rewrite or {"decision": "allow"}
 
 
 def _deny_unparseable(reason: str) -> dict[str, Any]:

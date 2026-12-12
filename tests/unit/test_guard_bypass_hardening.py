@@ -5,6 +5,7 @@ from __future__ import annotations
 import io
 import json
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 from unittest.mock import patch
 
@@ -146,11 +147,15 @@ def _merge_env(monkeypatch: pytest.MonkeyPatch, *, telemetry_ok: bool, resolved:
 
     class _Cli:
         @staticmethod
-        def resolve_pr_number(selector: str | None, repo: str | None = None, cwd: str | None = None) -> int | None:
+        def resolve_pr_number(
+            selector: str | None, repo: str | None = None, cwd: str | None = None, timeout: int | None = None
+        ) -> int | None:
             return resolved
 
         @staticmethod
-        def verify_pr_telemetry(pr: int, repo: str | None = None) -> tuple[bool, str, int, int]:
+        def verify_pr_telemetry(
+            pr: int, repo: str | None = None, timeout: int | None = None
+        ) -> tuple[bool, str, int, int]:
             checked.append(pr)
             return telemetry_ok, "no telemetry report", 0, 0
 
@@ -426,3 +431,62 @@ def test_trailer_insertion_ignores_redirection_ampersand(cmd: str) -> None:
 @pytest.mark.parametrize("cmd", ["# only a comment", "   ", ""])
 def test_insert_into_commit_segment_tolerates_empty_pieces(cmd: str) -> None:
     assert hooks._insert_into_commit_segment(cmd, " -m T") is None
+
+
+def _pre_tool(cmd: str) -> dict[str, Any]:
+    payload = {"toolCall": {"name": "run_command", "args": {"CommandLine": cmd}}, "conversationId": "c"}
+    return hooks._evaluate_pre_tool_payload(payload)
+
+
+def test_commit_trailer_rewrite_does_not_skip_later_push_gate() -> None:
+    rewrite = {"decision": "allow", "overwrite": {"CommandLine": "git commit -m x -m T && git push origin main"}}
+    with (
+        patch.object(hooks, "_handle_commit_hook", return_value=rewrite),
+        patch.object(hooks, "resolve_git_context", return_value=(None, False, "feat")),
+    ):
+        decision = _pre_tool("git commit -m x && git push origin main")
+    assert decision["decision"] == "deny"
+    assert "DIRECT PUSH GUARD" in decision["reason"]
+
+
+def test_commit_trailer_rewrite_does_not_skip_later_merge_gate() -> None:
+    rewrite = {"decision": "allow", "overwrite": {"CommandLine": "git commit -m x -m T; gh pr merge 5"}}
+    deny = {"decision": "deny", "reason": "merge blocked"}
+    with (
+        patch.object(hooks, "_handle_commit_hook", return_value=rewrite),
+        patch.object(hooks, "_handle_merge_hook", return_value=deny),
+    ):
+        assert _pre_tool("git commit -m x; gh pr merge 5") == deny
+
+
+def test_commit_rewrite_is_returned_when_no_later_gate_denies() -> None:
+    rewrite = {"decision": "allow", "overwrite": {"CommandLine": "git commit -m x -m T"}}
+    with patch.object(hooks, "_handle_commit_hook", return_value=rewrite):
+        assert _pre_tool("git commit -m x") == rewrite
+
+
+def test_merge_gate_gh_calls_use_bounded_timeout() -> None:
+    seen: dict[str, Any] = {}
+
+    def fake_resolve(selector: Any, repo: Any = None, cwd: Any = None, timeout: Any = None) -> int:
+        seen["resolve"] = timeout
+        return 7
+
+    def fake_verify(pr: int, repo: Any = None, timeout: Any = None) -> tuple[bool, str, None, None]:
+        seen["verify"] = timeout
+        return True, "ok", None, None
+
+    fake_cli = SimpleNamespace(resolve_pr_number=fake_resolve, verify_pr_telemetry=fake_verify)
+    with patch.object(hooks, "_cli_mod", return_value=fake_cli):
+        assert hooks._resolve_gh_merge_pr_num(["gh", "pr", "merge"], None, "o/r") == 7
+        assert hooks._telemetry_denial(7, "o/r") is None
+    assert seen == {"resolve": hooks._GATE_GH_TIMEOUT_SEC, "verify": hooks._GATE_GH_TIMEOUT_SEC}
+
+
+def test_hook_timeouts_exceed_worst_case_gate_budget() -> None:
+    root = Path(__file__).parents[2]
+    claude = json.loads((root / "hooks" / "hooks.json").read_text(encoding="utf-8"))
+    agy = json.loads((root / "plugin" / "hooks.json").read_text(encoding="utf-8"))
+    budget = hooks._GATE_GH_TIMEOUT_SEC * 4 + 10  # PR view + three telemetry calls + repo slug lookups
+    assert claude["hooks"]["PreToolUse"][0]["hooks"][0]["timeout"] > budget
+    assert agy["antigravity-guard-hook"]["PreToolUse"][0]["hooks"][0]["timeout"] > budget

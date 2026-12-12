@@ -318,7 +318,7 @@ class TestAntigravityTelemetryCli(unittest.TestCase):
         with patch("sys.stdin", io.StringIO(json.dumps(payload))):
             cli.handle_pre_tool_hook()
 
-        mock_verify.assert_called_once_with(20, repo="wryenmeek/discovered-repo")
+        mock_verify.assert_called_once_with(20, repo="wryenmeek/discovered-repo", timeout=8)
         output = json.loads(mock_stdout.getvalue())
         self.assertEqual(output["decision"], "allow")
 
