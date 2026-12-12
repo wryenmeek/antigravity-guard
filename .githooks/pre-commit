@@ -21,4 +21,11 @@ uv run --locked ruff format --check .
 uv run --locked ty check
 uv run --locked actionlint
 uv run --locked pytest -q --cov=antigravity_guard --cov-fail-under=90
-uv run --locked antigravity-guard validate-plugin --strict
+
+# The `agy` CLI is Antigravity-only; Claude-only contributors do not have it installed.
+VALIDATE_ARGS=(--strict)
+if [[ -z "${AGY_BIN:-}" ]] && ! command -v agy >/dev/null 2>&1; then
+  echo "ℹ️  [pre-commit] agy CLI not found; validating plugin with --skip-agy."
+  VALIDATE_ARGS+=(--skip-agy)
+fi
+uv run --locked antigravity-guard validate-plugin "${VALIDATE_ARGS[@]}"

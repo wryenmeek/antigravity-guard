@@ -31,7 +31,7 @@ antigravity-guard lint-issue [--cwd PATH] (--issue N | --issues SPEC | --all-rea
 
 #### Substantive Review & Findings Validation Lifecycle
 1. Run formatters, static exports, and code edits *before* the final skill review pass.
-2. Delegate multi-skill reviews via `invoke_subagent` so `PostToolUse` records receipts natively without bloating parent context.
+2. Delegate multi-skill reviews via `invoke_subagent` (Claude Code: the `Agent`/`Task` tool) so `PostToolUse` records receipts natively without bloating parent context.
 3. Evaluate both `gate` and `advisory` rules in `.github/required-skills.json` plus any issue `### Skill Review Criteria`, validate findings, and remediate 100% of verified defects before committing.
 4. Before marking an issue `ready-for-agent` in opted-in repos, verify blast radius with `infigraph` and run `antigravity-guard lint-issue --issue <N>` (or `--issues` / `--all-ready --strict` for batches; use `<!-- lint-issue: allow-hitl -->` only for intentional HITL overrides).
 5. **Mixed-Tool Provenance:** Commits carrying `Claude-Session-ID:` or `External-Session-ID:` are attested alongside `Antigravity-Session-ID:` during `post` and `verify`.

@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import io
+import json
 from pathlib import Path
 from typing import Any
+from unittest.mock import patch
 
 import pytest
 
@@ -292,3 +295,12 @@ def test_resolve_pr_number_handles_missing_gh(monkeypatch: pytest.MonkeyPatch) -
 
     monkeypatch.setattr(github.subprocess, "run", boom)
     assert github.resolve_pr_number() is None
+
+
+@pytest.mark.parametrize("raw", ["{not json", "[1, 2]", ""])
+def test_post_tool_hook_warns_on_unusable_payload(raw: str, capsys: pytest.CaptureFixture[str]) -> None:
+    with patch("sys.stdin", io.StringIO(raw)):
+        hooks.handle_post_tool_hook()
+    captured = capsys.readouterr()
+    assert json.loads(captured.out) == {}
+    assert "no skill receipt captured" in captured.err

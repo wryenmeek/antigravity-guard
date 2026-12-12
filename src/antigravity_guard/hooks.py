@@ -787,9 +787,10 @@ def handle_post_tool_hook() -> None:
     try:
         payload = json.load(sys.stdin)
     except Exception:
-        sys.stdout.write(json.dumps({}))
-        return
+        payload = None
     if not isinstance(payload, dict):
+        # PostToolUse cannot block (the tool already ran), but dropping receipts silently hides the failure.
+        sys.stderr.write("[antigravity-guard] PostToolUse payload was not a JSON object; no skill receipt captured.\n")
         sys.stdout.write(json.dumps({}))
         return
     original = payload
