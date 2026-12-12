@@ -136,8 +136,11 @@ def _invoke_skill_call(cmd: str) -> tuple[str, str] | None:
     except ValueError:
         return None
     segment: list[str] = []
+    cd_dir: str | None = None
     for tok in [*tokens, ";"]:
         if set(tok) <= set(_SHELL_PUNCT):
+            if len(segment) >= 2 and segment[0] == "cd":
+                cd_dir = segment[1]
             if segment and Path(segment[0]).name in {"bash", "sh"}:
                 segment = segment[1:]
             if (
@@ -145,7 +148,10 @@ def _invoke_skill_call(cmd: str) -> tuple[str, str] | None:
                 and Path(segment[0]).name == _INVOKE_SCRIPT_NAME
                 and _SKILL_ARG_RE.fullmatch(segment[1])
             ):
-                return segment[0], segment[1]
+                script = segment[0]
+                if cd_dir is not None and not Path(script).is_absolute():
+                    script = str(Path(cd_dir) / script)
+                return script, segment[1]
             segment = []
         else:
             segment.append(tok)

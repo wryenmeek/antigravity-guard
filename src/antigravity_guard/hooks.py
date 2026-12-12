@@ -622,7 +622,7 @@ def _handle_merge_hook(
     return _telemetry_denial(pr_num, repo_slug)
 
 
-_MCP_MERGE_TOOL_RE = re.compile(r"^mcp__.*merge_pull_request$")
+_MCP_MERGE_TOOL_RE = re.compile(r"^(?:mcp__.*|.*[_.:/-])?merge_pull_request$")
 
 
 def _mcp_merge_pr(tool_input: dict[str, Any]) -> tuple[int | None, str | None]:
@@ -771,6 +771,8 @@ def handle_pre_tool_hook() -> None:
         if _is_claude_payload(payload):
             result = _render_claude_pre_tool(_evaluate_pre_tool_payload(_normalize_claude_pre_tool(payload)), payload)
         elif "toolCall" in payload:
+            # The Claude marker is set only by our own normaliser; never trust it from raw Antigravity input.
+            payload.pop(_CLAUDE_MARK, None)
             result = _evaluate_pre_tool_payload(payload)
         else:
             result = _deny_unparseable("antigravity-guard did not recognise the PreToolUse payload shape.")

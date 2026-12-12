@@ -128,7 +128,11 @@ def test_real_invoke_skill_call_still_recognised(tmp_path: Path) -> None:
     script.parent.mkdir()
     script.write_text("#!/bin/sh\n", encoding="utf-8")
     assert _invoke_skill_call("cd x && bash scripts/invoke-skill.sh quality-gate --fast") == (
-        "scripts/invoke-skill.sh",
+        "x/scripts/invoke-skill.sh",
+        "quality-gate",
+    )
+    assert _invoke_skill_call("cd x && bash /abs/scripts/invoke-skill.sh quality-gate") == (
+        "/abs/scripts/invoke-skill.sh",
         "quality-gate",
     )
     skill, path = extract_skill_from_command({"CommandLine": "bash scripts/invoke-skill.sh quality-gate"}, tmp_path)
@@ -334,3 +338,60 @@ def test_rotate_jsonl_noop_under_limit_and_footer_cap(tmp_path: Path, monkeypatc
     for i in range(4):
         sr._append_footer_line(tmp_path, f"validated-by: s{i}")
     assert (tmp_path / "SKILL_FOOTERS").read_text().splitlines() == ["validated-by: s2", "validated-by: s3"]
+
+
+def test_receipt_resolves_script_against_cd_target(tmp_path: Path) -> None:
+    script = tmp_path / "sub" / "scripts" / "invoke-skill.sh"
+    script.parent.mkdir(parents=True)
+    script.write_text("#!/bin/sh\n", encoding="utf-8")
+    # The canonical script lives at the repo root, so a `cd sub` call targets a different script.
+    root_script = tmp_path / "scripts" / "invoke-skill.sh"
+    root_script.parent.mkdir()
+    root_script.write_text("#!/bin/sh\n", encoding="utf-8")
+    assert extract_skill_from_command({"CommandLine": "cd sub && sh scripts/invoke-skill.sh qg"}, tmp_path) == (
+        None,
+        None,
+    )
+    skill, path = extract_skill_from_command(
+        {"CommandLine": "cd .. && sh scripts/invoke-skill.sh qg", "Cwd": str(tmp_path / "sub")}, tmp_path
+    )
+    assert (skill, path) == ("qg", root_script.resolve())
+
+
+def test_raw_antigravity_payload_cannot_set_claude_marker(monkeypatch: pytest.MonkeyPatch) -> None:
+    import io
+    import json
+    from unittest.mock import patch
+
+    seen: list[dict[str, Any]] = []
+    monkeypatch.setattr(hooks, "_evaluate_pre_tool_payload", lambda p: seen.append(p) or {"decision": "allow"})
+    payload = {"toolCall": {"name": "run_command", "args": {"CommandLine": "ls"}}, "_claude_harness": True}
+    with patch("sys.stdin", io.StringIO(json.dumps(payload))), patch("sys.stdout", io.StringIO()):
+        hooks.handle_pre_tool_hook()
+    assert "_claude_harness" not in seen[0]
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        "mcp__MCP_DOCKER__merge_pull_request",
+        "github_merge_pull_request",
+        "merge_pull_request",
+        "mcp.gh/merge_pull_request",
+    ],
+)
+def test_mcp_merge_regex_covers_antigravity_names(name: str) -> None:
+    assert hooks._MCP_MERGE_TOOL_RE.match(name)
+    assert not hooks._MCP_MERGE_TOOL_RE.match("create_pull_request")
+    assert not hooks._MCP_MERGE_TOOL_RE.match("xmerge_pull_request")
+
+
+def test_antigravity_hooks_json_matches_mcp_merge_tools() -> None:
+    import json
+    import re
+
+    config = json.loads((Path(__file__).parents[2] / "plugin" / "hooks.json").read_text(encoding="utf-8"))
+    matcher = config["antigravity-guard-hook"]["PreToolUse"][0]["matcher"]
+    assert re.fullmatch(matcher, "run_command")
+    assert re.fullmatch(matcher, "github_merge_pull_request")
+    assert not re.fullmatch(matcher, "read_file")

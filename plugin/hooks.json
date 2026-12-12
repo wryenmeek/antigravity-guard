@@ -2,7 +2,7 @@
   "antigravity-guard-hook": {
     "PreToolUse": [
       {
-        "matcher": "run_command",
+        "matcher": "run_command|.*merge_pull_request",
         "hooks": [
           {
             "type": "command",
