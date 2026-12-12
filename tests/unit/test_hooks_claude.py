@@ -58,6 +58,17 @@ def test_unparseable_or_non_object_payload_is_denied() -> None:
         _assert_fail_closed(json.loads(out.getvalue()))
 
 
+def test_evaluation_exception_is_denied_for_both_harnesses(tmp_path: Path) -> None:
+    """An internal error while evaluating must deny, not exit 1 (non-blocking in Claude Code)."""
+    claude = _bash("git status", str(tmp_path))
+    native = {"toolCall": {"name": "run_command", "args": {"CommandLine": "git status"}}, "cwd": str(tmp_path)}
+    for payload in (claude, native):
+        with patch.object(hooks, "_evaluate_pre_tool_payload", side_effect=KeyError("boom")):
+            result = _run_pre(payload)
+        _assert_fail_closed(result)
+        assert "KeyError" in result["hookSpecificOutput"]["permissionDecisionReason"]
+
+
 def test_malformed_claude_tool_input_is_tolerated(tmp_path: Path) -> None:
     assert _run_pre({"tool_name": "Bash", "tool_input": "oops", "cwd": str(tmp_path)}) == {}
 

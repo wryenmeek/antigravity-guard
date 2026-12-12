@@ -551,12 +551,18 @@ def handle_pre_tool_hook() -> None:
     if not isinstance(payload, dict):
         sys.stdout.write(json.dumps(_deny_unparseable("antigravity-guard received a non-object PreToolUse payload.")))
         return
-    if _is_claude_payload(payload):
-        result = _render_claude_pre_tool(_evaluate_pre_tool_payload(_normalize_claude_pre_tool(payload)), payload)
-    elif "toolCall" in payload:
-        result = _evaluate_pre_tool_payload(payload)
-    else:
-        result = _deny_unparseable("antigravity-guard did not recognise the PreToolUse payload shape.")
+    try:
+        if _is_claude_payload(payload):
+            result = _render_claude_pre_tool(_evaluate_pre_tool_payload(_normalize_claude_pre_tool(payload)), payload)
+        elif "toolCall" in payload:
+            result = _evaluate_pre_tool_payload(payload)
+        else:
+            result = _deny_unparseable("antigravity-guard did not recognise the PreToolUse payload shape.")
+    except Exception as exc:
+        # An uncaught error would exit 1, which Claude Code treats as non-blocking (fail-open).
+        result = _deny_unparseable(
+            f"antigravity-guard failed while evaluating the PreToolUse payload: {type(exc).__name__}."
+        )
     sys.stdout.write(json.dumps(result))
 
 
