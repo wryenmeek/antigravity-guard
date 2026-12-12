@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import Any
 
 from antigravity_guard.skill_receipts import (
+    SESSION_ID_SAFE_RE,
     SESSION_TRAILER_ALTERNATION,
     _clean_env,
     _git_files,
@@ -23,7 +24,6 @@ from antigravity_guard.skill_receipts import (
 
 _UUID4_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$")
 _CLAUDE_AGENT_ID_RE = re.compile(r"^[0-9a-f]{17}$")
-_SESSION_ID_SAFE_RE = re.compile(r"[A-Za-z0-9._-]{4,128}")
 _CLOSE_ISSUE_RE = re.compile(r"(?i)\b(?:closes|fixes|resolves)\s+#(\d+)\b")
 _BOOTSTRAP_PREFIXES = ("tests/", ".infigraph/", "docs/", "references/")
 _BOOTSTRAP_FILES = frozenset(
@@ -423,7 +423,7 @@ def verify_issue_audits(
 
 def _session_commit_files(repo_root: Path, conv_id: str) -> list[str]:
     """Lists non-bootstrap files touched in recent commits carrying an Antigravity/Claude/External session trailer."""
-    if not conv_id or not _SESSION_ID_SAFE_RE.fullmatch(conv_id):
+    if not conv_id or not SESSION_ID_SAFE_RE.fullmatch(conv_id):
         return []
     merge_base = _find_default_merge_base(repo_root)
     commit_range = f"{merge_base}..HEAD" if merge_base and merge_base != "HEAD" else "HEAD"

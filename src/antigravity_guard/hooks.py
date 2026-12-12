@@ -15,6 +15,8 @@ from antigravity_guard.git_worktree import resolve_git_context, resolve_trusted_
 from antigravity_guard.issue_audit import handle_stop_hook, verify_issue_audits
 from antigravity_guard.skill_receipts import (
     CLAUDE_SHELL_TOOLS,
+    SESSION_ID_SAFE_RE,
+    SESSION_TRAILER_ALTERNATION,
     SessionTrailerLabel,
     _is_claude_payload,
     _resolve_repo_root,
@@ -26,7 +28,6 @@ from antigravity_guard.skill_receipts import (
 _NO_VERIFY_RE = re.compile(r"(?:^|\s)(?:--no-verify|-n)(?:\s|$)")
 _DASH_F_RE = re.compile(r"(?:^|\s)-F\s+(?:\"([^\"]+)\"|'([^']+)'|([^\s]+))")
 _REPO_FLAG_RE = re.compile(r"(?:-R|--repo)\s+([^\s]+)")
-_SESSION_ID_SAFE_RE = re.compile(r"[A-Za-z0-9._-]{4,128}")
 _SHELL_OPS = frozenset({";", "&", "&&", "|", "||"})
 _GIT_ARG_FLAGS = frozenset({"-C", "-c", "--git-dir", "--work-tree", "--namespace", "--super-prefix"})
 _MERGE_ABORT_FLAGS = frozenset({"--abort", "--continue", "--quit"})
@@ -261,7 +262,7 @@ def _collect_commit_trailers(
 ) -> list[str]:
     """Assembles session ID and fresh validated-by footers not already present in cmd_line."""
     trailers: list[str] = []
-    if conv_id and _SESSION_ID_SAFE_RE.fullmatch(conv_id) and f"{trailer_label}-Session-ID" not in cmd_line:
+    if conv_id and SESSION_ID_SAFE_RE.fullmatch(conv_id) and f"{trailer_label}-Session-ID" not in cmd_line:
         trailers.append(f"{trailer_label}-Session-ID: {conv_id}")
     if trusted_cwd:
         repo_root = _resolve_repo_root(trusted_cwd)
@@ -450,7 +451,7 @@ def _handle_merge_hook(
 
 
 _CLAUDE_MARK = "_claude_harness"
-_SESSION_TRAILER_HEAD_RE = re.compile(r"\w+-Session-ID:")
+_SESSION_TRAILER_HEAD_RE = re.compile(rf"(?:{SESSION_TRAILER_ALTERNATION})-Session-ID:")
 
 
 def _normalize_claude_pre_tool(payload: dict[str, Any]) -> dict[str, Any]:

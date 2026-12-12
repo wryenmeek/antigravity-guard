@@ -12,16 +12,16 @@ import json
 import os
 import re
 import time
-import urllib.request
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
+
+from antigravity_guard.skill_receipts import SESSION_ID_SAFE_RE
 
 PRICING_URL = "https://platform.claude.com/docs/en/about-claude/pricing"
 CACHE_TTL_SEC = 24 * 3600
 FETCH_TIMEOUT_SEC = 5
 EMBEDDED_DATE = "2026-12-10"
-_SAFE_SID_RE = re.compile(r"^[A-Za-z0-9._-]{4,128}$")
 _DATE_SUFFIX_RE = re.compile(r"-\d{8}$")
 _PRICE_RE = re.compile(r"\$\s*([0-9]+(?:\.[0-9]+)?)\s*/\s*MTok", re.IGNORECASE)
 _TIER_RE = re.compile(r"for prompts (up to|over) ([0-9,]+) tokens", re.IGNORECASE)
@@ -101,7 +101,7 @@ def _row_prices(cells: list[str], index: dict[str, int]) -> Price | None:
         if match is None:
             return None
         vals[field] = float(match.group(1))
-    return Price(vals["input"], vals["write_5m"], vals["write_1h"], vals["read"], vals["output"])
+    return Price(**vals)
 
 
 def _price_is_sane(p: Price) -> bool:
@@ -132,7 +132,7 @@ def _find_header(lines: list[str]) -> tuple[int, dict[str, int]] | None:
     for i, line in enumerate(lines):
         cells = [c.strip().lower() for c in line.strip().strip("|").split("|")]
         if line.lstrip().startswith("|") and cells[:1] == [_MODEL_COL] and all(c in cells for c in _COLUMNS.values()):
-            return i, {**{col: cells.index(col) for col in _COLUMNS.values()}, _MODEL_COL: 0}
+            return i, {**{col: cells.index(col) for col in _COLUMNS.values()}}
     return None
 
 
@@ -163,6 +163,8 @@ def _cache_path() -> Path:
 
 
 def _fetch_pricing_markdown() -> str | None:
+    import urllib.request  # deferred: costs ~20ms and sits on the hook import path
+
     req = urllib.request.Request(PRICING_URL, headers={"Accept": "text/markdown", "User-Agent": "antigravity-guard"})  # noqa: S310
     try:
         with urllib.request.urlopen(req, timeout=FETCH_TIMEOUT_SEC) as resp:  # noqa: S310
@@ -284,7 +286,7 @@ def parse_transcript(path: Path) -> dict[tuple[str, str], tuple[str, dict[str, i
 
 def find_transcript(session_id: str, home: Path | None = None) -> Path | None:
     """Locates `~/.claude/projects/*/<session>.jsonl`."""
-    if not _SAFE_SID_RE.match(session_id):
+    if not SESSION_ID_SAFE_RE.fullmatch(session_id):
         return None
     projects = (home or Path.home()) / ".claude" / "projects"
     for candidate in sorted(projects.glob(f"*/{session_id}.jsonl")):

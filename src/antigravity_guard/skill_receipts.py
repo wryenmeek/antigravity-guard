@@ -29,6 +29,7 @@ CLAUDE_SHELL_TOOLS = frozenset({"Bash"})
 SessionTrailerLabel = Literal["Antigravity", "Claude", "External"]
 SESSION_TRAILER_LABELS: tuple[str, ...] = get_args(SessionTrailerLabel)
 SESSION_TRAILER_ALTERNATION = "|".join(SESSION_TRAILER_LABELS)
+SESSION_ID_SAFE_RE = re.compile(r"[A-Za-z0-9._-]{4,128}")
 _UUID4_RE = re.compile(r"\b[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\b", re.IGNORECASE)
 
 
