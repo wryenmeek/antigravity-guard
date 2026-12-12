@@ -7,6 +7,7 @@ import hashlib
 import json
 import os
 import re
+import shlex
 import subprocess
 import time
 from dataclasses import dataclass
@@ -19,7 +20,9 @@ from antigravity_guard.git_worktree import _GIT_HOOK_ENV_VARS, resolve_trusted_c
 
 _SKILL_PATH_RE = re.compile(r"(?:^|/)(?:(?:\.github|\.agent|\.agents)/skills|skills)/([^/]+)/SKILL\.md$")
 _ROOT_SKILL_RE = re.compile(r"(?:^|/)SKILL\.md$")
-_INVOKE_SKILL_RE = re.compile(r"(?:^|[;&|]\s*)(?:bash\s+)?((?:[\w./-]*/)?invoke-skill\.sh)\s+([a-zA-Z0-9_-]+)")
+_INVOKE_SCRIPT_NAME = "invoke-skill.sh"
+_SKILL_ARG_RE = re.compile(r"[a-zA-Z0-9_-]+")
+_SHELL_PUNCT = ";&|()"
 _FRONTMATTER_NAME_RE = re.compile(r"^name:\s*['\"]?([a-zA-Z0-9_.-]+)['\"]?\s*$", re.MULTILINE)
 _VALIDATED_BY_RE = re.compile(
     r"^validated-by:\s+(?P<skill>\S+)\s+at\s+(?P<ts>\S+)\s+\(sessionId\s+(?P<sid>\S+),\s+resultType\s+(?P<rtype>\S+)\)$",
@@ -120,13 +123,42 @@ def extract_skill_from_read(args: dict[str, Any], repo_root: Path) -> tuple[str 
     return None, None
 
 
+def _invoke_skill_call(cmd: str) -> tuple[str, str] | None:
+    """Finds a real `[bash|sh] <path>/invoke-skill.sh <skill>` command segment, ignoring quoted mentions.
+
+    The command is tokenised like a shell, so the script name inside `echo "..."`, a heredoc-free string
+    argument, or a comment cannot mint a receipt; only a token in command position can.
+    """
+    try:
+        lexer = shlex.shlex(cmd, posix=True, punctuation_chars=_SHELL_PUNCT)
+        lexer.whitespace_split = True
+        tokens = list(lexer)
+    except ValueError:
+        return None
+    segment: list[str] = []
+    for tok in [*tokens, ";"]:
+        if set(tok) <= set(_SHELL_PUNCT):
+            if segment and Path(segment[0]).name in {"bash", "sh"}:
+                segment = segment[1:]
+            if (
+                len(segment) >= 2
+                and Path(segment[0]).name == _INVOKE_SCRIPT_NAME
+                and _SKILL_ARG_RE.fullmatch(segment[1])
+            ):
+                return segment[0], segment[1]
+            segment = []
+        else:
+            segment.append(tok)
+    return None
+
+
 def extract_skill_from_command(args: dict[str, Any], repo_root: Path) -> tuple[str | None, Path | None]:
     """Extracts `(skill_name, script_path)` from canonical `scripts/invoke-skill.sh` calls."""
     cmd = str(args.get("CommandLine") or args.get("command") or "")
-    match = _INVOKE_SKILL_RE.search(cmd)
-    if not match:
+    call = _invoke_skill_call(cmd)
+    if call is None:
         return None, None
-    script_rel, skill_name = match.group(1), match.group(2)
+    script_rel, skill_name = call
     raw_cwd = args.get("Cwd") or args.get("cwd")
     base_dir = Path(str(raw_cwd)).resolve() if raw_cwd else repo_root.resolve()
     script_path = Path(script_rel)

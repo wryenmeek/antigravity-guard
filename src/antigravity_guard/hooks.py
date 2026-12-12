@@ -28,7 +28,23 @@ from antigravity_guard.skill_receipts import (
 _NO_VERIFY_RE = re.compile(r"(?:^|\s)(?:--no-verify|-n)(?:\s|$)")
 _DASH_F_RE = re.compile(r"(?:^|\s)-F\s+(?:\"([^\"]+)\"|'([^']+)'|([^\s]+))")
 _REPO_FLAG_RE = re.compile(r"(?:-R|--repo)\s+([^\s]+)")
-_SHELL_OPS = frozenset({";", "&", "&&", "|", "||"})
+_SHELL_OPS = frozenset({";", "&", "&&", "|", "||", "(", ")"})
+_ENV_ASSIGN_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*=")
+_SHELL_NAMES = frozenset({"bash", "sh", "zsh", "dash", "ksh"})
+# Command wrappers that run their trailing command; value = flags that consume the next token.
+_WRAPPER_ARG_FLAGS: dict[str, frozenset[str]] = {
+    "sudo": frozenset({"-u", "-g", "-h", "-p", "-C", "-D", "-R", "-T", "-U"}),
+    "env": frozenset({"-u", "-C", "-S"}),
+    "nice": frozenset({"-n"}),
+    "command": frozenset(),
+    "builtin": frozenset(),
+    "nohup": frozenset(),
+    "time": frozenset(),
+    "exec": frozenset({"-a"}),
+}
+_MAX_UNWRAP_DEPTH = 4
+_GH_ARG_FLAGS = frozenset({"-R", "--repo", "--hostname"})
+_PROTECTED_BRANCHES = frozenset({"main", "master"})
 _GIT_ARG_FLAGS = frozenset({"-C", "-c", "--git-dir", "--work-tree", "--namespace", "--super-prefix"})
 _MERGE_ABORT_FLAGS = frozenset({"--abort", "--continue", "--quit"})
 _ADD_WILDCARD_ARGS = frozenset({"-A", "--all", "-u", "--update", ".", ".."})
@@ -38,19 +54,19 @@ def _cli_mod() -> Any:
     return importlib.import_module("antigravity_guard.cli")
 
 
-def _split_shell_segments(cmd_line: str) -> list[list[str]]:
-    """Splits a shell command string into unquoted command-segment token lists."""
+def _lex_segments(cmd_line: str) -> list[list[str]]:
+    """Splits a shell command string into raw command-segment token lists."""
     try:
-        lexer = shlex.shlex(cmd_line, posix=True, punctuation_chars=";&|")
+        lexer = shlex.shlex(cmd_line, posix=True, punctuation_chars=";&|()")
         lexer.whitespace_split = True
         tokens = list(lexer)
     except ValueError:
-        return [seg.split() for seg in re.split(r"\s*(?:&&|\|\||[;&|])\s*", cmd_line) if seg.strip()]
+        return [seg.split() for seg in re.split(r"\s*(?:&&|\|\||[;&|()])\s*", cmd_line) if seg.strip()]
 
     segments: list[list[str]] = []
     current: list[str] = []
     for tok in tokens:
-        if tok in _SHELL_OPS:
+        if tok in _SHELL_OPS or set(tok) <= set(";&|()"):
             if current:
                 segments.append(current)
                 current = []
@@ -59,6 +75,51 @@ def _split_shell_segments(cmd_line: str) -> list[list[str]]:
     if current:
         segments.append(current)
     return segments
+
+
+def _strip_command_prefix(tokens: list[str]) -> list[str]:
+    """Drops leading `VAR=value` assignments and wrapper commands (`sudo`, `env`, ...) from a segment."""
+    idx = 0
+    while idx < len(tokens):
+        tok = tokens[idx].strip("`")
+        if _ENV_ASSIGN_RE.match(tok):
+            idx += 1
+            continue
+        arg_flags = _WRAPPER_ARG_FLAGS.get(Path(tok).name)
+        if arg_flags is None:
+            break
+        idx += 1
+        while idx < len(tokens) and tokens[idx].startswith("-"):
+            idx += 2 if tokens[idx] in arg_flags else 1
+    return [t.strip("`") for t in tokens[idx:]]
+
+
+def _shell_c_script(tokens: list[str]) -> str | None:
+    """Returns the script string of `bash -c '<script>'` style invocations, if `tokens` is one."""
+    if not tokens or Path(tokens[0]).name not in _SHELL_NAMES:
+        return None
+    for idx in range(1, len(tokens) - 1):
+        tok = tokens[idx]
+        if tok.startswith("-") and not tok.startswith("--") and "c" in tok[1:]:
+            return tokens[idx + 1]
+    return None
+
+
+def _split_shell_segments(cmd_line: str, _depth: int = 0) -> list[list[str]]:
+    """Splits a command string into effective command segments.
+
+    Env-assignment prefixes and wrappers are stripped, and `sh -c '...'` scripts are expanded in place,
+    so the git/gh gates see the command that would actually run.
+    """
+    out: list[list[str]] = []
+    for raw in _lex_segments(cmd_line):
+        seg = _strip_command_prefix(raw)
+        script = _shell_c_script(seg)
+        if script is not None and _depth < _MAX_UNWRAP_DEPTH:
+            out.extend(_split_shell_segments(script, _depth + 1))
+        elif seg:
+            out.append(seg)
+    return out
 
 
 def _git_subcommand(tokens: list[str]) -> tuple[str, list[str]] | None:
@@ -73,6 +134,12 @@ def _git_subcommand(tokens: list[str]) -> tuple[str, list[str]] | None:
     return tokens[idx], tokens[idx + 1 :]
 
 
+def _refspec_targets_protected(token: str) -> bool:
+    """True if a push refspec (`main`, `+main`, `HEAD:main`, `refs/heads/main`) updates main/master."""
+    dst = token.lstrip("+").rsplit(":", 1)[-1]
+    return dst.removeprefix("refs/heads/") in _PROTECTED_BRANCHES
+
+
 def _is_push_segment_to_main(tokens: list[str], current_branch: str) -> bool:
     """Checks a single command segment to see if it pushes directly to main/master."""
     sub = _git_subcommand(tokens)
@@ -81,12 +148,14 @@ def _is_push_segment_to_main(tokens: list[str], current_branch: str) -> bool:
     args = sub[1]
     if any(t == "--tags" or t.startswith("refs/tags/") for t in args):
         return False
-    if "--delete" in args or "-d" in args:
-        return any(t in {"main", "master"} or t.endswith(":main") or t.endswith(":master") for t in args)
     pos_args = [t for t in args if not t.startswith("-")]
-    if any(t in {"main", "master"} or t.endswith(":main") or t.endswith(":master") for t in pos_args):
+    if any(_refspec_targets_protected(t) for t in pos_args):
         return True
-    return (not pos_args or pos_args == ["origin"]) and current_branch in {"main", "master"}
+    if "--delete" in args or "-d" in args:
+        return False
+    refspecs = pos_args[1:]
+    implicit = not refspecs or refspecs == ["HEAD"]
+    return implicit and current_branch in _PROTECTED_BRANCHES
 
 
 def is_direct_push_to_main(cmd_line: str, current_branch: str = "") -> bool:
@@ -118,10 +187,23 @@ def _has_push_segment(segments: list[list[str]]) -> bool:
     return any((_git_subcommand(seg) or ("", []))[0] == "push" for seg in segments)
 
 
+def _gh_subcommand(tokens: list[str]) -> tuple[str, str, list[str]] | None:
+    """Returns `(group, action, remaining_args)` for a `gh <group> <action>` call, skipping global flags."""
+    if not tokens or Path(tokens[0]).name != "gh":
+        return None
+    idx = 1
+    while idx < len(tokens) and tokens[idx].startswith("-"):
+        idx += 1 if "=" in tokens[idx] or tokens[idx] not in _GH_ARG_FLAGS else 2
+    if idx + 1 >= len(tokens):
+        return None
+    return tokens[idx], tokens[idx + 1], tokens[idx + 2 :]
+
+
 def _find_merge_segment(segments: list[list[str]]) -> list[str] | None:
     """Returns the first `gh pr merge` or non-abort `git merge` segment."""
     for seg in segments:
-        if len(seg) >= 3 and Path(seg[0]).name == "gh" and seg[1:3] == ["pr", "merge"]:
+        gh = _gh_subcommand(seg)
+        if gh and gh[:2] == ("pr", "merge"):
             return seg
         sub = _git_subcommand(seg)
         if sub and sub[0] == "merge" and not any(f in _MERGE_ABORT_FLAGS for f in sub[1]):
@@ -299,6 +381,45 @@ def _rewrite_dash_f_commit(
     return {"decision": "allow", "overwrite": {"CommandLine": cmd_line}}
 
 
+def _top_level_piece_spans(cmd_line: str) -> list[tuple[int, int]]:
+    """Returns `(start, end)` spans of `cmd_line` split at unquoted `; & | ( )` and newlines."""
+    spans: list[tuple[int, int]] = []
+    start, quote, idx = 0, "", 0
+    while idx < len(cmd_line):
+        ch = cmd_line[idx]
+        if quote:
+            if ch == "\\" and quote == '"':
+                idx += 1
+            elif ch == quote:
+                quote = ""
+        elif ch == "\\":
+            idx += 1
+        elif ch in "'\"":
+            quote = ch
+        elif ch in ";&|()\n":
+            spans.append((start, idx))
+            start = idx + 1
+        idx += 1
+    spans.append((start, len(cmd_line)))
+    return spans
+
+
+def _insert_into_commit_segment(cmd_line: str, addition: str) -> str | None:
+    """Inserts `addition` at the end of the first plain top-level `git commit` segment.
+
+    Returns None when no such segment exists (for example the commit sits inside `bash -c`), so the caller
+    leaves the command untouched rather than appending arguments to an unrelated segment.
+    """
+    for start, end in _top_level_piece_spans(cmd_line):
+        piece = cmd_line[start:end]
+        sub = _git_subcommand(_strip_command_prefix(_lex_segments(piece)[0])) if piece.strip() else None
+        if sub and sub[0] == "commit":
+            tail = len(piece) - len(piece.rstrip())
+            cut = end - tail
+            return cmd_line[:cut] + addition + cmd_line[cut:]
+    return None
+
+
 def _handle_commit_hook(
     cmd_line: str,
     conv_id: str,
@@ -337,10 +458,13 @@ def _handle_commit_hook(
     if raw_path:
         return _rewrite_dash_f_commit(cmd_line, raw_path, trusted_cwd, trailers)
 
-    mutated = cmd_line
+    addition = ""
     for trailer in trailers:
         quoted = f'"{trailer}"' if _SESSION_TRAILER_HEAD_RE.match(trailer) else shlex.quote(trailer)
-        mutated += f" -m {quoted}"
+        addition += f" -m {quoted}"
+    mutated = _insert_into_commit_segment(cmd_line, addition)
+    if mutated is None:
+        return None
     return {"decision": "allow", "overwrite": {"CommandLine": mutated}}
 
 
@@ -398,14 +522,24 @@ def _check_merge_issue_audits(repo_root: str | None, payload: dict[str, Any]) ->
 
 
 def _extract_gh_merge_pr_num(merge_seg: list[str]) -> int | None:
-    """Extracts PR number from a `gh pr merge <N>` command segment."""
-    if (
-        len(merge_seg) >= 4
-        and Path(merge_seg[0]).name == "gh"
-        and merge_seg[1:3] == ["pr", "merge"]
-        and merge_seg[3].isdigit()
-    ):
-        return int(merge_seg[3])
+    """Extracts the PR number from a `gh [flags] pr merge <N>` command segment."""
+    gh = _gh_subcommand(merge_seg)
+    if not gh or gh[:2] != ("pr", "merge"):
+        return None
+    args = gh[2]
+    idx = 0
+    while idx < len(args):
+        if args[idx].startswith("-"):
+            idx += (
+                2
+                if args[idx] in _GH_ARG_FLAGS
+                or args[idx] in {"-t", "-b", "-F", "--subject", "--body", "--body-file", "--match-head-commit"}
+                else 1
+            )
+        elif args[idx].isdigit():
+            return int(args[idx])
+        else:
+            idx += 1
     return None
 
 
@@ -474,7 +608,9 @@ def _normalize_claude_pre_tool(payload: dict[str, Any]) -> dict[str, Any]:
 def _render_claude_pre_tool(decision: dict[str, Any], original: dict[str, Any]) -> dict[str, Any]:
     """Renders an internal decision as Claude PreToolUse `hookSpecificOutput`.
 
-    `updatedInput` replaces the whole input object, so unchanged fields are preserved.
+    `updatedInput` replaces the whole input object, so unchanged fields are preserved. `permissionDecision` is
+    deliberately omitted on rewrites: the modified input then flows through Claude's normal permission evaluation
+    instead of being auto-approved past the user's ask rules and prompts.
     """
     kind = decision.get("decision", "allow")
     if kind == "deny":
@@ -493,7 +629,6 @@ def _render_claude_pre_tool(decision: dict[str, Any], original: dict[str, Any]) 
         return {
             "hookSpecificOutput": {
                 "hookEventName": "PreToolUse",
-                "permissionDecision": "allow",
                 "updatedInput": updated,
             }
         }
