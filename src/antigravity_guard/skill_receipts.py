@@ -188,11 +188,28 @@ def _extract_receipt_event(tool_name: str, args: dict[str, Any], repo_root: Path
     return None
 
 
+RECEIPT_ROTATE_BYTES = 1_048_576
+RECEIPT_KEEP_LINES = 2000
+
+
+def _rotate_jsonl(target: Path, *, keep_lines: int | None = None) -> None:
+    """Trims `target` to its newest `keep_lines` complete lines via an atomic replace."""
+    keep_lines = RECEIPT_KEEP_LINES if keep_lines is None else keep_lines
+    lines = target.read_text(encoding="utf-8").splitlines()
+    if len(lines) <= keep_lines:
+        return
+    tmp = target.with_name(target.name + ".tmp")
+    tmp.write_text("\n".join(lines[-keep_lines:]) + "\n", encoding="utf-8")
+    os.replace(tmp, target)
+
+
 def _append_jsonl_line(target: Path, record: dict[str, Any]) -> None:
-    """Appends one JSON line to a local receipt file cleanly."""
+    """Appends one JSON line to a receipt file, rotating it to the newest lines once it exceeds ~1 MiB."""
     target.parent.mkdir(parents=True, exist_ok=True)
-    existing = target.read_text(encoding="utf-8") if target.is_file() else ""
-    target.write_text(f"{existing}{json.dumps(record, separators=(',', ':'))}\n", encoding="utf-8")
+    with target.open("a", encoding="utf-8") as fh:
+        fh.write(json.dumps(record, separators=(",", ":")) + "\n")
+    if target.stat().st_size > RECEIPT_ROTATE_BYTES:
+        _rotate_jsonl(target)
 
 
 def _append_footer_line(git_dir: Path, footer_line: str) -> None:
@@ -202,7 +219,7 @@ def _append_footer_line(git_dir: Path, footer_line: str) -> None:
     existing = footer_file.read_text(encoding="utf-8").splitlines() if footer_file.is_file() else []
     if footer_line not in existing:
         existing.append(footer_line)
-        footer_file.write_text("\n".join(existing) + "\n", encoding="utf-8")
+        footer_file.write_text("\n".join(existing[-RECEIPT_KEEP_LINES:]) + "\n", encoding="utf-8")
 
 
 def _file_sha256(path: Path | None) -> str:

@@ -304,3 +304,33 @@ def test_post_tool_hook_warns_on_unusable_payload(raw: str, capsys: pytest.Captu
     captured = capsys.readouterr()
     assert json.loads(captured.out) == {}
     assert "no skill receipt captured" in captured.err
+
+
+def test_receipt_jsonl_rotates_to_newest_lines(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from antigravity_guard import skill_receipts as sr
+
+    monkeypatch.setattr(sr, "RECEIPT_ROTATE_BYTES", 200)
+    monkeypatch.setattr(sr, "RECEIPT_KEEP_LINES", 3)
+    target = tmp_path / "state" / "skill-receipts.jsonl"
+    for i in range(10):
+        sr._append_jsonl_line(target, {"n": i, "pad": "x" * 30})
+    rows = [json.loads(line) for line in target.read_text().splitlines()]
+    assert rows[-1]["n"] == 9
+    assert len(rows) <= 4
+    assert not target.with_name(target.name + ".tmp").exists()
+
+
+def test_rotate_jsonl_noop_under_limit_and_footer_cap(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from antigravity_guard import skill_receipts as sr
+
+    f = tmp_path / "r.jsonl"
+    f.write_text('{"a":1}\n{"a":2}\n')
+    sr._rotate_jsonl(f, keep_lines=5)
+    assert f.read_text() == '{"a":1}\n{"a":2}\n'
+    sr._rotate_jsonl(f, keep_lines=1)
+    assert f.read_text() == '{"a":2}\n'
+
+    monkeypatch.setattr(sr, "RECEIPT_KEEP_LINES", 2)
+    for i in range(4):
+        sr._append_footer_line(tmp_path, f"validated-by: s{i}")
+    assert (tmp_path / "SKILL_FOOTERS").read_text().splitlines() == ["validated-by: s2", "validated-by: s3"]
