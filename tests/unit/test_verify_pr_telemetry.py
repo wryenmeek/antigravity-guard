@@ -550,6 +550,28 @@ class TestVerifyPrTelemetry(unittest.TestCase):
         passed_ok, msg_ok, _, _ = vpr.verify_pr_telemetry(32)
         self.assertTrue(passed_ok)
         self.assertIn("ANTIGRAVITY MERGE GUARD PASSED", msg_ok)
+        self.assertIn("2 committed session IDs verified", msg_ok)
+
+    @patch.object(vpr, "get_unresolved_review_threads", return_value=[])
+    @patch.object(vpr, "get_all_pr_commits_and_head")
+    @patch.object(vpr, "get_pr_comments")
+    def test_pass_message_counts_external_only_sessions(self, mock_comments, mock_commits, _mock_threads):
+        """A PR with only Claude/external sessions must not report '0 committed session IDs verified'."""
+        sid = "0ba7b819-f031-4b58-affb-e5bae59ff052"
+        mock_commits.return_value = (
+            [{"oid": "11111111aaaa", "messageHeadline": "feat", "messageBody": f"Claude-Session-ID: {sid}"}],
+            "headsha123",
+        )
+        receipt = {"covered_session_ids": [], "external_session_ids": [sid], "total_billed_tokens": 0}
+        mock_comments.return_value = [
+            {
+                "body": f"{vpr.RECEIPT_START}\n{json.dumps(receipt)}\n{vpr.RECEIPT_END}",
+                "authorAssociation": "OWNER",
+            }
+        ]
+        passed, msg, _, _ = vpr.verify_pr_telemetry(33)
+        self.assertTrue(passed)
+        self.assertIn("1 committed session IDs verified", msg)
 
 
 if __name__ == "__main__":

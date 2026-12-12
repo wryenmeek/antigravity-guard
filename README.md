@@ -17,10 +17,10 @@
 ## Key Capabilities
 
 1. **Deterministic Commit Receipts**: Blocks `--no-verify` (`-n`), safely resolves `-F <msg-file>` inside `repo_root`, and injects `Antigravity-Session-ID: <uuid>` + `validated-by:` footers.
-2. **Unforgeable Skill Receipts & Discovery (`PostToolUse` + `verify-skills` + `discover-skills`)**: Captures `SKILL.md` reads, canonical `scripts/invoke-skill.sh` invocations, and `invoke_subagent` calls to `.github/hooks/state/skill-receipts.jsonl` + `$PLUGIN_DATA/skill-receipts.jsonl`; inventories multi-root skills, resolves transitive dependencies, and symlinks missing clusters.
-3. **Adversarial Issue Completion Audits & Triage Linting (`verify-issue` + `lint-issue` + `Stop`)**: Validates `.infigraph/reviews/issue_<N>_audit.json` (`VERIFIED_COMPLETE`, strict UUIDv4 + parent `transcriptPath` subagent link, 100% findings adjudicated `VERIFIED`/`REJECTED` with `VERIFIED` findings `REMEDIATED`, 100% Acceptance Criteria `IMPLEMENTED` with fresh SHA-256 hashes & AST symbol verification; `Stop` scopes session commit checks to current-branch changes) and enforces pre-`ready-for-agent` readiness (DAG `blocked_by` consistency, HITL-vs-AFK checks, skill-AC parity, and bounded parallel batch linting).
+2. **Unforgeable Skill Receipts & Discovery (`PostToolUse` + `verify-skills` + `discover-skills`)**: Captures `SKILL.md` reads, repo-provided `scripts/invoke-skill.sh` (not shipped with this plugin) invocations, and `invoke_subagent` / Claude `Agent`/`Task` calls to `.github/hooks/state/skill-receipts.jsonl` + `$PLUGIN_DATA/skill-receipts.jsonl`; inventories multi-root skills, resolves transitive dependencies, and symlinks missing clusters.
+3. **Adversarial Issue Completion Audits & Triage Linting (`verify-issue` + `lint-issue` + `Stop`)**: Validates `.infigraph/reviews/issue_<N>_audit.json` (`VERIFIED_COMPLETE`, strict UUIDv4 (Antigravity) or 17-hex agent ID (Claude Code) + parent `transcriptPath` subagent link, 100% findings adjudicated `VERIFIED`/`REJECTED` with `VERIFIED` findings `REMEDIATED`, 100% Acceptance Criteria `IMPLEMENTED` with fresh SHA-256 hashes & AST symbol verification; `Stop` scopes session commit checks to current-branch changes) and enforces pre-`ready-for-agent` readiness (DAG `blocked_by` consistency, HITL-vs-AFK checks, skill-AC parity, and bounded parallel batch linting).
 4. **Ground-Truth & Mixed-Tool Telemetry (`post` + `verify`)**: Reads protobuf varint turn records from `~/.gemini/antigravity/conversations/*.db` factoring Antigravity's 75% cached prompt discount ($\text{Uncached} + 0.25 \times \text{Cached} + \text{Output}$), and attests `Claude-Session-ID:` / `External-Session-ID:` commits in mixed-tool PRs.
-5. **Fail-Closed Pre-Merge & Push Guards**: Blocks direct pushes to `main`/`master`, blocks merges from inside `.worktrees/` (while exempting `git merge --abort`), and verifies 100% session provenance + resolved review threads via GraphQL pagination.
+5. **Fail-Closed Pre-Merge & Push Guards**: Blocks direct pushes to `main`/`master`, blocks `git merge` / `gh pr merge` run from inside any linked git worktree (including `.worktrees/` and Claude Code's `.claude/worktrees/`; `git merge --abort` is exempt), and verifies 100% session provenance + resolved review threads via GraphQL pagination.
 
 ---
 
@@ -35,7 +35,7 @@ flowchart LR
 ```
 
 1. **Before `ready-for-agent`:** Run `infigraph` blast-radius checks and `antigravity-guard lint-issue` (single or batch `--issues` / `--all-ready`) so every issue carries `blocked_by` parity, AFK/HITL clarity, and explicit skill/doc ACs.
-2. **During implementation:** Formatters and code edits finish *before* the final multi-skill `invoke_subagent` review, which records fresh Skill Receipts and corroborates `.infigraph/reviews/issue_<N>_audit.json`.
+2. **During implementation:** Formatters and code edits finish *before* the final multi-skill `invoke_subagent` (or Claude `Agent`/`Task`) review, which records fresh Skill Receipts and corroborates `.infigraph/reviews/issue_<N>_audit.json`.
 3. **At commit & push:** `PreToolUse` / `.githooks` (or `.husky/commit-msg` in Husky v9 repos) require `Antigravity-Session-ID:` (or `Claude-Session-ID:` / `External-Session-ID:`) and fresh Skill Receipts for `.github/required-skills.json` Enforcement Gates.
 4. **On PRs & merge:** `antigravity-guard post` publishes token spend + External Session Attestations; `antigravity-guard verify --verify-skill-receipts --verify-issue-audits` gates merge until review threads, Skill Receipts, and Issue Audit Ledgers pass. Clean historical `VERIFIED_COMPLETE` ledgers from prior closed issues are skipped automatically.
 
@@ -47,6 +47,12 @@ flowchart LR
 pip install git+https://github.com/wryenmeek/antigravity-guard.git
 antigravity-guard sync-plugin --clean-legacy
 ```
+
+### Claude Code
+
+The Claude Code harness reads `.claude-plugin/plugin.json` and `hooks/hooks.json`. Its hooks run the bare `antigravity-guard` command, so the CLI **must be on `PATH` for the shell Claude Code launches** (`pip install` into a venv that is not active, or an unexported `~/.local/bin`, is not enough). Verify with `command -v antigravity-guard`. If the binary is missing the hook command fails with exit 127, which Claude Code treats as a non-blocking error, so the guards silently do not run.
+
+Claude Code sessions are attested with `Claude-Session-ID:` trailers (see Mixed-Tool PRs below), and `Agent`/`Task` subagent calls are recorded as skill receipts.
 
 For local development with `uv`:
 
@@ -89,7 +95,7 @@ antigravity-guard init-skills [--cwd PATH] [--force] [--auto]
 antigravity-guard verify-issue [--cwd PATH] [--issue N] [--mode commit|strict] [--commit-msg MSG] [--transcript-path PATH] [--no-verify-transcripts]
 antigravity-guard lint-issue [--cwd PATH] (--issue N | --issues SPEC | --all-ready | --file PATH) [--repo owner/repo] [--strict] [--json]
 antigravity-guard prune [--cwd /path/to/repo] [--quiet]
-antigravity-guard validate-plugin [--repo-root PATH] [--strict]
+antigravity-guard validate-plugin [--repo-root PATH] [--strict] [--skip-agy]
 antigravity-guard sync-plugin [--repo-root PATH] [--clean-legacy]
 antigravity-guard version
 ```
@@ -165,7 +171,7 @@ uv run --locked ruff format --check .
 uv run --locked ty check
 uv run --locked actionlint
 uv run --locked pytest -q --cov=antigravity_guard --cov-fail-under=90
-uv run --locked antigravity-guard validate-plugin --strict
+uv run --locked antigravity-guard validate-plugin --strict   # add --skip-agy if the agy CLI is not installed
 ```
 
 ## License

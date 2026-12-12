@@ -7,24 +7,32 @@ import hashlib
 import json
 import os
 import re
+import shlex
 import subprocess
 import time
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from fnmatch import fnmatch
 from pathlib import Path, PurePosixPath
-from typing import Any
+from typing import Any, Literal, get_args
 
 from antigravity_guard.git_worktree import _GIT_HOOK_ENV_VARS, resolve_trusted_cwd, resolve_worktree_root
 
 _SKILL_PATH_RE = re.compile(r"(?:^|/)(?:(?:\.github|\.agent|\.agents)/skills|skills)/([^/]+)/SKILL\.md$")
 _ROOT_SKILL_RE = re.compile(r"(?:^|/)SKILL\.md$")
-_INVOKE_SKILL_RE = re.compile(r"(?:^|[;&|]\s*)(?:bash\s+)?((?:[\w./-]*/)?invoke-skill\.sh)\s+([a-zA-Z0-9_-]+)")
+_INVOKE_SCRIPT_NAME = "invoke-skill.sh"
+_SKILL_ARG_RE = re.compile(r"[a-zA-Z0-9_-]+")
+_SHELL_PUNCT = ";&|()"
 _FRONTMATTER_NAME_RE = re.compile(r"^name:\s*['\"]?([a-zA-Z0-9_.-]+)['\"]?\s*$", re.MULTILINE)
 _VALIDATED_BY_RE = re.compile(
     r"^validated-by:\s+(?P<skill>\S+)\s+at\s+(?P<ts>\S+)\s+\(sessionId\s+(?P<sid>\S+),\s+resultType\s+(?P<rtype>\S+)\)$",
     re.IGNORECASE,
 )
+CLAUDE_SHELL_TOOLS = frozenset({"Bash"})
+SessionTrailerLabel = Literal["Antigravity", "Claude", "External"]
+SESSION_TRAILER_LABELS: tuple[str, ...] = get_args(SessionTrailerLabel)
+SESSION_TRAILER_ALTERNATION = "|".join(SESSION_TRAILER_LABELS)
+SESSION_ID_SAFE_RE = re.compile(r"[A-Za-z0-9._-]{4,128}")
 _UUID4_RE = re.compile(r"\b[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\b", re.IGNORECASE)
 
 
@@ -86,6 +94,7 @@ def _is_allowed_skill_file(target: Path, repo_root: Path) -> bool:
     allowed_roots = [
         resolved_repo,
         Path(os.path.expanduser("~/.gemini")).resolve(),
+        Path(os.path.expanduser("~/.claude")).resolve(),
         Path(os.path.expanduser("~/.agents")).resolve(),
         Path(os.path.expanduser("~/.agent")).resolve(),
     ]
@@ -94,7 +103,7 @@ def _is_allowed_skill_file(target: Path, repo_root: Path) -> bool:
 
 def extract_skill_from_read(args: dict[str, Any], repo_root: Path) -> tuple[str | None, Path | None]:
     """Extracts `(skill_name, skill_path)` from `read_file` or `view_file` args."""
-    raw = str(args.get("AbsolutePath") or args.get("Path") or args.get("path") or "").strip()
+    raw = str(args.get("AbsolutePath") or args.get("Path") or args.get("path") or args.get("file_path") or "").strip()
     if not raw:
         return None, None
     path_match = _SKILL_PATH_RE.search(raw)
@@ -114,13 +123,42 @@ def extract_skill_from_read(args: dict[str, Any], repo_root: Path) -> tuple[str 
     return None, None
 
 
+def _invoke_skill_call(cmd: str) -> tuple[str, str] | None:
+    """Finds a real `[bash|sh] <path>/invoke-skill.sh <skill>` command segment, ignoring quoted mentions.
+
+    The command is tokenised like a shell, so the script name inside `echo "..."`, a heredoc-free string
+    argument, or a comment cannot mint a receipt; only a token in command position can.
+    """
+    try:
+        lexer = shlex.shlex(cmd, posix=True, punctuation_chars=_SHELL_PUNCT)
+        lexer.whitespace_split = True
+        tokens = list(lexer)
+    except ValueError:
+        return None
+    segment: list[str] = []
+    for tok in [*tokens, ";"]:
+        if set(tok) <= set(_SHELL_PUNCT):
+            if segment and Path(segment[0]).name in {"bash", "sh"}:
+                segment = segment[1:]
+            if (
+                len(segment) >= 2
+                and Path(segment[0]).name == _INVOKE_SCRIPT_NAME
+                and _SKILL_ARG_RE.fullmatch(segment[1])
+            ):
+                return segment[0], segment[1]
+            segment = []
+        else:
+            segment.append(tok)
+    return None
+
+
 def extract_skill_from_command(args: dict[str, Any], repo_root: Path) -> tuple[str | None, Path | None]:
     """Extracts `(skill_name, script_path)` from canonical `scripts/invoke-skill.sh` calls."""
     cmd = str(args.get("CommandLine") or args.get("command") or "")
-    match = _INVOKE_SKILL_RE.search(cmd)
-    if not match:
+    call = _invoke_skill_call(cmd)
+    if call is None:
         return None, None
-    script_rel, skill_name = match.group(1), match.group(2)
+    script_rel, skill_name = call
     raw_cwd = args.get("Cwd") or args.get("cwd")
     base_dir = Path(str(raw_cwd)).resolve() if raw_cwd else repo_root.resolve()
     script_path = Path(script_rel)
@@ -133,25 +171,45 @@ def extract_skill_from_command(args: dict[str, Any], repo_root: Path) -> tuple[s
 
 def _extract_receipt_event(tool_name: str, args: dict[str, Any], repo_root: Path) -> dict[str, Any] | None:
     """Identifies skill or subagent activation metadata from one PostToolUse tool call."""
-    if tool_name in {"read_file", "view_file"}:
+    if tool_name in {"read_file", "view_file", "Read"}:
         skill, skill_path = extract_skill_from_read(args, repo_root)
         return {"skill": skill, "path": skill_path} if skill else None
-    if tool_name == "run_command":
+    if tool_name == "run_command" or tool_name in CLAUDE_SHELL_TOOLS:
         skill, script_path = extract_skill_from_command(args, repo_root)
         return {"skill": skill, "path": script_path} if skill else None
-    if tool_name == "invoke_subagent":
-        type_name = str(args.get("TypeName") or "subagent").strip()
-        role = str(args.get("Role") or "").strip()
+    if tool_name == "Skill":
+        skill = str(args.get("skill") or "").strip().rsplit(":", 1)[-1]
+        return {"skill": skill, "path": None} if skill else None
+    if tool_name in {"invoke_subagent", "Agent", "Task"}:
+        type_name = str(args.get("TypeName") or args.get("subagent_type") or "subagent").strip()
+        role = str(args.get("Role") or args.get("description") or "").strip()
         skill_label = f"subagent:{type_name}"
         return {"skill": skill_label, "path": None, "typeName": type_name, "role": role}
     return None
 
 
+RECEIPT_ROTATE_BYTES = 1_048_576
+RECEIPT_KEEP_LINES = 2000
+
+
+def _rotate_jsonl(target: Path, *, keep_lines: int | None = None) -> None:
+    """Trims `target` to its newest `keep_lines` complete lines via an atomic replace."""
+    keep_lines = RECEIPT_KEEP_LINES if keep_lines is None else keep_lines
+    lines = target.read_text(encoding="utf-8").splitlines()
+    if len(lines) <= keep_lines:
+        return
+    tmp = target.with_name(target.name + ".tmp")
+    tmp.write_text("\n".join(lines[-keep_lines:]) + "\n", encoding="utf-8")
+    os.replace(tmp, target)
+
+
 def _append_jsonl_line(target: Path, record: dict[str, Any]) -> None:
-    """Appends one JSON line to a local receipt file cleanly."""
+    """Appends one JSON line to a receipt file, rotating it to the newest lines once it exceeds ~1 MiB."""
     target.parent.mkdir(parents=True, exist_ok=True)
-    existing = target.read_text(encoding="utf-8") if target.is_file() else ""
-    target.write_text(f"{existing}{json.dumps(record, separators=(',', ':'))}\n", encoding="utf-8")
+    with target.open("a", encoding="utf-8") as fh:
+        fh.write(json.dumps(record, separators=(",", ":")) + "\n")
+    if target.stat().st_size > RECEIPT_ROTATE_BYTES:
+        _rotate_jsonl(target)
 
 
 def _append_footer_line(git_dir: Path, footer_line: str) -> None:
@@ -161,13 +219,18 @@ def _append_footer_line(git_dir: Path, footer_line: str) -> None:
     existing = footer_file.read_text(encoding="utf-8").splitlines() if footer_file.is_file() else []
     if footer_line not in existing:
         existing.append(footer_line)
-        footer_file.write_text("\n".join(existing) + "\n", encoding="utf-8")
+        footer_file.write_text("\n".join(existing[-RECEIPT_KEEP_LINES:]) + "\n", encoding="utf-8")
 
 
 def _file_sha256(path: Path | None) -> str:
     if path is None or not path.is_file():
         return ""
     return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def _plugin_data_dir() -> str:
+    """Persistent plugin data dir: Antigravity `PLUGIN_DATA`, else Claude Code `CLAUDE_PLUGIN_DATA`."""
+    return (os.getenv("PLUGIN_DATA") or os.getenv("CLAUDE_PLUGIN_DATA") or "").strip()
 
 
 def record_skill_receipt(
@@ -196,7 +259,7 @@ def record_skill_receipt(
     repo_jsonl = repo_root / ".github" / "hooks" / "state" / "skill-receipts.jsonl"
     _append_jsonl_line(repo_jsonl, record)
 
-    plugin_data = os.getenv("PLUGIN_DATA", "").strip()
+    plugin_data = _plugin_data_dir()
     if plugin_data:
         _append_jsonl_line(Path(plugin_data).resolve() / "skill-receipts.jsonl", record)
 
@@ -206,11 +269,22 @@ def record_skill_receipt(
     return record
 
 
+def _is_claude_payload(payload: dict[str, Any]) -> bool:
+    """Claude Code payloads carry `hook_event_name` / `session_id` / `tool_name`; Antigravity's use `toolCall`."""
+    return "toolCall" not in payload and ("hook_event_name" in payload or "tool_name" in payload)
+
+
 def capture_post_tool_skill_receipt(payload: dict[str, Any], repo_root: Path) -> dict[str, Any] | None:
     """Evaluates a PostToolUse hook payload and writes a matching skill/subagent receipt."""
-    tool_call = payload.get("toolCall") or {}
-    tool_name = str(tool_call.get("name") or "")
-    raw_args = tool_call.get("args")
+    if _is_claude_payload(payload):
+        tool_name = str(payload.get("tool_name") or "")
+        raw_args = payload.get("tool_input")
+        session_id = str(payload.get("session_id") or "")
+    else:
+        tool_call = payload.get("toolCall") or {}
+        tool_name = str(tool_call.get("name") or "")
+        raw_args = tool_call.get("args")
+        session_id = str(payload.get("conversationId") or "")
     args = raw_args if isinstance(raw_args, dict) else {}
     event = _extract_receipt_event(tool_name, args, repo_root)
     if event is None:
@@ -225,7 +299,7 @@ def capture_post_tool_skill_receipt(payload: dict[str, Any], repo_root: Path) ->
         skill=str(event["skill"]),
         tool_name=tool_name,
         repo_root=repo_root,
-        session_id=str(payload.get("conversationId") or ""),
+        session_id=session_id,
         artifact_path=event.get("path"),
         extra=extra,
     )
@@ -314,7 +388,7 @@ def _allowed_session_ids(
 
 def _read_plugin_data_rows(repo_root: Path) -> list[dict[str, Any]]:
     """Reads `$PLUGIN_DATA/skill-receipts.jsonl` entries matching `repo_root`."""
-    plugin_data = os.getenv("PLUGIN_DATA", "").strip()
+    plugin_data = _plugin_data_dir()
     if not plugin_data:
         return []
     resolved_repo = repo_root.resolve()

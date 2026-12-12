@@ -50,7 +50,7 @@ uv run --locked ruff format --check .
 uv run --locked ty check
 uv run --locked actionlint
 uv run --locked pytest -q --cov=antigravity_guard --cov-fail-under=90
-uv run --locked antigravity-guard validate-plugin --strict
+uv run --locked antigravity-guard validate-plugin --strict   # add --skip-agy if the agy CLI is not installed
 ```
 
 The repository's `.githooks/commit-msg` accepts a native `Antigravity-Session-ID:` Commit Receipt or an explicit `Claude-Session-ID: <id>` / `External-Session-ID: <id> (Tool)` External Session Attestation. External IDs contain 4–128 ASCII letters, digits, dots, underscores, or hyphens; the parenthesized tool label is optional. Put the actual authoring session ID in the final Git trailer block. External attestations are preserved as written, without injecting a native ID, even when `ANTIGRAVITY_SESSION_ID` is set; that variable still supplies native provenance when no accepted trailer is present. Conventional Commits validation remains required.

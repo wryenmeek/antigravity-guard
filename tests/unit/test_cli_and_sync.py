@@ -124,8 +124,8 @@ def test_cli_main_dispatch_commands(tmp_path: Path, monkeypatch: pytest.MonkeyPa
         assert exc.value.code == 0
 
 
-def test_plugin_validate_and_sync_local_removes_legacy_plugin(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """sync_plugin_local installs plugin bundle, writes installed_version.json, and deletes legacy plugin."""
+def _make_valid_bundle(tmp_path: Path) -> Path:
+    """Create a fully valid plugin bundle and return the repo root."""
     repo_root = tmp_path / "repo"
     plugin_dir = repo_root / "plugin"
     (plugin_dir / "assets").mkdir(parents=True)
@@ -148,18 +148,21 @@ def test_plugin_validate_and_sync_local_removes_legacy_plugin(tmp_path: Path, mo
         ),
         encoding="utf-8",
     )
+    return repo_root
+
+
+def test_plugin_validate_and_sync_local_removes_legacy_plugin(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """sync_plugin_local installs plugin bundle, writes installed_version.json, and deletes legacy plugin."""
+    repo_root = _make_valid_bundle(tmp_path)
+    plugin_dir = repo_root / "plugin"
 
     monkeypatch.setattr(plugin_sync.shutil, "which", lambda _name: None)
-    orig_exists = Path.is_file
+    monkeypatch.delenv("AGY_BIN", raising=False)
 
-    def fake_is_file(self: Path) -> bool:
-        if str(self) == "/Users/wryen/.local/bin/agy":
-            return False
-        return orig_exists(self)
+    ok_closed, errs_closed = plugin_sync.validate_plugin_bundle(repo_root=repo_root, strict=True)
+    assert not ok_closed and len(errs_closed) == 1 and "--skip-agy" in errs_closed[0]
 
-    monkeypatch.setattr(Path, "is_file", fake_is_file)
-
-    ok, errors = plugin_sync.validate_plugin_bundle(repo_root=repo_root, strict=True)
+    ok, errors = plugin_sync.validate_plugin_bundle(repo_root=repo_root, strict=True, require_agy=False)
     assert ok and not errors
 
     plugins_root = tmp_path / "home" / ".gemini" / "config" / "plugins"
@@ -279,11 +282,11 @@ def test_telemetry_varints_and_error_branches(tmp_path: Path) -> None:
 
 
 def test_hooks_and_worktree_edge_cases(tmp_path: Path) -> None:
-    """Exercise invalid JSON hooks, non-run_command passthrough, and sanitizer error."""
+    """Exercise invalid JSON hooks (fail closed), non-run_command passthrough, and sanitizer error."""
     out = io.StringIO()
     with patch("sys.stdin", io.StringIO("not json")), patch("sys.stdout", out):
         cli.handle_pre_tool_hook()
-    assert json.loads(out.getvalue()) == {"decision": "allow"}
+    assert json.loads(out.getvalue())["decision"] == "deny"
 
     out2 = io.StringIO()
     with (
@@ -310,3 +313,51 @@ def test_hooks_and_worktree_edge_cases(tmp_path: Path) -> None:
     assert link.is_symlink()
     plugin_sync._ensure_symlink(target, link)
     assert link.resolve() == target.resolve()
+
+
+def _agy_stub(tmp_path: Path, exit_code: int) -> Path:
+    stub = tmp_path / "agy-stub"
+    stub.write_text(f"#!/bin/sh\necho stub-output\nexit {exit_code}\n", encoding="utf-8")
+    stub.chmod(0o755)
+    return stub
+
+
+def test_agy_strict_cli_uses_agy_bin_env_and_reports_failures(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    repo_root = _make_valid_bundle(tmp_path)
+    monkeypatch.setattr(plugin_sync.shutil, "which", lambda _name: None)
+    monkeypatch.setenv("AGY_BIN", str(_agy_stub(tmp_path, 0)))
+    assert plugin_sync.validate_plugin_bundle(repo_root=repo_root, strict=True) == (True, [])
+    monkeypatch.setenv("AGY_BIN", str(_agy_stub(tmp_path, 3)))
+    ok, errors = plugin_sync.validate_plugin_bundle(repo_root=repo_root, strict=True)
+    assert not ok and len(errors) == 1 and "stub-output" in errors[0]
+
+
+def test_agy_strict_cli_timeout_fails_closed(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    repo_root = _make_valid_bundle(tmp_path)
+    monkeypatch.setenv("AGY_BIN", str(_agy_stub(tmp_path, 0)))
+
+    def boom(*_a: object, **_k: object) -> None:
+        raise plugin_sync.subprocess.TimeoutExpired(cmd="agy", timeout=15)
+
+    monkeypatch.setattr(plugin_sync.subprocess, "run", boom)
+    ok, errors = plugin_sync.validate_plugin_bundle(repo_root=repo_root, strict=True)
+    assert not ok and len(errors) == 1 and "could not run" in errors[0]
+
+
+def test_claude_manifest_checks(tmp_path: Path) -> None:
+    repo_root = _make_valid_bundle(tmp_path)
+    assert plugin_sync.validate_plugin_bundle(repo_root=repo_root, strict=False) == (True, [])
+    d = repo_root / ".claude-plugin"
+    d.mkdir()
+    (d / "plugin.json").write_text("{bad", encoding="utf-8")
+    ok, errs = plugin_sync.validate_plugin_bundle(repo_root=repo_root, strict=False)
+    assert not ok and any("Invalid .claude-plugin/plugin.json" in e for e in errs)
+    (d / "plugin.json").write_text(json.dumps({"name": "x", "version": "0"}), encoding="utf-8")
+    ok, errs = plugin_sync.validate_plugin_bundle(repo_root=repo_root, strict=False)
+    assert not ok and len(errs) == 3
+    (repo_root / "hooks").mkdir()
+    (repo_root / "hooks" / "hooks.json").write_text("{}", encoding="utf-8")
+    (d / "plugin.json").write_text(
+        json.dumps({"name": "antigravity-guard", "version": plugin_sync.__version__}), encoding="utf-8"
+    )
+    assert plugin_sync.validate_plugin_bundle(repo_root=repo_root, strict=False) == (True, [])

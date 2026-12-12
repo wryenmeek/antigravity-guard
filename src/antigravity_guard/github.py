@@ -136,6 +136,35 @@ def get_repo_owner_and_name(
     return _gh_repo_slug(trusted_cwd, timeout)
 
 
+def resolve_pr_number(
+    selector: str | None = None,
+    repo: str | None = None,
+    cwd: str | None = None,
+    timeout: int = DEFAULT_TIMEOUT_SEC,
+) -> int | None:
+    """Resolves the PR number `gh pr merge [<selector>]` would act on via `gh pr view`; None if unresolvable."""
+    cmd = ["gh", "pr", "view"]
+    if selector:
+        cmd.append(selector)
+    if repo:
+        cmd += ["--repo", repo]
+    cmd += ["--json", "number"]
+    kwargs: dict[str, Any] = {"timeout": timeout, "capture_output": True, "text": True, "check": False}
+    if cwd and os.path.isdir(cwd):
+        kwargs["cwd"] = cwd
+    try:
+        res = subprocess.run(cmd, **kwargs)
+    except Exception:
+        return None
+    if res.returncode != 0:
+        return None
+    with contextlib.suppress(json.JSONDecodeError, TypeError, ValueError):
+        number = json.loads(res.stdout).get("number")
+        if isinstance(number, int) and not isinstance(number, bool):
+            return number
+    return None
+
+
 def _decode_graphql_json(
     res: subprocess.CompletedProcess[str],
     pr_num: int,

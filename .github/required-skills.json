@@ -31,6 +31,11 @@
       "enforcement": "advisory"
     },
     {
+      "pattern": "{.claude-plugin/plugin.json,hooks/hooks.json}",
+      "required_skills": ["plugin"],
+      "enforcement": "advisory"
+    },
+    {
       "pattern": ".github/workflows/*.{yml,yaml}",
       "required_skills": ["local-action-verification"],
       "enforcement": "advisory"

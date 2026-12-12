@@ -12,11 +12,21 @@ import subprocess
 import sys
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple
+
+from antigravity_guard import claude_usage
 
 RECEIPT_START = "<!-- ANTIGRAVITY-TELEMETRY-RECEIPT-START"
 RECEIPT_END = "ANTIGRAVITY-TELEMETRY-RECEIPT-END -->"
 DEFAULT_TIMEOUT_SEC = 60
+
+
+class ClaudeSpend(NamedTuple):
+    """Estimated Claude Code session spend paired with the price source that produced it."""
+
+    estimates: list[dict[str, Any]]
+    price_source: str
+
 
 _METADATA_SQL = "SELECT idx, data FROM gen_metadata ORDER BY idx"
 _SESSION_ID_RE = re.compile(r"Antigravity-Session-ID:\s*([a-f0-9\-]{36})", re.IGNORECASE)
@@ -329,7 +339,7 @@ def _evaluate_receipt_coverage(
     cache_pct = receipt_data.get("cache_hit_pct", 0)
     msg = (
         f"[ANTIGRAVITY MERGE GUARD PASSED]\n"
-        f"All {len(all_committed_cids)} committed session IDs verified across {len(commits)} PR commits.\n"
+        f"All {len(all_committed_cids | ext_cids)} committed session IDs verified across {len(commits)} PR commits.\n"
         f"Billed Tokens: {billed:,} | Cache Hit: {cache_pct}%"
     )
     return True, msg, receipt_data, head_sha
@@ -426,15 +436,42 @@ def _build_external_attestation_section(external_sessions: list[dict[str, str]])
     )
 
 
+def _build_estimated_spend_section(estimates: list[dict[str, Any]], source: str) -> str:
+    """Renders the Claude Estimated Spend table. Never combined with Billed Tokens."""
+    if not estimates:
+        return ""
+    rows: list[str] = []
+    for e in estimates:
+        t = e["tokens"]
+        note = f" (unpriced: {', '.join(e['unpriced_models'])})" if e["unpriced_models"] else ""
+        rows.append(
+            f"| `{str(e['session_id'])[:8]}` | {', '.join(e['models']) or '-'} | {e['requests']} | "
+            f"{t['input']:,} | {t['write_5m'] + t['write_1h']:,} | {t['read']:,} | {t['output']:,} | "
+            f"${e['estimated_cost_usd']:.2f}{note} |"
+        )
+    total = sum(float(e["estimated_cost_usd"]) for e in estimates)
+    return (
+        "\n### Claude Estimated Spend\n\n"
+        f"_Estimate at standard rates from {source}. Not Billed Tokens; batch and fast mode are not modeled._\n\n"
+        "| Session | Models | Requests | Input | Cache Writes | Cache Reads | Output | Estimated USD |\n"
+        "| :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: |\n"
+        + "\n".join(rows)
+        + f"\n| **Total** | | | | | | | **${total:.2f}** |\n"
+    )
+
+
 def _build_telemetry_markdown(
     pr_num: int,
     repo_slug: str,
     covered_sessions: list[dict[str, Any]],
     totals: dict[str, Any],
     external_sessions: list[dict[str, str]] | None = None,
+    claude_spend: ClaudeSpend | None = None,
 ) -> str:
     """Renders deterministic markdown telemetry report and embedded JSON receipt without hardcoded data."""
     ext_list = external_sessions or []
+    estimates = claude_spend.estimates if claude_spend else []
+    price_source = claude_spend.price_source if claude_spend else ""
     covered_ids = sorted({str(s["cid"]).lower() for s in covered_sessions})
     external_ids = sorted({e["session_id"] for e in ext_list})
     receipt_obj = {
@@ -449,6 +486,14 @@ def _build_telemetry_markdown(
         "cache_hit_pct": round(float(totals["cache_pct"]), 1),
         "estimated_cost_usd": round(float(totals["cost"]), 2),
         "model": totals["model"],
+        **(
+            {
+                "claude_estimated_spend_usd": round(sum(float(e["estimated_cost_usd"]) for e in estimates), 2),
+                "claude_price_source": price_source,
+            }
+            if estimates
+            else {}
+        ),
         "verified_at": datetime.now(UTC).isoformat(),
     }
     receipt_block = f"{RECEIPT_START}\n{json.dumps(receipt_obj, indent=2)}\n{RECEIPT_END}"
@@ -462,7 +507,9 @@ def _build_telemetry_markdown(
             f"{s['thoughts']:,} | {s['candidates']:,} | **{s['billed_tokens_75']:,}** |"
         )
     rows_text = "\n".join(session_rows)
-    ext_section = _build_external_attestation_section(ext_list)
+    ext_section = _build_external_attestation_section(ext_list) + _build_estimated_spend_section(
+        estimates or [], price_source
+    )
     return (
         f"## Antigravity Session Token Caching & Billed Usage Report\n\n"
         f"Repository: `{repo_slug}` | PR: `#{pr_num}`\n\n"
@@ -500,6 +547,16 @@ def _resolve_repo_slug(repo: str | None, cwd: str | None, timeout: int) -> str:
     return os.getenv("GITHUB_REPOSITORY") or "unknown/repository"
 
 
+def _estimate_claude_sessions(external_sessions: list[dict[str, str]]) -> ClaudeSpend:
+    """Prices Claude Code sessions whose local transcripts are found; others stay attestation-only."""
+    sids = sorted({e["session_id"] for e in external_sessions if e["tool"] == "Claude Code"})
+    if not sids:
+        return ClaudeSpend([], "")
+    table, source = claude_usage.load_prices()
+    found = [est for sid in sids if (est := claude_usage.session_estimated_spend(sid, table)) is not None]
+    return ClaudeSpend(found, source)
+
+
 def generate_and_post_telemetry(
     pr_num: int,
     repo: str | None = None,
@@ -529,7 +586,15 @@ def generate_and_post_telemetry(
 
     repo_slug = _resolve_repo_slug(repo, cwd, timeout)
     totals = _aggregate_session_totals(covered_sessions)
-    md = _build_telemetry_markdown(pr_num, repo_slug, covered_sessions, totals, external_sessions=external_sessions)
+    claude_spend = _estimate_claude_sessions(external_sessions)
+    md = _build_telemetry_markdown(
+        pr_num,
+        repo_slug,
+        covered_sessions,
+        totals,
+        external_sessions=external_sessions,
+        claude_spend=claude_spend,
+    )
 
     comment_cmd = ["gh", "pr", "comment", str(pr_num), "--body", md]
     if repo:

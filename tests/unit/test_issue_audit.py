@@ -369,6 +369,20 @@ def test_in_process_issue_audit_findings_ast_and_stop_hook(
     )
     assert stop_res.get("decision") == "continue"
 
+    # Claude Code payload shape: session_id/stop_hook_active, replies decision=block, honors the loop guard
+    claude_stop = issue_audit.handle_stop_hook(
+        json.dumps({"session_id": PARENT_UUID, "cwd": str(repo), "hook_event_name": "Stop", "stop_hook_active": False})
+    )
+    assert claude_stop.get("decision") == "block"
+    assert (
+        issue_audit.handle_stop_hook(
+            json.dumps(
+                {"session_id": PARENT_UUID, "cwd": str(repo), "hook_event_name": "Stop", "stop_hook_active": True}
+            )
+        )
+        == {}
+    )
+
     # 5. Additional in-process edge branches (merge check + missing artifacts/ledgers + bootstrap)
     from antigravity_guard import hooks as guard_hooks
 
@@ -569,3 +583,70 @@ def test_stop_hook_falls_back_to_head_when_no_default_branch_exists(tmp_path: Pa
         json.dumps({"conversationId": PARENT_UUID, "cwd": str(repo), "continuationActive": False})
     )
     assert stop_res.get("decision") == "continue"
+
+
+def test_claude_subagent_id_verified_against_parent_transcript(tmp_path):
+    from antigravity_guard import issue_audit
+
+    agent_id = "a1b2c3d4e5f607182"
+    parent = tmp_path / "sess.jsonl"
+    sub_dir = tmp_path / "sess" / "subagents"
+    sub_dir.mkdir(parents=True)
+
+    # No parent transcript, missing subagent log, then unreported agent: all rejected.
+    assert issue_audit._verify_subagent_transcript(agent_id, None)
+    parent.write_text("{}\n", encoding="utf-8")
+    assert issue_audit._verify_subagent_transcript(agent_id, parent)
+    (sub_dir / f"agent-{agent_id}.jsonl").write_text("{}\n", encoding="utf-8")
+    assert issue_audit._verify_subagent_transcript(agent_id, parent)
+
+    # Parent reports the agent in a toolUseResult: accepted.
+    parent.write_text(json.dumps({"toolUseResult": {"agentId": agent_id}}) + "\n", encoding="utf-8")
+    assert issue_audit._verify_subagent_transcript(agent_id, parent) == []
+    assert issue_audit._verify_subagent_transcript("not-an-id", parent)
+
+
+def test_claude_parent_reports_agent_streams_and_handles_oserror(tmp_path: Path) -> None:
+    from antigravity_guard import issue_audit
+
+    agent_id = "a1b2c3d4e5f6a7b8c"
+    assert issue_audit._claude_parent_reports_agent(tmp_path, agent_id) is False  # directory -> OSError
+    assert issue_audit._claude_parent_reports_agent(tmp_path / "missing.jsonl", agent_id) is False
+
+    parent = tmp_path / "parent.jsonl"
+    line = json.dumps({"toolUseResult": {"agentId": agent_id}, "note": "a b"}, ensure_ascii=False)
+    parent.write_text(line + "\n", encoding="utf-8")
+    assert issue_audit._claude_parent_reports_agent(parent, agent_id) is True
+
+
+@pytest.mark.parametrize("label", ["Antigravity", "Claude", "External"])
+def test_session_commit_files_matches_every_session_trailer_label(tmp_path: Path, label: str) -> None:
+    from antigravity_guard import issue_audit
+
+    env = _clean_git_env()
+    env.update({"GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@example.com"})
+    env.update({"GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@example.com"})
+
+    def git(*args: str) -> None:
+        subprocess.run(["git", "-C", str(tmp_path), *args], check=True, capture_output=True, env=env, timeout=15)
+
+    git("init", "-q")
+    (tmp_path / "mod.py").write_text("x = 1\n", encoding="utf-8")
+    git("add", "mod.py")
+    git("commit", "-q", "-m", f"feat: add mod\n\n{label}-Session-ID: sess-1234")
+
+    assert issue_audit._session_commit_files(tmp_path, "sess-1234") == ["mod.py"]
+    assert issue_audit._session_commit_files(tmp_path, "other-9999") == []
+
+
+def test_stop_hook_claude_detection_uses_shared_predicate(tmp_path: Path) -> None:
+    """A payload with only `session_id` is not Claude-shaped, so it takes the Antigravity (continue) path."""
+    from antigravity_guard import issue_audit
+    from antigravity_guard.skill_receipts import _is_claude_payload
+
+    stop_payload = {"hook_event_name": "Stop", "session_id": "sess-1234", "cwd": str(tmp_path)}
+    assert _is_claude_payload(stop_payload)
+    assert not _is_claude_payload({"session_id": "sess-1234", "cwd": str(tmp_path)})
+    assert not _is_claude_payload({"toolCall": {}, "session_id": "sess-1234"})
+    # No commits for the session: both shapes return the no-op reply.
+    assert issue_audit.handle_stop_hook(json.dumps(stop_payload)) == {}

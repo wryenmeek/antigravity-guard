@@ -43,7 +43,7 @@ jobs:
         run: uv run --locked actionlint
 
       - name: Validate plugin bundle metadata
-        run: uv run --locked antigravity-guard validate-plugin --strict
+        run: uv run --locked antigravity-guard validate-plugin --strict --skip-agy
 
   test-matrix:
     name: Tests & Coverage (Python ${{ matrix.python-version }})
@@ -92,7 +92,7 @@ jobs:
           /tmp/smoke-venv/bin/pip install --no-cache-dir dist/*.whl
           /tmp/smoke-venv/bin/antigravity-guard version
           /tmp/smoke-venv/bin/antigravity-telemetry version
-          /tmp/smoke-venv/bin/antigravity-guard validate-plugin --repo-root . --strict
+          /tmp/smoke-venv/bin/antigravity-guard validate-plugin --repo-root . --strict --skip-agy
 
   ci-gate:
     name: CI Gate

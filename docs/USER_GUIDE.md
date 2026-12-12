@@ -10,7 +10,7 @@ Instead of trusting an agent's summary that *"tests passed and everything was re
 
 When AI agents work autonomously across branches, worktrees, and pull requests, five things commonly go wrong:
 
-1. **Agents skip checks when under pressure** — running `git commit --no-verify`, pushing directly to `main`, or merging from inside a temporary `.worktrees/` directory.
+1. **Agents skip checks when under pressure** — running `git commit --no-verify`, pushing directly to `main`, or merging from inside a temporary linked worktree.
 2. **Reviews are claimed, not performed** — an agent says it followed your coding or security checklist, with no way to verify it actually read and applied those instructions after its last edit.
 3. **Token spend is invisible** — you don't know how many tokens a PR consumed, whether prompt caching actually worked, or which AI sessions authored which commits.
 4. **Issues are half-baked before coding starts** — agents pick up `ready-for-agent` issues that secretly require human approvals, have circular blockers, or omit documentation/testing criteria.
@@ -52,7 +52,7 @@ When a PR or commit closes an issue (`Closes #N`), Antigravity Guard checks `.in
 Even in repositories with **no** extra configuration files, installing the Antigravity Guard plugin gives you immediate protection:
 - Blocks `git commit --no-verify` (`-n`).
 - Blocks direct `git push` to `main` or `master`.
-- Blocks `git merge` / `gh pr merge` from inside `.worktrees/` (while still allowing `git merge --abort`).
+- Blocks `git merge` / `gh pr merge` from inside any linked git worktree (while still allowing `git merge --abort`).
 - Cleans up clean, stale merged local branches and unlocked worktrees in one command (`antigravity-guard prune`), while skipping the main and invoking worktrees' checked-out branches, dirty/staged/untracked checkouts, locked worktrees, and worktrees with unreadable status.
 
 ---
@@ -63,7 +63,7 @@ You don't have to turn everything on at once:
 
 | Level | Setup | What You Get Immediately |
 | :--- | :--- | :--- |
-| **1. Baseline Safety** | Install CLI + `sync-plugin` + GitHub Action | Commit session receipts, `--no-verify` / `main` / `.worktrees/` protection, and PR token spend + provenance gates. |
+| **1. Baseline Safety** | Install CLI + `sync-plugin` + GitHub Action | Commit session receipts, `--no-verify` / `main` / linked-worktree merge protection, and PR token spend + provenance gates. |
 | **2. Observe Without Blocking** | Run `discover-skills --link-missing` and `init-skills --auto` | See which skills are used across your codebase (`audit-skills`), without blocking commits (`"enforcement": "advisory"`). |
 | **3. Full Governance** | Promote proven rules to `"gate"`, enable `verify-skill-receipts` & `verify-issue-audits`, run `lint-issue --all-ready --strict` | Full enforcement: ready issues, fresh skill reviews, verified issue closures, and clean PR merges. |
 
@@ -87,12 +87,12 @@ Antigravity Guard is designed to work out of the box with minimal setup, but it 
 
 ### 3. Repository & Git Workflow Conventions
 - **Protected branches:** Direct pushes to `main` and `master` are blocked by `PreToolUse`.
-- **Worktrees:** Agent worktrees are expected under `.worktrees/`; `git merge` and `gh pr merge` are blocked from inside `.worktrees/` (except `git merge --abort`).
+- **Worktrees:** `git merge` and `gh pr merge` are blocked from inside any linked git worktree (`.worktrees/`, `.claude/worktrees/`, …), except `git merge --abort`.
 - **Commit trailers:** Commits are expected to carry `Antigravity-Session-ID: <uuid>` (or `Claude-Session-ID:` / `External-Session-ID:` for external tools), plus `validated-by:` footers when skills were reviewed.
 - **Issue closure & triage conventions:** `Closes|Fixes|Resolves #<N>` triggers `.infigraph/reviews/issue_<N>_audit.json` validation. `lint-issue` and `AGENTS.md` are designed to pair with Matt Pocock's triage & engineering skills (configured per-repo via `/setup-matt-pocock-skills`): they assume the default triage label vocabulary (`ready-for-agent`, `ready-for-human`), GitHub Issues via `gh`, single-context domain docs (`GLOSSARY.md`, `docs/adr/`), and `## Blocked by`, `## Acceptance Criteria`, and `### Skill Review Criteria` headings. Note that `lint-issue` currently checks the default `ready-for-agent` / `ready-for-human` label strings directly rather than reading custom label mappings from `docs/agents/triage-labels.md`, and `/setup-matt-pocock-skills` itself is optional if your repo already uses those default labels.
 
 ### 4. Always-On vs. Opt-In Boundaries
-- **Always-on (with plugin/action):** `--no-verify` block, `main`/`master` push block, `.worktrees/` merge block, session ID trailers, and PR telemetry.
+- **Always-on (with plugin/action):** `--no-verify` block, `main`/`master` push block, linked-worktree merge block, session ID trailers, and PR telemetry.
 - **Opt-in per repository:**
   - `verify-skills` & `audit-skills` activate only when `.github/required-skills.json` exists.
   - `lint-issue` activates only when `.github/required-skills.json` or `.infigraph/` exists.

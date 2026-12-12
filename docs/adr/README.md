@@ -12,3 +12,4 @@ Consult these records before altering runtime dependencies, telemetry reporting,
 | [0006](0006-backwards-compatible-aliases-and-floating-tags.md) | Backwards-compatible aliases and floating Action tags | Changing `antigravity_telemetry`, CLI entrypoints, or `release.yml` |
 | [0007](0007-issue-telemetry-receipts.md) | Issue Telemetry Receipts for definition and refinement spend *(proposed)* | Changing `post --issue`, `issue_refinement_skills`, or issue-touch telemetry hooks |
 | [0009](0009-stdlib-ast-architecture-ratchets.md) | Stdlib AST architecture ratchets and single-owner internal seams *(proposed)* | Adding `git` subprocesses, transcript parsers, or private-helper test ratchets |
+| [0010](0010-claude-code-second-harness-with-scraped-list-prices.md) | Claude Code as a second Harness with scraped list prices *(proposed)* | Changing Claude hook payload handling, Estimated Spend, price fetching, or `.claude-plugin/` |

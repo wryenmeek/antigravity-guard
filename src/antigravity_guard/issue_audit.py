@@ -13,9 +13,17 @@ import sys
 from pathlib import Path
 from typing import Any
 
-from antigravity_guard.skill_receipts import _clean_env, _git_files, _resolve_repo_root
+from antigravity_guard.skill_receipts import (
+    SESSION_ID_SAFE_RE,
+    SESSION_TRAILER_ALTERNATION,
+    _clean_env,
+    _git_files,
+    _is_claude_payload,
+    _resolve_repo_root,
+)
 
 _UUID4_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$")
+_CLAUDE_AGENT_ID_RE = re.compile(r"^[0-9a-f]{17}$")
 _CLOSE_ISSUE_RE = re.compile(r"(?i)\b(?:closes|fixes|resolves)\s+#(\d+)\b")
 _BOOTSTRAP_PREFIXES = ("tests/", ".infigraph/", "docs/", "references/")
 _BOOTSTRAP_FILES = frozenset(
@@ -76,11 +84,51 @@ def _parent_has_subagent_invocation(parent_log: Path, subagent_uuid: str) -> boo
     return False
 
 
+def _is_valid_subagent_id(subagent_id: Any) -> bool:
+    """A UUIDv4 (Antigravity conversation) or a 17-hex Claude Code agent ID."""
+    if not isinstance(subagent_id, str):
+        return False
+    clean = subagent_id.strip().lower()
+    return bool(_UUID4_RE.match(clean) or _CLAUDE_AGENT_ID_RE.match(clean))
+
+
+def _claude_parent_reports_agent(parent_log: Path, agent_id: str) -> bool:
+    """Confirms a non-error tool-result line in the parent Claude transcript carries `toolUseResult.agentId`."""
+    try:
+        with parent_log.open(encoding="utf-8", errors="ignore") as fh:
+            for raw_line in fh:
+                if agent_id not in raw_line.lower():
+                    continue
+                with contextlib.suppress(json.JSONDecodeError):
+                    entry = json.loads(raw_line)
+                    result = entry.get("toolUseResult") if isinstance(entry, dict) else None
+                    if isinstance(result, dict) and str(result.get("agentId", "")).lower() == agent_id:
+                        return True
+    except OSError:
+        return False
+    return False
+
+
+def _verify_claude_subagent(agent_id: str, parent_transcript: Path | None) -> list[str]:
+    """Validates a Claude agent ID: `<session>/subagents/agent-<id>.jsonl` exists and the parent reports it."""
+    if parent_transcript is None:
+        return [f"Cannot verify Claude subagent {agent_id}: no parent transcript path was provided"]
+    sub_dir = (parent_transcript.parent / parent_transcript.stem / "subagents").resolve()
+    sub_log = (sub_dir / f"agent-{agent_id}.jsonl").resolve()
+    if not sub_log.is_relative_to(sub_dir) or not sub_log.is_file():
+        return [f"Missing Claude subagent transcript log for {agent_id} at {sub_log}"]
+    if not _claude_parent_reports_agent(parent_transcript, agent_id):
+        return [f"Subagent {agent_id} was not reported by active parent transcript {parent_transcript}"]
+    return []
+
+
 def _verify_subagent_transcript(subagent_id: Any, parent_transcript: Path | None) -> list[str]:
-    """Validates strict UUIDv4 subagent ID, local transcript file, and parent invocation link (S2)."""
-    if not isinstance(subagent_id, str) or not _UUID4_RE.match(subagent_id.strip().lower()):
-        return [f"Invalid or non-UUIDv4 subagent_conversation_id: {subagent_id!r}"]
-    clean_id = subagent_id.strip().lower()
+    """Validates the subagent ID shape, its local transcript file, and the parent invocation link (S2)."""
+    if not _is_valid_subagent_id(subagent_id):
+        return [f"Invalid subagent_conversation_id (need UUIDv4 or 17-hex Claude agent ID): {subagent_id!r}"]
+    clean_id = str(subagent_id).strip().lower()
+    if _CLAUDE_AGENT_ID_RE.match(clean_id):
+        return _verify_claude_subagent(clean_id, parent_transcript)
     brain_root = Path(os.path.expanduser("~/.gemini/antigravity/brain")).resolve()
     sub_log = (brain_root / clean_id / ".system_generated" / "logs" / "transcript.jsonl").resolve()
     if not sub_log.is_relative_to(brain_root) or not sub_log.is_file():
@@ -190,8 +238,8 @@ def _validate_subagent_field(
 ) -> list[str]:
     if verify_transcripts:
         return _verify_subagent_transcript(sub_id, parent_transcript)
-    if not isinstance(sub_id, str) or not _UUID4_RE.match(sub_id.strip().lower()):
-        return [f"{ledger_name} has invalid UUIDv4 subagent_conversation_id: {sub_id!r}"]
+    if not _is_valid_subagent_id(sub_id):
+        return [f"{ledger_name} has invalid subagent_conversation_id (UUIDv4 or 17-hex agent ID): {sub_id!r}"]
     return []
 
 
@@ -374,8 +422,8 @@ def verify_issue_audits(
 
 
 def _session_commit_files(repo_root: Path, conv_id: str) -> list[str]:
-    """Lists non-bootstrap files touched in recent commits carrying `Antigravity-Session-ID: <conv_id>`."""
-    if not conv_id:
+    """Lists non-bootstrap files touched in recent commits carrying an Antigravity/Claude/External session trailer."""
+    if not conv_id or not SESSION_ID_SAFE_RE.fullmatch(conv_id):
         return []
     merge_base = _find_default_merge_base(repo_root)
     commit_range = f"{merge_base}..HEAD" if merge_base and merge_base != "HEAD" else "HEAD"
@@ -387,7 +435,8 @@ def _session_commit_files(repo_root: Path, conv_id: str) -> list[str]:
             "log",
             "-n",
             "20",
-            f"--grep=Antigravity-Session-ID: {conv_id}",
+            "--extended-regexp",
+            f"--grep=({SESSION_TRAILER_ALTERNATION})-Session-ID: {conv_id}",
             "--name-only",
             "--format=",
             commit_range,
@@ -404,16 +453,21 @@ def _session_commit_files(repo_root: Path, conv_id: str) -> list[str]:
 
 
 def handle_stop_hook(stdin_text: str | None = None) -> dict[str, Any]:
-    """Antigravity Stop hook reminding once if session commits leave SEEDED_OPEN/failing audits."""
+    """Stop hook reminding once if session commits leave SEEDED_OPEN/failing audits.
+
+    Accepts Antigravity payloads (`conversationId`, `continuationActive`, `transcriptPath`, replies `continue`) and
+    Claude Code payloads (`session_id`, `stop_hook_active`, `transcript_path`, replies `block`).
+    """
     raw = stdin_text if stdin_text is not None else sys.stdin.read()
     try:
         payload = json.loads(raw)
     except json.JSONDecodeError:
         return {}
-    if not isinstance(payload, dict) or payload.get("continuationActive"):
+    if not isinstance(payload, dict) or payload.get("continuationActive") or payload.get("stop_hook_active"):
         return {}
 
-    conv_id = str(payload.get("conversationId") or "").strip()
+    is_claude = _is_claude_payload(payload)
+    conv_id = str(payload.get("conversationId") or payload.get("session_id") or "").strip()
     raw_cwd = payload.get("cwd") or (payload.get("workspacePaths") or [None])[0]
     if not raw_cwd:
         return {}
@@ -425,7 +479,7 @@ def handle_stop_hook(stdin_text: str | None = None) -> dict[str, Any]:
     ledgers = sorted((repo_root / ".infigraph" / "reviews").glob("issue_*_audit.json"))
     if not ledgers:
         return {}
-    transcript = payload.get("transcriptPath")
+    transcript = payload.get("transcriptPath") or payload.get("transcript_path")
     passed, detail = verify_issue_audits(
         repo_root,
         mode="strict",
@@ -435,6 +489,6 @@ def handle_stop_hook(stdin_text: str | None = None) -> dict[str, Any]:
     if passed:
         return {}
     return {
-        "decision": "continue",
+        "decision": "block" if is_claude else "continue",
         "reason": f"[ANTIGRAVITY STOP GUARD]\nSession {conv_id} made production commits while issue audits remain incomplete:\n{detail}",
     }

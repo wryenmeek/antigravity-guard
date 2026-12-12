@@ -135,3 +135,12 @@ def git_worktree_env(tmp_path: Path) -> GitWorktreeFixture:
         worktree_dir=wt_dir,
         branch_name=branch_name,
     )
+
+
+@pytest.fixture(autouse=True)
+def _no_live_pricing(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Keeps tests off the network and out of the user's real price cache."""
+    from antigravity_guard import claude_usage
+
+    monkeypatch.setenv("ANTIGRAVITY_GUARD_CACHE_DIR", str(tmp_path / "price-cache"))
+    monkeypatch.setattr(claude_usage, "_fetch_pricing_markdown", lambda: None)

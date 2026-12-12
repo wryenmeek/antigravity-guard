@@ -14,6 +14,11 @@ from typing import Any
 from antigravity_guard.git_worktree import resolve_git_context, resolve_trusted_cwd
 from antigravity_guard.issue_audit import handle_stop_hook, verify_issue_audits
 from antigravity_guard.skill_receipts import (
+    CLAUDE_SHELL_TOOLS,
+    SESSION_ID_SAFE_RE,
+    SESSION_TRAILER_ALTERNATION,
+    SessionTrailerLabel,
+    _is_claude_payload,
     _resolve_repo_root,
     capture_post_tool_skill_receipt,
     collect_pending_footers,
@@ -23,7 +28,23 @@ from antigravity_guard.skill_receipts import (
 _NO_VERIFY_RE = re.compile(r"(?:^|\s)(?:--no-verify|-n)(?:\s|$)")
 _DASH_F_RE = re.compile(r"(?:^|\s)-F\s+(?:\"([^\"]+)\"|'([^']+)'|([^\s]+))")
 _REPO_FLAG_RE = re.compile(r"(?:-R|--repo)\s+([^\s]+)")
-_SHELL_OPS = frozenset({";", "&", "&&", "|", "||"})
+_SHELL_OPS = frozenset({";", "&", "&&", "|", "||", "(", ")"})
+_ENV_ASSIGN_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*=")
+_SHELL_NAMES = frozenset({"bash", "sh", "zsh", "dash", "ksh"})
+# Command wrappers that run their trailing command; value = flags that consume the next token.
+_WRAPPER_ARG_FLAGS: dict[str, frozenset[str]] = {
+    "sudo": frozenset({"-u", "-g", "-h", "-p", "-C", "-D", "-R", "-T", "-U"}),
+    "env": frozenset({"-u", "-C", "-S"}),
+    "nice": frozenset({"-n"}),
+    "command": frozenset(),
+    "builtin": frozenset(),
+    "nohup": frozenset(),
+    "time": frozenset(),
+    "exec": frozenset({"-a"}),
+}
+_MAX_UNWRAP_DEPTH = 4
+_GH_ARG_FLAGS = frozenset({"-R", "--repo", "--hostname"})
+_PROTECTED_BRANCHES = frozenset({"main", "master"})
 _GIT_ARG_FLAGS = frozenset({"-C", "-c", "--git-dir", "--work-tree", "--namespace", "--super-prefix"})
 _MERGE_ABORT_FLAGS = frozenset({"--abort", "--continue", "--quit"})
 _ADD_WILDCARD_ARGS = frozenset({"-A", "--all", "-u", "--update", ".", ".."})
@@ -33,19 +54,19 @@ def _cli_mod() -> Any:
     return importlib.import_module("antigravity_guard.cli")
 
 
-def _split_shell_segments(cmd_line: str) -> list[list[str]]:
-    """Splits a shell command string into unquoted command-segment token lists."""
+def _lex_segments(cmd_line: str) -> list[list[str]]:
+    """Splits a shell command string into raw command-segment token lists."""
     try:
-        lexer = shlex.shlex(cmd_line, posix=True, punctuation_chars=";&|")
+        lexer = shlex.shlex(cmd_line, posix=True, punctuation_chars=";&|()")
         lexer.whitespace_split = True
         tokens = list(lexer)
     except ValueError:
-        return [seg.split() for seg in re.split(r"\s*(?:&&|\|\||[;&|])\s*", cmd_line) if seg.strip()]
+        return [seg.split() for seg in re.split(r"\s*(?:&&|\|\||[;&|()])\s*", cmd_line) if seg.strip()]
 
     segments: list[list[str]] = []
     current: list[str] = []
     for tok in tokens:
-        if tok in _SHELL_OPS:
+        if tok in _SHELL_OPS or set(tok) <= set(";&|()"):
             if current:
                 segments.append(current)
                 current = []
@@ -54,6 +75,51 @@ def _split_shell_segments(cmd_line: str) -> list[list[str]]:
     if current:
         segments.append(current)
     return segments
+
+
+def _strip_command_prefix(tokens: list[str]) -> list[str]:
+    """Drops leading `VAR=value` assignments and wrapper commands (`sudo`, `env`, ...) from a segment."""
+    idx = 0
+    while idx < len(tokens):
+        tok = tokens[idx].strip("`")
+        if _ENV_ASSIGN_RE.match(tok):
+            idx += 1
+            continue
+        arg_flags = _WRAPPER_ARG_FLAGS.get(Path(tok).name)
+        if arg_flags is None:
+            break
+        idx += 1
+        while idx < len(tokens) and tokens[idx].startswith("-"):
+            idx += 2 if tokens[idx] in arg_flags else 1
+    return [t.strip("`") for t in tokens[idx:]]
+
+
+def _shell_c_script(tokens: list[str]) -> str | None:
+    """Returns the script string of `bash -c '<script>'` style invocations, if `tokens` is one."""
+    if not tokens or Path(tokens[0]).name not in _SHELL_NAMES:
+        return None
+    for idx in range(1, len(tokens) - 1):
+        tok = tokens[idx]
+        if tok.startswith("-") and not tok.startswith("--") and "c" in tok[1:]:
+            return tokens[idx + 1]
+    return None
+
+
+def _split_shell_segments(cmd_line: str, _depth: int = 0) -> list[list[str]]:
+    """Splits a command string into effective command segments.
+
+    Env-assignment prefixes and wrappers are stripped, and `sh -c '...'` scripts are expanded in place,
+    so the git/gh gates see the command that would actually run.
+    """
+    out: list[list[str]] = []
+    for raw in _lex_segments(cmd_line):
+        seg = _strip_command_prefix(raw)
+        script = _shell_c_script(seg)
+        if script is not None and _depth < _MAX_UNWRAP_DEPTH:
+            out.extend(_split_shell_segments(script, _depth + 1))
+        elif seg:
+            out.append(seg)
+    return out
 
 
 def _git_subcommand(tokens: list[str]) -> tuple[str, list[str]] | None:
@@ -68,6 +134,12 @@ def _git_subcommand(tokens: list[str]) -> tuple[str, list[str]] | None:
     return tokens[idx], tokens[idx + 1 :]
 
 
+def _refspec_targets_protected(token: str) -> bool:
+    """True if a push refspec (`main`, `+main`, `HEAD:main`, `refs/heads/main`) updates main/master."""
+    dst = token.lstrip("+").rsplit(":", 1)[-1]
+    return dst.removeprefix("refs/heads/") in _PROTECTED_BRANCHES
+
+
 def _is_push_segment_to_main(tokens: list[str], current_branch: str) -> bool:
     """Checks a single command segment to see if it pushes directly to main/master."""
     sub = _git_subcommand(tokens)
@@ -76,12 +148,14 @@ def _is_push_segment_to_main(tokens: list[str], current_branch: str) -> bool:
     args = sub[1]
     if any(t == "--tags" or t.startswith("refs/tags/") for t in args):
         return False
-    if "--delete" in args or "-d" in args:
-        return any(t in {"main", "master"} or t.endswith(":main") or t.endswith(":master") for t in args)
     pos_args = [t for t in args if not t.startswith("-")]
-    if any(t in {"main", "master"} or t.endswith(":main") or t.endswith(":master") for t in pos_args):
+    if any(_refspec_targets_protected(t) for t in pos_args):
         return True
-    return (not pos_args or pos_args == ["origin"]) and current_branch in {"main", "master"}
+    if "--delete" in args or "-d" in args:
+        return False
+    refspecs = pos_args[1:]
+    implicit = not refspecs or refspecs == ["HEAD"]
+    return implicit and current_branch in _PROTECTED_BRANCHES
 
 
 def is_direct_push_to_main(cmd_line: str, current_branch: str = "") -> bool:
@@ -113,10 +187,23 @@ def _has_push_segment(segments: list[list[str]]) -> bool:
     return any((_git_subcommand(seg) or ("", []))[0] == "push" for seg in segments)
 
 
+def _gh_subcommand(tokens: list[str]) -> tuple[str, str, list[str]] | None:
+    """Returns `(group, action, remaining_args)` for a `gh <group> <action>` call, skipping global flags."""
+    if not tokens or Path(tokens[0]).name != "gh":
+        return None
+    idx = 1
+    while idx < len(tokens) and tokens[idx].startswith("-"):
+        idx += 1 if "=" in tokens[idx] or tokens[idx] not in _GH_ARG_FLAGS else 2
+    if idx + 1 >= len(tokens):
+        return None
+    return tokens[idx], tokens[idx + 1], tokens[idx + 2 :]
+
+
 def _find_merge_segment(segments: list[list[str]]) -> list[str] | None:
     """Returns the first `gh pr merge` or non-abort `git merge` segment."""
     for seg in segments:
-        if len(seg) >= 3 and Path(seg[0]).name == "gh" and seg[1:3] == ["pr", "merge"]:
+        gh = _gh_subcommand(seg)
+        if gh and gh[:2] == ("pr", "merge"):
             return seg
         sub = _git_subcommand(seg)
         if sub and sub[0] == "merge" and not any(f in _MERGE_ABORT_FLAGS for f in sub[1]):
@@ -253,11 +340,12 @@ def _collect_commit_trailers(
     conv_id: str,
     trusted_cwd: str | None,
     transcript_path: str | Path | None = None,
+    trailer_label: SessionTrailerLabel = "Antigravity",
 ) -> list[str]:
     """Assembles session ID and fresh validated-by footers not already present in cmd_line."""
     trailers: list[str] = []
-    if conv_id and "Antigravity-Session-ID" not in cmd_line:
-        trailers.append(f"Antigravity-Session-ID: {conv_id}")
+    if conv_id and SESSION_ID_SAFE_RE.fullmatch(conv_id) and f"{trailer_label}-Session-ID" not in cmd_line:
+        trailers.append(f"{trailer_label}-Session-ID: {conv_id}")
     if trusted_cwd:
         repo_root = _resolve_repo_root(trusted_cwd)
         for footer in collect_pending_footers(
@@ -293,6 +381,45 @@ def _rewrite_dash_f_commit(
     return {"decision": "allow", "overwrite": {"CommandLine": cmd_line}}
 
 
+def _top_level_piece_spans(cmd_line: str) -> list[tuple[int, int]]:
+    """Returns `(start, end)` spans of `cmd_line` split at unquoted `; & | ( )` and newlines."""
+    spans: list[tuple[int, int]] = []
+    start, quote, idx = 0, "", 0
+    while idx < len(cmd_line):
+        ch = cmd_line[idx]
+        if quote:
+            if ch == "\\" and quote == '"':
+                idx += 1
+            elif ch == quote:
+                quote = ""
+        elif ch == "\\":
+            idx += 1
+        elif ch in "'\"":
+            quote = ch
+        elif ch in ";&|()\n":
+            spans.append((start, idx))
+            start = idx + 1
+        idx += 1
+    spans.append((start, len(cmd_line)))
+    return spans
+
+
+def _insert_into_commit_segment(cmd_line: str, addition: str) -> str | None:
+    """Inserts `addition` at the end of the first plain top-level `git commit` segment.
+
+    Returns None when no such segment exists (for example the commit sits inside `bash -c`), so the caller
+    leaves the command untouched rather than appending arguments to an unrelated segment.
+    """
+    for start, end in _top_level_piece_spans(cmd_line):
+        piece = cmd_line[start:end]
+        sub = _git_subcommand(_strip_command_prefix(_lex_segments(piece)[0])) if piece.strip() else None
+        if sub and sub[0] == "commit":
+            tail = len(piece) - len(piece.rstrip())
+            cut = end - tail
+            return cmd_line[:cut] + addition + cmd_line[cut:]
+    return None
+
+
 def _handle_commit_hook(
     cmd_line: str,
     conv_id: str,
@@ -322,6 +449,7 @@ def _handle_commit_hook(
         conv_id,
         trusted_cwd,
         transcript_path=transcript_path,
+        trailer_label="Claude" if payload.get(_CLAUDE_MARK) else "Antigravity",
     )
     if not trailers:
         return None
@@ -330,10 +458,13 @@ def _handle_commit_hook(
     if raw_path:
         return _rewrite_dash_f_commit(cmd_line, raw_path, trusted_cwd, trailers)
 
-    mutated = cmd_line
+    addition = ""
     for trailer in trailers:
-        quoted = f'"{trailer}"' if trailer.startswith("Antigravity-Session-ID:") else shlex.quote(trailer)
-        mutated += f" -m {quoted}"
+        quoted = f'"{trailer}"' if _SESSION_TRAILER_HEAD_RE.match(trailer) else shlex.quote(trailer)
+        addition += f" -m {quoted}"
+    mutated = _insert_into_commit_segment(cmd_line, addition)
+    if mutated is None:
+        return None
     return {"decision": "allow", "overwrite": {"CommandLine": mutated}}
 
 
@@ -390,46 +521,49 @@ def _check_merge_issue_audits(repo_root: str | None, payload: dict[str, Any]) ->
     return {"decision": "deny", "reason": f"[ANTIGRAVITY ISSUE MERGE GUARD BLOCKED]\n{msg}"}
 
 
-def _extract_gh_merge_pr_num(merge_seg: list[str]) -> int | None:
-    """Extracts PR number from a `gh pr merge <N>` command segment."""
-    if (
-        len(merge_seg) >= 4
-        and Path(merge_seg[0]).name == "gh"
-        and merge_seg[1:3] == ["pr", "merge"]
-        and merge_seg[3].isdigit()
-    ):
-        return int(merge_seg[3])
+_GH_MERGE_VALUE_FLAGS = frozenset(
+    {"-t", "-b", "-F", "--subject", "--body", "--body-file", "--match-head-commit", "--author-email"}
+)
+_PR_URL_RE = re.compile(r"/pull/(\d+)(?:[/?#]|$)")
+
+
+def _gh_merge_target(merge_seg: list[str]) -> str | None:
+    """Returns the PR selector (number, URL or branch) of a `gh [flags] pr merge [<sel>]` segment, if any."""
+    gh = _gh_subcommand(merge_seg)
+    if not gh or gh[:2] != ("pr", "merge"):
+        return None
+    args = gh[2]
+    idx = 0
+    while idx < len(args):
+        if args[idx].startswith("-"):
+            idx += 2 if args[idx] in _GH_ARG_FLAGS | _GH_MERGE_VALUE_FLAGS else 1
+        else:
+            return args[idx]
     return None
 
 
-def _handle_merge_hook(
-    cmd_line: str,
-    raw_cwd: str | None,
-    payload: dict[str, Any],
-    merge_seg: list[str] | None = None,
-) -> dict[str, Any] | None:
-    """Enforces worktree safety, issue audit completion, and PR telemetry before merging."""
-    repo_root, is_worktree, _ = resolve_git_context(raw_cwd)
-    if is_worktree:
-        return {
-            "decision": "deny",
-            "reason": (
-                f"[ANTIGRAVITY WORKTREE GUARD BLOCKED]\n"
-                f"Active working directory is inside a git worktree: {raw_cwd}\n"
-                f"Executing merges from inside a mounted worktree causes git deletion locks and checkout conflicts.\n\n"
-                f"Action Required: Switch working directory to primary repository root ({repo_root}) "
-                f"and detach/remove the worktree before executing merge."
-            ),
-        }
-
-    audit_denial = _check_merge_issue_audits(repo_root, payload)
-    if audit_denial is not None:
-        return audit_denial
-
-    pr_num = _extract_gh_merge_pr_num(merge_seg or [])
-    if pr_num is None:
+def _extract_gh_merge_pr_num(merge_seg: list[str]) -> int | None:
+    """Extracts the PR number from a `gh [flags] pr merge <N|URL>` command segment."""
+    target = _gh_merge_target(merge_seg)
+    if target is None:
         return None
-    repo_slug = _discover_repo_slug_for_merge(cmd_line, raw_cwd, repo_root)
+    if target.isdigit():
+        return int(target)
+    url = _PR_URL_RE.search(target)
+    return int(url.group(1)) if url else None
+
+
+def _resolve_gh_merge_pr_num(merge_seg: list[str], raw_cwd: str | None, repo_slug: str | None) -> int | None:
+    """Resolves the PR a `gh pr merge` call will act on, asking `gh pr view` for branch or bare selectors."""
+    explicit = _extract_gh_merge_pr_num(merge_seg)
+    if explicit is not None:
+        return explicit
+    trusted = resolve_trusted_cwd(raw_cwd) if raw_cwd else None
+    return _cli_mod().resolve_pr_number(_gh_merge_target(merge_seg), repo=repo_slug, cwd=trusted)
+
+
+def _telemetry_denial(pr_num: int, repo_slug: str | None) -> dict[str, Any] | None:
+    """Denies a merge unless the PR carries a passing telemetry report."""
     passed, msg, _, _ = _cli_mod().verify_pr_telemetry(pr_num, repo=repo_slug)
     if passed:
         return None
@@ -443,9 +577,147 @@ def _handle_merge_hook(
     }
 
 
+def _worktree_and_audit_denial(
+    raw_cwd: str | None, payload: dict[str, Any]
+) -> tuple[dict[str, Any] | None, str | None]:
+    """Applies the worktree and issue-audit merge gates; returns `(denial, repo_root)`."""
+    repo_root, is_worktree, _ = resolve_git_context(raw_cwd)
+    if is_worktree:
+        return {
+            "decision": "deny",
+            "reason": (
+                f"[ANTIGRAVITY WORKTREE GUARD BLOCKED]\n"
+                f"Active working directory is inside a git worktree: {raw_cwd}\n"
+                f"Executing merges from inside a mounted worktree causes git deletion locks and checkout conflicts.\n\n"
+                f"Action Required: Switch working directory to primary repository root ({repo_root}) "
+                f"and detach/remove the worktree before executing merge."
+            ),
+        }, repo_root
+    return _check_merge_issue_audits(repo_root, payload), repo_root
+
+
+def _handle_merge_hook(
+    cmd_line: str,
+    raw_cwd: str | None,
+    payload: dict[str, Any],
+    merge_seg: list[str] | None = None,
+) -> dict[str, Any] | None:
+    """Enforces worktree safety, issue audit completion, and PR telemetry before merging."""
+    denial, repo_root = _worktree_and_audit_denial(raw_cwd, payload)
+    if denial is not None:
+        return denial
+    if _gh_subcommand(merge_seg or []) is None:
+        return None
+    repo_slug = _discover_repo_slug_for_merge(cmd_line, raw_cwd, repo_root)
+    pr_num = _resolve_gh_merge_pr_num(merge_seg or [], raw_cwd, repo_slug)
+    if pr_num is None:
+        return {
+            "decision": "deny",
+            "reason": (
+                "[ANTIGRAVITY MERGE GUARD BLOCKED]\n"
+                "Could not determine which pull request `gh pr merge` targets, so its telemetry cannot be verified.\n\n"
+                "Action Required: pass the PR number explicitly, e.g. `gh pr merge <N>`."
+            ),
+        }
+    return _telemetry_denial(pr_num, repo_slug)
+
+
+_MCP_MERGE_TOOL_RE = re.compile(r"^mcp__.*merge_pull_request$")
+
+
+def _mcp_merge_pr(tool_input: dict[str, Any]) -> tuple[int | None, str | None]:
+    """Reads `(pr_number, owner/repo)` from a GitHub MCP `merge_pull_request` input."""
+    raw_num = next((tool_input[k] for k in ("pullNumber", "pull_number", "number") if k in tool_input), None)
+    pr_num = int(raw_num) if isinstance(raw_num, (int, str)) and str(raw_num).isdigit() else None
+    owner, repo = tool_input.get("owner"), tool_input.get("repo")
+    slug = f"{owner}/{repo}" if isinstance(owner, str) and isinstance(repo, str) and owner and repo else None
+    return pr_num, slug
+
+
+def _handle_mcp_merge_hook(
+    tool_input: dict[str, Any], raw_cwd: str | None, payload: dict[str, Any]
+) -> dict[str, Any] | None:
+    """Applies the merge gates to a GitHub MCP `merge_pull_request` call, which has no shell command to parse."""
+    denial, _ = _worktree_and_audit_denial(raw_cwd, payload)
+    if denial is not None:
+        return denial
+    pr_num, slug = _mcp_merge_pr(tool_input)
+    if pr_num is None:
+        return {
+            "decision": "deny",
+            "reason": "[ANTIGRAVITY MERGE GUARD BLOCKED]\nCould not read the pull request number from the MCP merge call.",
+        }
+    return _telemetry_denial(pr_num, slug)
+
+
+_CLAUDE_MARK = "_claude_harness"
+_SESSION_TRAILER_HEAD_RE = re.compile(rf"(?:{SESSION_TRAILER_ALTERNATION})-Session-ID:")
+
+
+def _normalize_claude_pre_tool(payload: dict[str, Any]) -> dict[str, Any]:
+    """Re-expresses a Claude PreToolUse payload in the internal (Antigravity-shaped) form."""
+    tool_input = payload.get("tool_input")
+    tool_input = tool_input if isinstance(tool_input, dict) else {}
+    name = "run_command" if payload.get("tool_name") in CLAUDE_SHELL_TOOLS else str(payload.get("tool_name", ""))
+    out: dict[str, Any] = {
+        "toolCall": {"name": name, "args": {"CommandLine": str(tool_input.get("command", ""))}},
+        "mcpInput": tool_input,
+        "conversationId": str(payload.get("session_id", "")),
+        _CLAUDE_MARK: True,
+    }
+    if isinstance(payload.get("cwd"), str):
+        out["cwd"] = payload["cwd"]
+    if payload.get("transcript_path"):
+        out["transcriptPath"] = payload["transcript_path"]
+    return out
+
+
+def _render_claude_pre_tool(decision: dict[str, Any], original: dict[str, Any]) -> dict[str, Any]:
+    """Renders an internal decision as Claude PreToolUse `hookSpecificOutput`.
+
+    `updatedInput` replaces the whole input object, so unchanged fields are preserved. `permissionDecision` is
+    deliberately omitted on rewrites: the modified input then flows through Claude's normal permission evaluation
+    instead of being auto-approved past the user's ask rules and prompts.
+    """
+    kind = decision.get("decision", "allow")
+    if kind == "deny":
+        return {
+            "hookSpecificOutput": {
+                "hookEventName": "PreToolUse",
+                "permissionDecision": "deny",
+                "permissionDecisionReason": str(decision.get("reason", "Blocked by antigravity-guard.")),
+            }
+        }
+    overwrite = decision.get("overwrite")
+    if isinstance(overwrite, dict) and "CommandLine" in overwrite:
+        tool_input = original.get("tool_input")
+        updated = dict(tool_input) if isinstance(tool_input, dict) else {}
+        updated["command"] = overwrite["CommandLine"]
+        return {
+            "hookSpecificOutput": {
+                "hookEventName": "PreToolUse",
+                "updatedInput": updated,
+            }
+        }
+    return {}
+
+
+def _evaluate_mcp_merge(payload: dict[str, Any]) -> dict[str, Any]:
+    """Runs the merge gates for an MCP `merge_pull_request` payload."""
+    mcp_input = payload.get("mcpInput")
+    decision = _handle_mcp_merge_hook(
+        mcp_input if isinstance(mcp_input, dict) else {},
+        _extract_payload_cwd(payload, {}),
+        payload,
+    )
+    return decision or {"decision": "allow"}
+
+
 def _evaluate_pre_tool_payload(payload: dict[str, Any]) -> dict[str, Any]:
     """Routes PreToolUse stdin JSON payload through commit, push, and merge guards."""
     tool_call = payload.get("toolCall") or {}
+    if _MCP_MERGE_TOOL_RE.match(str(tool_call.get("name", ""))):
+        return _evaluate_mcp_merge(payload)
     if tool_call.get("name") != "run_command":
         return {"decision": "allow"}
     raw_args = tool_call.get("args")
@@ -472,14 +744,41 @@ def _evaluate_pre_tool_payload(payload: dict[str, Any]) -> dict[str, Any]:
     return {"decision": "allow"}
 
 
+def _deny_unparseable(reason: str) -> dict[str, Any]:
+    """Fail-closed reply understood by both harnesses (top-level Antigravity form and Claude `hookSpecificOutput`)."""
+    return {
+        "decision": "deny",
+        "reason": reason,
+        "hookSpecificOutput": {
+            "hookEventName": "PreToolUse",
+            "permissionDecision": "deny",
+            "permissionDecisionReason": reason,
+        },
+    }
+
+
 def handle_pre_tool_hook() -> None:
-    """Antigravity PreToolUse stdin/stdout JSON hook entrypoint."""
+    """PreToolUse stdin/stdout JSON hook entrypoint; denies input it cannot classify instead of allowing it."""
     try:
         payload = json.load(sys.stdin)
     except Exception:
-        sys.stdout.write(json.dumps({"decision": "allow"}))
+        sys.stdout.write(json.dumps(_deny_unparseable("antigravity-guard could not parse the PreToolUse payload.")))
         return
-    result = _evaluate_pre_tool_payload(payload if isinstance(payload, dict) else {})
+    if not isinstance(payload, dict):
+        sys.stdout.write(json.dumps(_deny_unparseable("antigravity-guard received a non-object PreToolUse payload.")))
+        return
+    try:
+        if _is_claude_payload(payload):
+            result = _render_claude_pre_tool(_evaluate_pre_tool_payload(_normalize_claude_pre_tool(payload)), payload)
+        elif "toolCall" in payload:
+            result = _evaluate_pre_tool_payload(payload)
+        else:
+            result = _deny_unparseable("antigravity-guard did not recognise the PreToolUse payload shape.")
+    except Exception as exc:
+        # An uncaught error would exit 1, which Claude Code treats as non-blocking (fail-open).
+        result = _deny_unparseable(
+            f"antigravity-guard failed while evaluating the PreToolUse payload: {type(exc).__name__}."
+        )
     sys.stdout.write(json.dumps(result))
 
 
@@ -488,11 +787,15 @@ def handle_post_tool_hook() -> None:
     try:
         payload = json.load(sys.stdin)
     except Exception:
-        sys.stdout.write(json.dumps({}))
-        return
+        payload = None
     if not isinstance(payload, dict):
+        # PostToolUse cannot block (the tool already ran), but dropping receipts silently hides the failure.
+        sys.stderr.write("[antigravity-guard] PostToolUse payload was not a JSON object; no skill receipt captured.\n")
         sys.stdout.write(json.dumps({}))
         return
+    original = payload
+    if _is_claude_payload(payload):
+        payload = _normalize_claude_pre_tool(payload)
 
     tool_call = payload.get("toolCall") or {}
     raw_args = tool_call.get("args")
@@ -514,7 +817,7 @@ def handle_post_tool_hook() -> None:
 
     trusted = resolve_trusted_cwd(raw_cwd) if raw_cwd else None
     if trusted:
-        capture_post_tool_skill_receipt(payload, _resolve_repo_root(trusted))
+        capture_post_tool_skill_receipt(original, _resolve_repo_root(trusted))
 
     sys.stdout.write(json.dumps({}))
 
