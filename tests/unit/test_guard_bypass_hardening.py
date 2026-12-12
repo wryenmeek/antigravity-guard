@@ -395,3 +395,34 @@ def test_antigravity_hooks_json_matches_mcp_merge_tools() -> None:
     assert re.fullmatch(matcher, "run_command")
     assert re.fullmatch(matcher, "github_merge_pull_request")
     assert not re.fullmatch(matcher, "read_file")
+
+
+@pytest.mark.parametrize(
+    "cmd",
+    [
+        "true\ngit push origin main",
+        "echo a#b; git push origin main",
+        "echo a#b\ngit push origin main",
+        "true && echo x#y && git push origin main",
+    ],
+)
+def test_newline_and_midword_hash_do_not_hide_later_commands(cmd: str) -> None:
+    segments = hooks._split_shell_segments(cmd)
+    assert ["git", "push", "origin", "main"] in segments
+
+
+def test_quoted_newline_and_comment_hash_stay_inside_one_token() -> None:
+    assert hooks._split_shell_segments('echo "a\nb" && ls') == [["echo", "a\nb"], ["ls"]]
+    assert hooks._split_shell_segments("git commit -m 'fix #12'") == [["git", "commit", "-m", "fix #12"]]
+
+
+@pytest.mark.parametrize("cmd", ["git commit -m x 2>&1", "git commit -m x >&2", "git commit -m x &>/dev/null"])
+def test_trailer_insertion_ignores_redirection_ampersand(cmd: str) -> None:
+    out = hooks._insert_into_commit_segment(cmd, " -m T")
+    # Redirections may appear anywhere, so the whole piece (redirection included) stays intact.
+    assert out == cmd + " -m T"
+
+
+@pytest.mark.parametrize("cmd", ["# only a comment", "   ", ""])
+def test_insert_into_commit_segment_tolerates_empty_pieces(cmd: str) -> None:
+    assert hooks._insert_into_commit_segment(cmd, " -m T") is None

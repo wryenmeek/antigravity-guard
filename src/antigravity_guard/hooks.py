@@ -57,16 +57,18 @@ def _cli_mod() -> Any:
 def _lex_segments(cmd_line: str) -> list[list[str]]:
     """Splits a shell command string into raw command-segment token lists."""
     try:
-        lexer = shlex.shlex(cmd_line, posix=True, punctuation_chars=";&|()")
+        lexer = shlex.shlex(cmd_line, posix=True, punctuation_chars=";&|()\n")
         lexer.whitespace_split = True
+        lexer.whitespace = " \t\r"  # newline is a command separator, not whitespace
+        lexer.commenters = ""  # a mid-word '#' (`echo a#b`) must not hide the rest of the line
         tokens = list(lexer)
     except ValueError:
-        return [seg.split() for seg in re.split(r"\s*(?:&&|\|\||[;&|()])\s*", cmd_line) if seg.strip()]
+        return [seg.split() for seg in re.split(r"\s*(?:&&|\|\||[;&|()\n])\s*", cmd_line) if seg.strip()]
 
     segments: list[list[str]] = []
     current: list[str] = []
     for tok in tokens:
-        if tok in _SHELL_OPS or set(tok) <= set(";&|()"):
+        if tok in _SHELL_OPS or set(tok) <= set(";&|()\n"):
             if current:
                 segments.append(current)
                 current = []
@@ -397,6 +399,9 @@ def _top_level_piece_spans(cmd_line: str) -> list[tuple[int, int]]:
         elif ch in "'\"":
             quote = ch
         elif ch in ";&|()\n":
+            if ch == "&" and ((idx and cmd_line[idx - 1] in "<>") or cmd_line[idx + 1 : idx + 2] == ">"):
+                idx += 1  # redirection (`2>&1`, `>&2`, `&>file`), not a separator
+                continue
             spans.append((start, idx))
             start = idx + 1
         idx += 1
@@ -412,7 +417,8 @@ def _insert_into_commit_segment(cmd_line: str, addition: str) -> str | None:
     """
     for start, end in _top_level_piece_spans(cmd_line):
         piece = cmd_line[start:end]
-        sub = _git_subcommand(_strip_command_prefix(_lex_segments(piece)[0])) if piece.strip() else None
+        lexed = _lex_segments(piece) if piece.strip() else []
+        sub = _git_subcommand(_strip_command_prefix(lexed[0])) if lexed else None
         if sub and sub[0] == "commit":
             tail = len(piece) - len(piece.rstrip())
             cut = end - tail
