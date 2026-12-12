@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -130,3 +131,164 @@ def test_real_invoke_skill_call_still_recognised(tmp_path: Path) -> None:
     skill, path = extract_skill_from_command({"CommandLine": "bash scripts/invoke-skill.sh quality-gate"}, tmp_path)
     assert skill == "quality-gate"
     assert path == script.resolve()
+
+
+def _merge_env(monkeypatch: pytest.MonkeyPatch, *, telemetry_ok: bool, resolved: int | None = None) -> list[int]:
+    """Stubs git context, PR resolution and telemetry; returns the list of PR numbers verified."""
+    checked: list[int] = []
+
+    class _Cli:
+        @staticmethod
+        def resolve_pr_number(selector: str | None, repo: str | None = None, cwd: str | None = None) -> int | None:
+            return resolved
+
+        @staticmethod
+        def verify_pr_telemetry(pr: int, repo: str | None = None) -> tuple[bool, str, int, int]:
+            checked.append(pr)
+            return telemetry_ok, "no telemetry report", 0, 0
+
+        @staticmethod
+        def get_repo_owner_and_name(cwd: str | None = None, timeout: int = 5) -> tuple[str, str]:
+            return "o", "r"
+
+    monkeypatch.setattr(hooks, "_cli_mod", lambda: _Cli)
+    monkeypatch.setattr(hooks, "resolve_git_context", lambda cwd: (str(cwd), False, "feat"))
+    monkeypatch.setattr(hooks, "_check_merge_issue_audits", lambda root, payload: None)
+    return checked
+
+
+@pytest.mark.parametrize("cmd", ["gh pr merge", "gh pr merge --squash", "gh pr merge my-branch", "gh -R o/r pr merge"])
+def test_bare_gh_merge_resolves_pr_and_enforces_telemetry(cmd: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    checked = _merge_env(monkeypatch, telemetry_ok=False, resolved=42)
+    seg = hooks._find_merge_segment(hooks._split_shell_segments(cmd))
+    decision = hooks._handle_merge_hook(cmd, "/repo", {}, seg)
+    assert decision is not None
+    assert decision["decision"] == "deny"
+    assert checked == [42]
+
+
+def test_bare_gh_merge_passes_when_telemetry_ok(monkeypatch: pytest.MonkeyPatch) -> None:
+    _merge_env(monkeypatch, telemetry_ok=True, resolved=42)
+    seg = hooks._find_merge_segment(hooks._split_shell_segments("gh pr merge"))
+    assert hooks._handle_merge_hook("gh pr merge", "/repo", {}, seg) is None
+
+
+def test_gh_merge_fails_closed_when_pr_unresolvable(monkeypatch: pytest.MonkeyPatch) -> None:
+    checked = _merge_env(monkeypatch, telemetry_ok=True, resolved=None)
+    seg = hooks._find_merge_segment(hooks._split_shell_segments("gh pr merge"))
+    decision = hooks._handle_merge_hook("gh pr merge", "/repo", {}, seg)
+    assert decision is not None
+    assert decision["decision"] == "deny"
+    assert checked == []
+
+
+def test_git_merge_is_not_treated_as_pr_merge(monkeypatch: pytest.MonkeyPatch) -> None:
+    checked = _merge_env(monkeypatch, telemetry_ok=False, resolved=None)
+    seg = hooks._find_merge_segment(hooks._split_shell_segments("git merge feat"))
+    assert hooks._handle_merge_hook("git merge feat", "/repo", {}, seg) is None
+    assert checked == []
+
+
+def test_gh_merge_url_selector_yields_number() -> None:
+    seg = hooks._split_shell_segments("gh pr merge https://github.com/o/r/pull/77 --squash")[0]
+    assert hooks._extract_gh_merge_pr_num(seg) == 77
+
+
+def _mcp_payload(tool_input: dict[str, object], name: str = "mcp__github__merge_pull_request") -> dict[str, object]:
+    return {
+        "hook_event_name": "PreToolUse",
+        "session_id": "abcd-1234",
+        "tool_name": name,
+        "tool_input": tool_input,
+        "cwd": "/repo",
+    }
+
+
+def _run_claude_pre(payload: dict[str, object]) -> dict[str, Any]:
+    import io
+    import json
+    from unittest.mock import patch
+
+    out = io.StringIO()
+    with patch("sys.stdin", io.StringIO(json.dumps(payload))), patch("sys.stdout", out):
+        hooks.handle_pre_tool_hook()
+    return json.loads(out.getvalue())
+
+
+def test_mcp_merge_denied_without_telemetry(monkeypatch: pytest.MonkeyPatch) -> None:
+    checked = _merge_env(monkeypatch, telemetry_ok=False)
+    result = _run_claude_pre(_mcp_payload({"owner": "o", "repo": "r", "pullNumber": 9}))
+    assert result["hookSpecificOutput"]["permissionDecision"] == "deny"
+    assert checked == [9]
+
+
+def test_mcp_merge_allowed_with_telemetry(monkeypatch: pytest.MonkeyPatch) -> None:
+    checked = _merge_env(monkeypatch, telemetry_ok=True)
+    assert (
+        _run_claude_pre(
+            _mcp_payload({"owner": "o", "repo": "r", "pull_number": "9"}, "mcp__MCP_DOCKER__merge_pull_request")
+        )
+        == {}
+    )
+    assert checked == [9]
+
+
+def test_mcp_merge_without_pr_number_denied(monkeypatch: pytest.MonkeyPatch) -> None:
+    _merge_env(monkeypatch, telemetry_ok=True)
+    result = _run_claude_pre(_mcp_payload({"owner": "o", "repo": "r"}))
+    assert result["hookSpecificOutput"]["permissionDecision"] == "deny"
+
+
+def test_mcp_merge_denied_from_worktree(monkeypatch: pytest.MonkeyPatch) -> None:
+    _merge_env(monkeypatch, telemetry_ok=True)
+    monkeypatch.setattr(hooks, "resolve_git_context", lambda cwd: ("/main", True, "feat"))
+    result = _run_claude_pre(_mcp_payload({"owner": "o", "repo": "r", "pullNumber": 9}))
+    assert result["hookSpecificOutput"]["permissionDecision"] == "deny"
+
+
+def test_other_mcp_tools_unaffected(monkeypatch: pytest.MonkeyPatch) -> None:
+    checked = _merge_env(monkeypatch, telemetry_ok=False)
+    assert _run_claude_pre(_mcp_payload({"owner": "o"}, "mcp__github__list_issues")) == {}
+    assert checked == []
+
+
+def test_claude_hooks_json_matches_mcp_merge_tools() -> None:
+    import json
+    import re
+
+    config = json.loads((Path(__file__).parents[2] / "hooks" / "hooks.json").read_text(encoding="utf-8"))
+    matcher = config["hooks"]["PreToolUse"][0]["matcher"]
+    assert re.fullmatch(matcher, "mcp__MCP_DOCKER__merge_pull_request")
+    assert re.fullmatch(matcher, "Bash")
+
+
+@pytest.mark.parametrize(
+    ("returncode", "stdout", "expected"),
+    [(0, '{"number": 12}', 12), (1, "", None), (0, "not json", None), (0, '{"number": true}', None), (0, "{}", None)],
+)
+def test_resolve_pr_number_parses_gh_view(
+    returncode: int, stdout: str, expected: int | None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import subprocess
+
+    from antigravity_guard import github
+
+    seen: list[list[str]] = []
+
+    def fake_run(cmd: list[str], **_: object) -> subprocess.CompletedProcess[str]:
+        seen.append(cmd)
+        return subprocess.CompletedProcess(cmd, returncode, stdout, "")
+
+    monkeypatch.setattr(github.subprocess, "run", fake_run)
+    assert github.resolve_pr_number("feat", repo="o/r") == expected
+    assert seen[0] == ["gh", "pr", "view", "feat", "--repo", "o/r", "--json", "number"]
+
+
+def test_resolve_pr_number_handles_missing_gh(monkeypatch: pytest.MonkeyPatch) -> None:
+    from antigravity_guard import github
+
+    def boom(*_: object, **__: object) -> None:
+        raise FileNotFoundError
+
+    monkeypatch.setattr(github.subprocess, "run", boom)
+    assert github.resolve_pr_number() is None

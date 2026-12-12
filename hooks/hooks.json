@@ -2,7 +2,7 @@
   "hooks": {
     "PreToolUse": [
       {
-        "matcher": "Bash",
+        "matcher": "Bash|mcp__.*merge_pull_request",
         "hooks": [{ "type": "command", "command": "antigravity-guard hook-pre-tool", "timeout": 30 }]
       }
     ],

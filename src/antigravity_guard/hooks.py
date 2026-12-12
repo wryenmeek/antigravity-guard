@@ -521,8 +521,14 @@ def _check_merge_issue_audits(repo_root: str | None, payload: dict[str, Any]) ->
     return {"decision": "deny", "reason": f"[ANTIGRAVITY ISSUE MERGE GUARD BLOCKED]\n{msg}"}
 
 
-def _extract_gh_merge_pr_num(merge_seg: list[str]) -> int | None:
-    """Extracts the PR number from a `gh [flags] pr merge <N>` command segment."""
+_GH_MERGE_VALUE_FLAGS = frozenset(
+    {"-t", "-b", "-F", "--subject", "--body", "--body-file", "--match-head-commit", "--author-email"}
+)
+_PR_URL_RE = re.compile(r"/pull/(\d+)(?:[/?#]|$)")
+
+
+def _gh_merge_target(merge_seg: list[str]) -> str | None:
+    """Returns the PR selector (number, URL or branch) of a `gh [flags] pr merge [<sel>]` segment, if any."""
     gh = _gh_subcommand(merge_seg)
     if not gh or gh[:2] != ("pr", "merge"):
         return None
@@ -530,47 +536,34 @@ def _extract_gh_merge_pr_num(merge_seg: list[str]) -> int | None:
     idx = 0
     while idx < len(args):
         if args[idx].startswith("-"):
-            idx += (
-                2
-                if args[idx] in _GH_ARG_FLAGS
-                or args[idx] in {"-t", "-b", "-F", "--subject", "--body", "--body-file", "--match-head-commit"}
-                else 1
-            )
-        elif args[idx].isdigit():
-            return int(args[idx])
+            idx += 2 if args[idx] in _GH_ARG_FLAGS | _GH_MERGE_VALUE_FLAGS else 1
         else:
-            idx += 1
+            return args[idx]
     return None
 
 
-def _handle_merge_hook(
-    cmd_line: str,
-    raw_cwd: str | None,
-    payload: dict[str, Any],
-    merge_seg: list[str] | None = None,
-) -> dict[str, Any] | None:
-    """Enforces worktree safety, issue audit completion, and PR telemetry before merging."""
-    repo_root, is_worktree, _ = resolve_git_context(raw_cwd)
-    if is_worktree:
-        return {
-            "decision": "deny",
-            "reason": (
-                f"[ANTIGRAVITY WORKTREE GUARD BLOCKED]\n"
-                f"Active working directory is inside a git worktree: {raw_cwd}\n"
-                f"Executing merges from inside a mounted worktree causes git deletion locks and checkout conflicts.\n\n"
-                f"Action Required: Switch working directory to primary repository root ({repo_root}) "
-                f"and detach/remove the worktree before executing merge."
-            ),
-        }
-
-    audit_denial = _check_merge_issue_audits(repo_root, payload)
-    if audit_denial is not None:
-        return audit_denial
-
-    pr_num = _extract_gh_merge_pr_num(merge_seg or [])
-    if pr_num is None:
+def _extract_gh_merge_pr_num(merge_seg: list[str]) -> int | None:
+    """Extracts the PR number from a `gh [flags] pr merge <N|URL>` command segment."""
+    target = _gh_merge_target(merge_seg)
+    if target is None:
         return None
-    repo_slug = _discover_repo_slug_for_merge(cmd_line, raw_cwd, repo_root)
+    if target.isdigit():
+        return int(target)
+    url = _PR_URL_RE.search(target)
+    return int(url.group(1)) if url else None
+
+
+def _resolve_gh_merge_pr_num(merge_seg: list[str], raw_cwd: str | None, repo_slug: str | None) -> int | None:
+    """Resolves the PR a `gh pr merge` call will act on, asking `gh pr view` for branch or bare selectors."""
+    explicit = _extract_gh_merge_pr_num(merge_seg)
+    if explicit is not None:
+        return explicit
+    trusted = resolve_trusted_cwd(raw_cwd) if raw_cwd else None
+    return _cli_mod().resolve_pr_number(_gh_merge_target(merge_seg), repo=repo_slug, cwd=trusted)
+
+
+def _telemetry_denial(pr_num: int, repo_slug: str | None) -> dict[str, Any] | None:
+    """Denies a merge unless the PR carries a passing telemetry report."""
     passed, msg, _, _ = _cli_mod().verify_pr_telemetry(pr_num, repo=repo_slug)
     if passed:
         return None
@@ -584,6 +577,79 @@ def _handle_merge_hook(
     }
 
 
+def _worktree_and_audit_denial(
+    raw_cwd: str | None, payload: dict[str, Any]
+) -> tuple[dict[str, Any] | None, str | None]:
+    """Applies the worktree and issue-audit merge gates; returns `(denial, repo_root)`."""
+    repo_root, is_worktree, _ = resolve_git_context(raw_cwd)
+    if is_worktree:
+        return {
+            "decision": "deny",
+            "reason": (
+                f"[ANTIGRAVITY WORKTREE GUARD BLOCKED]\n"
+                f"Active working directory is inside a git worktree: {raw_cwd}\n"
+                f"Executing merges from inside a mounted worktree causes git deletion locks and checkout conflicts.\n\n"
+                f"Action Required: Switch working directory to primary repository root ({repo_root}) "
+                f"and detach/remove the worktree before executing merge."
+            ),
+        }, repo_root
+    return _check_merge_issue_audits(repo_root, payload), repo_root
+
+
+def _handle_merge_hook(
+    cmd_line: str,
+    raw_cwd: str | None,
+    payload: dict[str, Any],
+    merge_seg: list[str] | None = None,
+) -> dict[str, Any] | None:
+    """Enforces worktree safety, issue audit completion, and PR telemetry before merging."""
+    denial, repo_root = _worktree_and_audit_denial(raw_cwd, payload)
+    if denial is not None:
+        return denial
+    if _gh_subcommand(merge_seg or []) is None:
+        return None
+    repo_slug = _discover_repo_slug_for_merge(cmd_line, raw_cwd, repo_root)
+    pr_num = _resolve_gh_merge_pr_num(merge_seg or [], raw_cwd, repo_slug)
+    if pr_num is None:
+        return {
+            "decision": "deny",
+            "reason": (
+                "[ANTIGRAVITY MERGE GUARD BLOCKED]\n"
+                "Could not determine which pull request `gh pr merge` targets, so its telemetry cannot be verified.\n\n"
+                "Action Required: pass the PR number explicitly, e.g. `gh pr merge <N>`."
+            ),
+        }
+    return _telemetry_denial(pr_num, repo_slug)
+
+
+_MCP_MERGE_TOOL_RE = re.compile(r"^mcp__.*merge_pull_request$")
+
+
+def _mcp_merge_pr(tool_input: dict[str, Any]) -> tuple[int | None, str | None]:
+    """Reads `(pr_number, owner/repo)` from a GitHub MCP `merge_pull_request` input."""
+    raw_num = next((tool_input[k] for k in ("pullNumber", "pull_number", "number") if k in tool_input), None)
+    pr_num = int(raw_num) if isinstance(raw_num, (int, str)) and str(raw_num).isdigit() else None
+    owner, repo = tool_input.get("owner"), tool_input.get("repo")
+    slug = f"{owner}/{repo}" if isinstance(owner, str) and isinstance(repo, str) and owner and repo else None
+    return pr_num, slug
+
+
+def _handle_mcp_merge_hook(
+    tool_input: dict[str, Any], raw_cwd: str | None, payload: dict[str, Any]
+) -> dict[str, Any] | None:
+    """Applies the merge gates to a GitHub MCP `merge_pull_request` call, which has no shell command to parse."""
+    denial, _ = _worktree_and_audit_denial(raw_cwd, payload)
+    if denial is not None:
+        return denial
+    pr_num, slug = _mcp_merge_pr(tool_input)
+    if pr_num is None:
+        return {
+            "decision": "deny",
+            "reason": "[ANTIGRAVITY MERGE GUARD BLOCKED]\nCould not read the pull request number from the MCP merge call.",
+        }
+    return _telemetry_denial(pr_num, slug)
+
+
 _CLAUDE_MARK = "_claude_harness"
 _SESSION_TRAILER_HEAD_RE = re.compile(rf"(?:{SESSION_TRAILER_ALTERNATION})-Session-ID:")
 
@@ -595,6 +661,7 @@ def _normalize_claude_pre_tool(payload: dict[str, Any]) -> dict[str, Any]:
     name = "run_command" if payload.get("tool_name") in CLAUDE_SHELL_TOOLS else str(payload.get("tool_name", ""))
     out: dict[str, Any] = {
         "toolCall": {"name": name, "args": {"CommandLine": str(tool_input.get("command", ""))}},
+        "mcpInput": tool_input,
         "conversationId": str(payload.get("session_id", "")),
         _CLAUDE_MARK: True,
     }
@@ -635,9 +702,22 @@ def _render_claude_pre_tool(decision: dict[str, Any], original: dict[str, Any]) 
     return {}
 
 
+def _evaluate_mcp_merge(payload: dict[str, Any]) -> dict[str, Any]:
+    """Runs the merge gates for an MCP `merge_pull_request` payload."""
+    mcp_input = payload.get("mcpInput")
+    decision = _handle_mcp_merge_hook(
+        mcp_input if isinstance(mcp_input, dict) else {},
+        _extract_payload_cwd(payload, {}),
+        payload,
+    )
+    return decision or {"decision": "allow"}
+
+
 def _evaluate_pre_tool_payload(payload: dict[str, Any]) -> dict[str, Any]:
     """Routes PreToolUse stdin JSON payload through commit, push, and merge guards."""
     tool_call = payload.get("toolCall") or {}
+    if _MCP_MERGE_TOOL_RE.match(str(tool_call.get("name", ""))):
+        return _evaluate_mcp_merge(payload)
     if tool_call.get("name") != "run_command":
         return {"decision": "allow"}
     raw_args = tool_call.get("args")

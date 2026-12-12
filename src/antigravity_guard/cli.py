@@ -18,6 +18,7 @@ from antigravity_guard.github import (
     get_repo_owner_and_name,
     get_unresolved_review_threads,
     post_commit_status,
+    resolve_pr_number,
 )
 from antigravity_guard.hooks import (
     handle_post_tool_hook,
@@ -69,6 +70,7 @@ __all__ = [
     "parse_varints",
     "post_commit_status",
     "prune_merged_branches_and_worktrees",
+    "resolve_pr_number",
     "resolve_trusted_cwd",
     "sync_plugin_local",
     "validate_plugin_bundle",
