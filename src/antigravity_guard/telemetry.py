@@ -339,7 +339,7 @@ def _evaluate_receipt_coverage(
     cache_pct = receipt_data.get("cache_hit_pct", 0)
     msg = (
         f"[ANTIGRAVITY MERGE GUARD PASSED]\n"
-        f"All {len(all_committed_cids)} committed session IDs verified across {len(commits)} PR commits.\n"
+        f"All {len(all_committed_cids | ext_cids)} committed session IDs verified across {len(commits)} PR commits.\n"
         f"Billed Tokens: {billed:,} | Cache Hit: {cache_pct}%"
     )
     return True, msg, receipt_data, head_sha
