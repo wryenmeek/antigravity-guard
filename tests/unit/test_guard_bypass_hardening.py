@@ -490,3 +490,20 @@ def test_hook_timeouts_exceed_worst_case_gate_budget() -> None:
     budget = hooks._GATE_GH_TIMEOUT_SEC * 4 + 10  # PR view + three telemetry calls + repo slug lookups
     assert claude["hooks"]["PreToolUse"][0]["hooks"][0]["timeout"] > budget
     assert agy["antigravity-guard-hook"]["PreToolUse"][0]["hooks"][0]["timeout"] > budget
+
+
+def test_every_chained_merge_is_gated_not_only_the_first(monkeypatch: pytest.MonkeyPatch) -> None:
+    _merge_env(monkeypatch, telemetry_ok=True, resolved=None)
+    seen: list[int] = []
+
+    def _deny_second(pr: int, repo: str | None) -> dict[str, Any] | None:
+        seen.append(pr)
+        return {"decision": "deny", "reason": "no telemetry"} if pr == 2 else None
+
+    monkeypatch.setattr(hooks, "_telemetry_denial", _deny_second)
+    cmd = "gh pr merge 1 && gh pr merge 2"
+    assert len(hooks._find_merge_segments(hooks._split_shell_segments(cmd))) == 2
+    payload = {"toolCall": {"name": "run_command", "args": {"CommandLine": cmd}}, "cwd": "/repo"}
+    decision = hooks._evaluate_pre_tool_payload(payload)
+    assert decision["decision"] == "deny"
+    assert seen == [1, 2]

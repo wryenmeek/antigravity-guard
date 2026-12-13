@@ -204,16 +204,24 @@ def _gh_subcommand(tokens: list[str]) -> tuple[str, str, list[str]] | None:
     return tokens[idx], tokens[idx + 1], tokens[idx + 2 :]
 
 
-def _find_merge_segment(segments: list[list[str]]) -> list[str] | None:
-    """Returns the first `gh pr merge` or non-abort `git merge` segment."""
+def _find_merge_segments(segments: list[list[str]]) -> list[list[str]]:
+    """Returns every `gh pr merge` or non-abort `git merge` segment, in command order."""
+    found: list[list[str]] = []
     for seg in segments:
         gh = _gh_subcommand(seg)
         if gh and gh[:2] == ("pr", "merge"):
-            return seg
+            found.append(seg)
+            continue
         sub = _git_subcommand(seg)
         if sub and sub[0] == "merge" and not any(f in _MERGE_ABORT_FLAGS for f in sub[1]):
-            return seg
-    return None
+            found.append(seg)
+    return found
+
+
+def _find_merge_segment(segments: list[list[str]]) -> list[str] | None:
+    """Returns the first merge segment, or None."""
+    found = _find_merge_segments(segments)
+    return found[0] if found else None
 
 
 def _extract_dash_f_path(cmd_line: str, commit_args: list[str] | None = None) -> str | None:
@@ -750,8 +758,8 @@ def _evaluate_pre_tool_payload(payload: dict[str, Any]) -> dict[str, Any]:
         decision = _handle_push_hook(cmd_line, raw_cwd)
         if decision is not None:
             return decision
-    merge_seg = _find_merge_segment(segments)
-    if merge_seg is not None:
+    # Every merge in a chained command must pass its gates, not only the first.
+    for merge_seg in _find_merge_segments(segments):
         decision = _handle_merge_hook(cmd_line, raw_cwd, payload, merge_seg)
         if decision is not None:
             return decision

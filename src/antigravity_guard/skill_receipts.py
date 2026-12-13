@@ -10,6 +10,7 @@ import re
 import shlex
 import subprocess
 import time
+from collections.abc import Iterator
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from fnmatch import fnmatch
@@ -17,6 +18,14 @@ from pathlib import Path, PurePosixPath
 from typing import Any, Literal, get_args
 
 from antigravity_guard.git_worktree import _GIT_HOOK_ENV_VARS, resolve_trusted_cwd, resolve_worktree_root
+
+_fcntl: Any = None
+try:
+    import fcntl as _fcntl_mod
+
+    _fcntl = _fcntl_mod
+except ImportError:  # pragma: no cover - Windows
+    pass
 
 _SKILL_PATH_RE = re.compile(r"(?:^|/)(?:(?:\.github|\.agent|\.agents)/skills|skills)/([^/]+)/SKILL\.md$")
 _ROOT_SKILL_RE = re.compile(r"(?:^|/)SKILL\.md$")
@@ -204,18 +213,34 @@ def _rotate_jsonl(target: Path, *, keep_lines: int | None = None) -> None:
     lines = target.read_text(encoding="utf-8").splitlines()
     if len(lines) <= keep_lines:
         return
-    tmp = target.with_name(target.name + ".tmp")
+    tmp = target.with_name(f"{target.name}.{os.getpid()}.tmp")
     tmp.write_text("\n".join(lines[-keep_lines:]) + "\n", encoding="utf-8")
     os.replace(tmp, target)
+
+
+@contextlib.contextmanager
+def _receipt_lock(target: Path) -> Iterator[None]:
+    """Exclusive advisory lock on `<target>.lock`; a no-op where `fcntl` is unavailable."""
+    if _fcntl is None:
+        yield
+        return
+    with target.with_name(target.name + ".lock").open("a") as lock_fh:
+        _fcntl.flock(lock_fh, _fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            _fcntl.flock(lock_fh, _fcntl.LOCK_UN)
 
 
 def _append_jsonl_line(target: Path, record: dict[str, Any]) -> None:
     """Appends one JSON line to a receipt file, rotating it to the newest lines once it exceeds ~1 MiB."""
     target.parent.mkdir(parents=True, exist_ok=True)
-    with target.open("a", encoding="utf-8") as fh:
-        fh.write(json.dumps(record, separators=(",", ":")) + "\n")
-    if target.stat().st_size > RECEIPT_ROTATE_BYTES:
-        _rotate_jsonl(target)
+    # Serialise append+rotate across concurrent hook processes so a rotation cannot drop a just-appended line.
+    with _receipt_lock(target):
+        with target.open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps(record, separators=(",", ":")) + "\n")
+        if target.stat().st_size > RECEIPT_ROTATE_BYTES:
+            _rotate_jsonl(target)
 
 
 def _append_footer_line(git_dir: Path, footer_line: str) -> None:
