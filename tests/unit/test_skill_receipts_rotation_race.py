@@ -15,7 +15,7 @@ def _writer(target: str, start: int, count: int) -> None:
         skill_receipts._append_jsonl_line(Path(target), {"n": i})
 
 
-def test_concurrent_appends_with_rotation_keep_each_writers_newest_line(tmp_path: Path) -> None:
+def test_concurrent_appends_with_rotation_leave_no_gaps(tmp_path: Path) -> None:
     target = tmp_path / "r.jsonl"
     procs = [multiprocessing.Process(target=_writer, args=(str(target), k * 100, 100)) for k in range(4)]
     for p in procs:
@@ -24,6 +24,11 @@ def test_concurrent_appends_with_rotation_keep_each_writers_newest_line(tmp_path
         p.join(60)
         assert p.exitcode == 0
     seen = {json.loads(line)["n"] for line in target.read_text().splitlines()}
-    # Rotation trims old lines by design, but every writer's newest record must survive it.
-    assert {99, 199, 299, 399} <= seen
+    # Rotation trims the oldest lines by design, which removes a prefix of each writer's sequence.
+    # A lost append would instead leave a hole inside it.
+    for k in range(4):
+        mine = sorted(n for n in seen if k * 100 <= n < (k + 1) * 100)
+        if not mine:  # fully trimmed by later writers
+            continue
+        assert mine == list(range(mine[0], mine[-1] + 1)), f"writer {k} has gaps: {mine}"
     assert not list(tmp_path.glob("*.tmp"))
