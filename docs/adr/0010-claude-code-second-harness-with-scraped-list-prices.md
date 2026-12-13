@@ -1,5 +1,5 @@
 ---
-status: proposed
+status: accepted
 ---
 
 # Claude Code as a Second Harness, With Scraped List Prices

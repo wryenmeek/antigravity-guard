@@ -10,9 +10,16 @@ import unittest
 from unittest.mock import MagicMock, patch
 
 import antigravity_telemetry.cli as vpr
+from antigravity_guard import github
 
 
 class TestVerifyPrTelemetry(unittest.TestCase):
+    def setUp(self):
+        # An unreadable review-thread query now fails closed, so tests that are not about threads stub it out.
+        patcher = patch.object(vpr, "get_unresolved_review_threads", return_value=[])
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
     def test_extract_session_ids_from_text(self):
         # Single session ID
         text1 = "feat: add feature\n\nAntigravity-Session-ID: 53ab9a5b-7ca6-4d25-9e39-21463c3bcd6b"
@@ -441,7 +448,7 @@ class TestVerifyPrTelemetry(unittest.TestCase):
             }
         }
         mock_run.return_value = MagicMock(returncode=0, stdout=json.dumps(graphql_resp))
-        unresolved = vpr.get_unresolved_review_threads(11, repo="wryenmeek/pp-docker")
+        unresolved = github.get_unresolved_review_threads(11, repo="wryenmeek/pp-docker")
         self.assertEqual(len(unresolved), 1)
         self.assertEqual(unresolved[0]["id"], "PRRT_open")
         self.assertEqual(unresolved[0]["author"], "user2")

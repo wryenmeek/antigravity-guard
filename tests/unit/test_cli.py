@@ -14,6 +14,12 @@ import antigravity_telemetry.cli as cli
 
 
 class TestAntigravityTelemetryCli(unittest.TestCase):
+    def setUp(self):
+        # An unreadable review-thread query now fails closed, so tests that are not about threads stub it out.
+        patcher = patch.object(cli, "get_unresolved_review_threads", return_value=[])
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
     def test_extract_session_ids_from_text(self):
         text = (
             "feat: add feature\n\n"

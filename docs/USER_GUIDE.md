@@ -46,14 +46,14 @@ Running `antigravity-guard lint-issue` before labeling an issue `ready-for-agent
 When a PR or commit closes an issue (`Closes #N`), Antigravity Guard checks `.infigraph/reviews/issue_<N>_audit.json` to verify:
 - An independent subagent review actually ran and corroborated the result.
 - Every finding was adjudicated and resolved.
-- Every acceptance criterion is marked `IMPLEMENTED` and still matches the current file hashes and code symbols.
+- Every acceptance criterion is marked `IMPLEMENTED`. When a criterion names an `artifact`, that file must exist inside the repository, and its `artifact_sha256` and `symbols` (when given) must still match; a criterion with no `artifact` is accepted on its status alone.
 
 ### 5. Safer Git & Worktree Habits Out of the Box
 Even in repositories with **no** extra configuration files, installing the Antigravity Guard plugin gives you immediate protection:
 - Blocks `git commit --no-verify` (`-n`).
 - Blocks direct `git push` to `main` or `master`.
 - Blocks `git merge` / `gh pr merge` from inside any linked git worktree (while still allowing `git merge --abort`).
-- Cleans up clean, stale merged local branches and unlocked worktrees in one command (`antigravity-guard prune`), while skipping the main and invoking worktrees' checked-out branches, dirty/staged/untracked checkouts, locked worktrees, and worktrees with unreadable status.
+- Cleans up clean local branches that are merged into the default branch or whose upstream is gone, plus unlocked worktrees, in one command (`antigravity-guard prune`; also run automatically after a merge command). Branches whose upstream is gone are deleted with `git branch -D` without a merge check, which fits squash-merged pull requests, and untracked `VERIFIED_COMPLETE` issue audit ledgers are removed. It skips the main and invoking worktrees' checked-out branches, dirty/staged/untracked checkouts, locked worktrees, and worktrees with unreadable status.
 
 ---
 
@@ -81,9 +81,9 @@ Antigravity Guard is designed to work out of the box with minimal setup, but it 
 | **`infigraph`** | Blast-radius analysis (`index`, `file-deps`, `impact`) referenced in `AGENTS.md` | **Optional** | `antigravity-guard` **never shells out to `infigraph`**. `.infigraph/` is simply the directory convention used to store `reviews/issue_<N>_audit.json` ledgers and opt repos into `lint-issue`. Without `infigraph`, you still write blast-radius notes in issues and `.infigraph/reviews/issue_<N>_audit.json` when closing issues (`Closes #N`). |
 
 ### 2. Local Antigravity State & Skill Roots
-- **Conversation DBs & Transcripts:** `post` reads token/cache telemetry from `~/.gemini/antigravity/conversations/*.db` (while `verify` validates the posted PR receipt against commit trailers, so CI needs no local DBs). `verify-issue` checks `~/.gemini/antigravity/brain/<session-id>/.system_generated/logs/transcript.jsonl` to corroborate subagent reviews (pass `--no-verify-transcripts` in CI).
-- **Plugin State:** `PostToolUse` writes receipts to `.github/hooks/state/skill-receipts.jsonl`, `$PLUGIN_DATA/skill-receipts.jsonl`, and `.git/SKILL_FOOTERS`.
-- **Skill Discovery Roots (`discover-skills`):** Scans `~/.gemini/config/skills/`, `~/.gemini/config/plugins/*/skills/`, `~/.gemini/antigravity/builtin/skills/`, `~/.agents/skills/`, and repo-local `.github/skills/` / `skills/`.
+- **Conversation DBs & Transcripts:** `post` reads token/cache telemetry from `~/.gemini/antigravity/conversations/*.db` (and the matching `antigravity-ide` and `antigravity-cli` directories) (while `verify` validates the posted PR receipt against commit trailers, so CI needs no local DBs). `verify-issue` checks `~/.gemini/antigravity/brain/<session-id>/.system_generated/logs/transcript.jsonl` to corroborate subagent reviews (pass `--no-verify-transcripts` in CI).
+- **Plugin State:** `PostToolUse` writes receipts to `.github/hooks/state/skill-receipts.jsonl`, `$PLUGIN_DATA/skill-receipts.jsonl` (Claude Code: `$CLAUDE_PLUGIN_DATA`), and `SKILL_FOOTERS` inside the repository's git directory (in a linked worktree, that worktree's own git directory, not the shared `.git/`).
+- **Skill Discovery Roots (`discover-skills`):** Scans `~/.gemini/config/skills/`, `~/.gemini/config/plugins/*/skills/`, `~/.gemini/antigravity/builtin/skills/`, `~/.agents/skills/`, `~/.claude/skills/`, `~/.claude/plugins/cache/*/*/*/skills/`, and repo-local `.github/skills/`, `.claude/skills/` and `skills/`.
 
 ### 3. Repository & Git Workflow Conventions
 - **Protected branches:** Direct pushes to `main` and `master` are blocked by `PreToolUse`.

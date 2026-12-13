@@ -12,7 +12,7 @@ Quality, coding, and harness hook standards, architectural contracts, and releas
 | **Legacy Compatibility Shims** | `src/antigravity_telemetry/` | Module alias + `antigravity-telemetry` console entrypoint |
 | **Global Agent Rules** | `plugin/rules/AGENTS.md` | Commit receipts, merge guards, worktree & push discipline |
 | **Skill Definitions** | `plugin/skills/antigravity-guard/SKILL.md` | CLI subcommands and workflow usage |
-| **Hook Manifests** | `plugin/hooks.json` | `PreToolUse` and `PostToolUse` event subscriptions |
+| **Hook Manifests** | `plugin/hooks.json` (Antigravity), `hooks/hooks.json` (Claude Code) | `PreToolUse` and `PostToolUse` subscriptions in both; `Stop` is declared in the Claude manifest. `validate-plugin` checks version parity across `.claude-plugin/` and `plugin/` but only that `hooks/hooks.json` exists, so keep its matchers and timeouts in step with `plugin/hooks.json` by hand |
 | **Local Config & State** | `~/.gemini/config/plugins/antigravity-guard/` | Installed plugin bundle synced via `antigravity-guard sync-plugin` |
 
 > **Single Source of Truth Rule**: Never author directly inside `~/.gemini/config/plugins/antigravity-guard/`. Commit changes in `wryenmeek/antigravity-guard`, merge to `main`, and run `antigravity-guard sync-plugin --clean-legacy`.
@@ -26,7 +26,7 @@ Quality, coding, and harness hook standards, architectural contracts, and releas
    - Never call `os.chdir()` inside hooks; always pass `-C <cwd>` or `cwd=<cwd>` to `subprocess.run`.
    - Reject empty, relative, newline/null-containing, and leading-`-` paths before passing to `git -C`.
 2. **Commit Message Path-Traversal Protection**:
-   - Resolve `git commit -F <path>` relative to the validated repository root and enforce `is_relative_to(repo_root)`. Deny escapes loudly rather than swallowing `OSError`.
+   - Resolve `git commit -F <path>` relative to the hook's validated working directory and enforce `is_relative_to` on it (a path outside that directory, even one inside the repository, is denied). Deny escapes loudly rather than swallowing `OSError`.
 3. **Complexity & Security Budget**:
    - Every function in `src/` MUST keep McCabe AST complexity `<= 10` (enforced automatically by `uv run --locked ruff check .` via `[tool.ruff.lint.mccabe]` in `pyproject.toml`, with `0` violations `>= 15` under `infigraph`).
    - `infigraph check` / `infigraph taint` must report `0` new security or taint findings in `src/antigravity_guard/`.
