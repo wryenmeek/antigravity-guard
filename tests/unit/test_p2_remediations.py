@@ -109,5 +109,17 @@ class TrailerSuppressionTests(unittest.TestCase):
         self.assertIn("Claude-Session-ID: sess-1234", trailers)
 
 
+class BlockedByPaginationTests(unittest.TestCase):
+    def test_native_blocked_by_requests_max_page_size(self) -> None:
+        from unittest.mock import MagicMock, patch
+
+        from antigravity_guard import issue_lint
+
+        with patch("antigravity_guard.issue_lint.subprocess.run") as run:
+            run.return_value = MagicMock(returncode=0, stdout="[]", stderr="")
+            issue_lint._fetch_blocked_by_via_gh(5, Path("."), "o/r")
+        self.assertIn("per_page=100", " ".join(run.call_args.args[0]))
+
+
 if __name__ == "__main__":
     unittest.main()

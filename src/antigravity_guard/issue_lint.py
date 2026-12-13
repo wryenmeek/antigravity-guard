@@ -171,7 +171,7 @@ def _fetch_blocked_by_via_gh(issue_num: int, repo_root: Path, repo_slug: str | N
     if not repo_slug:
         return None
     res = subprocess.run(
-        ["gh", "api", f"repos/{repo_slug}/issues/{issue_num}/dependencies/blocked_by"],
+        ["gh", "api", f"repos/{repo_slug}/issues/{issue_num}/dependencies/blocked_by?per_page=100"],
         cwd=str(repo_root),
         capture_output=True,
         text=True,

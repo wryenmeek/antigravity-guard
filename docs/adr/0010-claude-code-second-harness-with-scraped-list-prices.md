@@ -4,7 +4,7 @@ status: accepted
 
 # Claude Code as a Second Harness, With Scraped List Prices
 
-Claude Code is a second Harness beside Antigravity, supported through a payload adapter, and its spend is reported as Estimated Spend, never as Billed Tokens. Anthropic publishes no price API and its Usage and Cost API is org-wide and cannot price one session, so list prices are fetched from the pricing docs page with an embedded dated table as the fallback. Live fetch is accepted despite scrape fragility so default output stays current. Every Estimated Spend row states its price source and date.
+Claude Code is a second Harness beside Antigravity, supported through a payload adapter, and its spend is reported as Estimated Spend, never as Billed Tokens. Anthropic publishes no price API and its Usage and Cost APIs (the legacy Admin-key reports and the newer Analytics API) are organization-level and cannot price one local session, so list prices are fetched from the pricing docs page with an embedded dated table as the fallback. Live fetch is accepted despite scrape fragility so default output stays current. Every Estimated Spend row states its price source and date.
 
 ## Considered Options
 
