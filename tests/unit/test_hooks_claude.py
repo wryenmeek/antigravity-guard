@@ -131,11 +131,17 @@ def _post(tool: str, tool_input: dict[str, Any], cwd: Path) -> dict[str, Any] | 
     return capture_post_tool_skill_receipt(payload, cwd)
 
 
-def test_claude_skill_tool_records_receipt_and_strips_plugin_prefix(tmp_path: Path) -> None:
-    rec = _post("Skill", {"skill": "my-plugin:tdd"}, tmp_path)
+def test_claude_skill_tool_strips_only_own_plugin_prefix(tmp_path: Path) -> None:
+    rec = _post("Skill", {"skill": "antigravity-guard:tdd"}, tmp_path)
     assert rec is not None
     assert rec["skill"] == "tdd"
     assert rec["sessionId"] == "sid-9"
+
+
+def test_claude_skill_tool_keeps_foreign_plugin_prefix(tmp_path: Path) -> None:
+    rec = _post("Skill", {"skill": "my-plugin:tdd"}, tmp_path)
+    assert rec is not None
+    assert rec["skill"] == "my-plugin:tdd"
 
 
 def test_claude_skill_tool_without_name_is_ignored(tmp_path: Path) -> None:

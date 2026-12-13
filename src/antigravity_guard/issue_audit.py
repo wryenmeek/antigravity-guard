@@ -92,6 +92,14 @@ def _is_valid_subagent_id(subagent_id: Any) -> bool:
     return bool(_UUID4_RE.match(clean) or _CLAUDE_AGENT_ID_RE.match(clean))
 
 
+def _entry_is_error(entry: dict[str, Any]) -> bool:
+    """True when a Claude transcript line is an errored tool result (`is_error` on any content block)."""
+    message = entry.get("message")
+    content = message.get("content") if isinstance(message, dict) else None
+    blocks = content if isinstance(content, list) else []
+    return any(isinstance(b, dict) and b.get("is_error") is True for b in blocks) or entry.get("is_error") is True
+
+
 def _claude_parent_reports_agent(parent_log: Path, agent_id: str) -> bool:
     """Confirms a non-error tool-result line in the parent Claude transcript carries `toolUseResult.agentId`."""
     try:
@@ -102,7 +110,11 @@ def _claude_parent_reports_agent(parent_log: Path, agent_id: str) -> bool:
                 with contextlib.suppress(json.JSONDecodeError):
                     entry = json.loads(raw_line)
                     result = entry.get("toolUseResult") if isinstance(entry, dict) else None
-                    if isinstance(result, dict) and str(result.get("agentId", "")).lower() == agent_id:
+                    if (
+                        isinstance(result, dict)
+                        and str(result.get("agentId", "")).lower() == agent_id
+                        and not _entry_is_error(entry)
+                    ):
                         return True
     except OSError:
         return False

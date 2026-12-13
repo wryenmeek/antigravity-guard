@@ -348,6 +348,11 @@ def _check_commit_gates(
     return None
 
 
+def _has_session_trailer(cmd_line: str, trailer_label: str) -> bool:
+    """True only for a real `<Label>-Session-ID: <value>` trailer, not a bare mention of the key."""
+    return re.search(rf"{re.escape(trailer_label)}-Session-ID:[ \t]*[^\s\"']", cmd_line) is not None
+
+
 def _collect_commit_trailers(
     cmd_line: str,
     conv_id: str,
@@ -357,7 +362,7 @@ def _collect_commit_trailers(
 ) -> list[str]:
     """Assembles session ID and fresh validated-by footers not already present in cmd_line."""
     trailers: list[str] = []
-    if conv_id and SESSION_ID_SAFE_RE.fullmatch(conv_id) and f"{trailer_label}-Session-ID" not in cmd_line:
+    if conv_id and SESSION_ID_SAFE_RE.fullmatch(conv_id) and not _has_session_trailer(cmd_line, trailer_label):
         trailers.append(f"{trailer_label}-Session-ID: {conv_id}")
     if trusted_cwd:
         repo_root = _resolve_repo_root(trusted_cwd)

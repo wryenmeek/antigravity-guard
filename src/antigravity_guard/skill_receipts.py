@@ -184,6 +184,18 @@ def extract_skill_from_command(args: dict[str, Any], repo_root: Path) -> tuple[s
     return skill_name, resolved_script
 
 
+OWN_PLUGIN_NAMESPACE = "antigravity-guard"
+
+
+def _skill_tool_name(raw: str) -> str:
+    """Normalises a `Skill` tool name; keeps a foreign `plugin:` namespace so it cannot satisfy a bare skill."""
+    name = raw.strip()
+    namespace, sep, bare = name.rpartition(":")
+    if sep and namespace.strip().lower() == OWN_PLUGIN_NAMESPACE:
+        return bare.strip()
+    return name
+
+
 def _extract_receipt_event(tool_name: str, args: dict[str, Any], repo_root: Path) -> dict[str, Any] | None:
     """Identifies skill or subagent activation metadata from one PostToolUse tool call."""
     if tool_name in {"read_file", "view_file", "Read"}:
@@ -193,7 +205,7 @@ def _extract_receipt_event(tool_name: str, args: dict[str, Any], repo_root: Path
         skill, script_path = extract_skill_from_command(args, repo_root)
         return {"skill": skill, "path": script_path} if skill else None
     if tool_name == "Skill":
-        skill = str(args.get("skill") or "").strip().rsplit(":", 1)[-1]
+        skill = _skill_tool_name(str(args.get("skill") or ""))
         return {"skill": skill, "path": None} if skill else None
     if tool_name in {"invoke_subagent", "Agent", "Task"}:
         type_name = str(args.get("TypeName") or args.get("subagent_type") or "subagent").strip()
@@ -210,7 +222,7 @@ RECEIPT_KEEP_LINES = 2000
 def _rotate_jsonl(target: Path, *, keep_lines: int | None = None) -> None:
     """Trims `target` to its newest `keep_lines` complete lines via an atomic replace."""
     keep_lines = RECEIPT_KEEP_LINES if keep_lines is None else keep_lines
-    lines = target.read_text(encoding="utf-8").splitlines()
+    lines = target.read_text(encoding="utf-8", errors="replace").splitlines()
     if len(lines) <= keep_lines:
         return
     tmp = target.with_name(f"{target.name}.{os.getpid()}.tmp")
@@ -247,10 +259,16 @@ def _append_footer_line(git_dir: Path, footer_line: str) -> None:
     """Appends a validated-by footer to `<git-dir>/SKILL_FOOTERS` without duplicates."""
     footer_file = git_dir / "SKILL_FOOTERS"
     footer_file.parent.mkdir(parents=True, exist_ok=True)
-    existing = footer_file.read_text(encoding="utf-8").splitlines() if footer_file.is_file() else []
-    if footer_line not in existing:
+    with _receipt_lock(footer_file):
+        existing = (
+            footer_file.read_text(encoding="utf-8", errors="replace").splitlines() if footer_file.is_file() else []
+        )
+        if footer_line in existing:
+            return
         existing.append(footer_line)
-        footer_file.write_text("\n".join(existing[-RECEIPT_KEEP_LINES:]) + "\n", encoding="utf-8")
+        tmp = footer_file.with_name(f"{footer_file.name}.{os.getpid()}.tmp")
+        tmp.write_text("\n".join(existing[-RECEIPT_KEEP_LINES:]) + "\n", encoding="utf-8")
+        os.replace(tmp, footer_file)
 
 
 def _file_sha256(path: Path | None) -> str:
