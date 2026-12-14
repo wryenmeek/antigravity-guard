@@ -10,6 +10,7 @@ import os
 import re
 import subprocess
 import sys
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -18,8 +19,8 @@ from antigravity_guard.skill_receipts import (
     SESSION_TRAILER_ALTERNATION,
     _clean_env,
     _git_files,
-    _is_claude_payload,
     _resolve_repo_root,
+    payload_is_claude,
 )
 
 _UUID4_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$")
@@ -85,11 +86,8 @@ def _parent_has_subagent_invocation(parent_log: Path, subagent_uuid: str) -> boo
 
 
 def _is_valid_subagent_id(subagent_id: Any) -> bool:
-    """A UUIDv4 (Antigravity conversation) or a 17-hex Claude Code agent ID."""
-    if not isinstance(subagent_id, str):
-        return False
-    clean = subagent_id.strip().lower()
-    return bool(_UUID4_RE.match(clean) or _CLAUDE_AGENT_ID_RE.match(clean))
+    """`subagent_conversation_id` is strictly an Antigravity conversation UUIDv4."""
+    return isinstance(subagent_id, str) and bool(_UUID4_RE.match(subagent_id.strip().lower()))
 
 
 def _entry_is_error(entry: dict[str, Any]) -> bool:
@@ -134,13 +132,38 @@ def _verify_claude_subagent(agent_id: str, parent_transcript: Path | None) -> li
     return []
 
 
+def _corroborate_claude(evidence: dict[str, Any], parent_transcript: Path | None) -> list[str]:
+    """Corroborator for `harness: "claude"`: `agent_id` is a 17-hex Claude agent ID."""
+    agent_id = evidence.get("agent_id")
+    clean = agent_id.strip().lower() if isinstance(agent_id, str) else ""
+    if not _CLAUDE_AGENT_ID_RE.match(clean):
+        return [f"review_evidence (claude) needs a 17-hex agent_id: {agent_id!r}"]
+    return _verify_claude_subagent(clean, parent_transcript)
+
+
+# harness tag -> corroborator over one `review_evidence` object; other harnesses register here.
+CORROBORATORS: dict[str, Callable[[dict[str, Any], Path | None], list[str]]] = {"claude": _corroborate_claude}
+
+
+def _validate_review_evidence(evidence: Any, verify_transcripts: bool, parent_transcript: Path | None) -> list[str]:
+    if not isinstance(evidence, dict):
+        return [f"review_evidence must be an object, got {type(evidence).__name__}"]
+    harness = str(evidence.get("harness") or "")
+    corroborate = CORROBORATORS.get(harness)
+    if corroborate is None:
+        return [f"review_evidence has unknown harness {harness!r} (known: {sorted(CORROBORATORS)})"]
+    if not verify_transcripts:
+        # Shape only; corroboration against transcripts is deferred like the UUID path.
+        agent_id = evidence.get("agent_id")
+        return [] if isinstance(agent_id, str) and agent_id.strip() else ["review_evidence needs a non-empty agent_id"]
+    return corroborate(evidence, parent_transcript)
+
+
 def _verify_subagent_transcript(subagent_id: Any, parent_transcript: Path | None) -> list[str]:
-    """Validates the subagent ID shape, its local transcript file, and the parent invocation link (S2)."""
+    """Validates the Antigravity subagent UUIDv4, its local transcript file, and the parent invocation link (S2)."""
     if not _is_valid_subagent_id(subagent_id):
-        return [f"Invalid subagent_conversation_id (need UUIDv4 or 17-hex Claude agent ID): {subagent_id!r}"]
+        return [f"Invalid subagent_conversation_id (need Antigravity UUIDv4): {subagent_id!r}"]
     clean_id = str(subagent_id).strip().lower()
-    if _CLAUDE_AGENT_ID_RE.match(clean_id):
-        return _verify_claude_subagent(clean_id, parent_transcript)
     brain_root = Path(os.path.expanduser("~/.gemini/antigravity/brain")).resolve()
     sub_log = (brain_root / clean_id / ".system_generated" / "logs" / "transcript.jsonl").resolve()
     if not sub_log.is_relative_to(brain_root) or not sub_log.is_file():
@@ -244,15 +267,23 @@ def _verify_acceptance_criterion(ac: dict[str, Any], repo_root: Path) -> list[st
 
 def _validate_subagent_field(
     ledger_name: str,
-    sub_id: Any,
+    data: dict[str, Any],
     verify_transcripts: bool,
     parent_transcript: Path | None,
 ) -> list[str]:
+    """A ledger needs a strict Antigravity UUIDv4 and/or harness-tagged `review_evidence`."""
+    sub_id = data.get("subagent_conversation_id")
+    evidence = data.get("review_evidence")
+    errors: list[str] = []
+    if evidence is not None:
+        errors.extend(_validate_review_evidence(evidence, verify_transcripts, parent_transcript))
+        if not sub_id:
+            return errors
     if verify_transcripts:
-        return _verify_subagent_transcript(sub_id, parent_transcript)
+        return [*errors, *_verify_subagent_transcript(sub_id, parent_transcript)]
     if not _is_valid_subagent_id(sub_id):
-        return [f"{ledger_name} has invalid subagent_conversation_id (UUIDv4 or 17-hex agent ID): {sub_id!r}"]
-    return []
+        errors.append(f"{ledger_name} has invalid subagent_conversation_id (need Antigravity UUIDv4): {sub_id!r}")
+    return errors
 
 
 def _validate_ledger_entries(ledger_name: str, data: dict[str, Any], repo_root: Path) -> list[str]:
@@ -298,9 +329,7 @@ def validate_audit_ledger(
         return [f"{ledger_path.name} has unknown audit_phase: {phase!r}"]
 
     return [
-        *_validate_subagent_field(
-            ledger_path.name, data.get("subagent_conversation_id"), verify_transcripts, parent_transcript
-        ),
+        *_validate_subagent_field(ledger_path.name, data, verify_transcripts, parent_transcript),
         *_validate_ledger_entries(ledger_path.name, data, repo_root),
     ]
 
@@ -467,7 +496,7 @@ def _session_commit_files(repo_root: Path, conv_id: str) -> list[str]:
     return [line.strip() for line in res.stdout.splitlines() if line.strip()]
 
 
-def handle_stop_hook(stdin_text: str | None = None) -> dict[str, Any]:
+def handle_stop_hook(stdin_text: str | None = None, harness: str | None = None) -> dict[str, Any]:
     """Stop hook reminding once if session commits leave SEEDED_OPEN/failing audits.
 
     Accepts Antigravity payloads (`conversationId`, `continuationActive`, `transcriptPath`, replies `continue`) and
@@ -481,7 +510,7 @@ def handle_stop_hook(stdin_text: str | None = None) -> dict[str, Any]:
     if not isinstance(payload, dict) or payload.get("continuationActive") or payload.get("stop_hook_active"):
         return {}
 
-    is_claude = _is_claude_payload(payload)
+    is_claude = payload_is_claude(payload, harness)
     conv_id = str(payload.get("conversationId") or payload.get("session_id") or "").strip()
     raw_cwd = payload.get("cwd") or (payload.get("workspacePaths") or [None])[0]
     if not raw_cwd:

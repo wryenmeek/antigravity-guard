@@ -39,8 +39,9 @@ jobs:
           TAG_VER="${TAG_NAME#v}"
           PKG_VER="$(uv run --locked python -c 'import tomllib; print(tomllib.load(open("pyproject.toml", "rb"))["project"]["version"])')"
           PLG_VER="$(uv run --locked python -c 'import json; print(json.load(open("plugin/plugin.json"))["version"])')"
-          if [ "$TAG_VER" != "$PKG_VER" ] || [ "$TAG_VER" != "$PLG_VER" ]; then
-            echo "Version mismatch: tag=$TAG_VER pyproject=$PKG_VER plugin=$PLG_VER" >&2
+          CLD_VER="$(uv run --locked python -c 'import json; print(json.load(open(".claude-plugin/plugin.json"))["version"])')"
+          if [ "$TAG_VER" != "$PKG_VER" ] || [ "$TAG_VER" != "$PLG_VER" ] || [ "$TAG_VER" != "$CLD_VER" ]; then
+            echo "Version mismatch: tag=$TAG_VER pyproject=$PKG_VER plugin=$PLG_VER claude-plugin=$CLD_VER" >&2
             exit 1
           fi
 

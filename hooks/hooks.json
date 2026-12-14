@@ -3,18 +3,18 @@
     "PreToolUse": [
       {
         "matcher": "Bash|mcp__.*merge_pull_request",
-        "hooks": [{ "type": "command", "command": "antigravity-guard hook-pre-tool || { echo \"antigravity-guard hook-pre-tool failed or is not installed; blocking (fail closed).\" >&2; exit 2; }", "timeout": 60 }]
+        "hooks": [{ "type": "command", "command": "antigravity-guard hook-pre-tool --harness claude || { echo \"antigravity-guard hook-pre-tool --harness claude failed or is not installed; blocking (fail closed).\" >&2; exit 2; }", "timeout": 60 }]
       }
     ],
     "PostToolUse": [
       {
         "matcher": "Bash|Read|Skill|Agent|Task",
-        "hooks": [{ "type": "command", "command": "antigravity-guard hook-post-tool", "timeout": 30 }]
+        "hooks": [{ "type": "command", "command": "antigravity-guard hook-post-tool --harness claude", "timeout": 30 }]
       }
     ],
     "Stop": [
       {
-        "hooks": [{ "type": "command", "command": "antigravity-guard hook-stop", "timeout": 30 }]
+        "hooks": [{ "type": "command", "command": "antigravity-guard hook-stop --harness claude", "timeout": 30 }]
       }
     ]
   }

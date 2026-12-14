@@ -323,9 +323,17 @@ def _is_claude_payload(payload: dict[str, Any]) -> bool:
     return "toolCall" not in payload and ("hook_event_name" in payload or "tool_name" in payload)
 
 
-def capture_post_tool_skill_receipt(payload: dict[str, Any], repo_root: Path) -> dict[str, Any] | None:
+def payload_is_claude(payload: dict[str, Any], harness: str | None = None) -> bool:
+    """An explicit `--harness` wins; payload-shape sniffing is only the fallback for callers that pass none."""
+    return harness == "claude" if harness is not None else _is_claude_payload(payload)
+
+
+def capture_post_tool_skill_receipt(
+    payload: dict[str, Any], repo_root: Path, harness: str | None = None
+) -> dict[str, Any] | None:
     """Evaluates a PostToolUse hook payload and writes a matching skill/subagent receipt."""
-    if _is_claude_payload(payload):
+    is_claude = payload_is_claude(payload, harness)
+    if is_claude:
         tool_name = str(payload.get("tool_name") or "")
         raw_args = payload.get("tool_input")
         session_id = str(payload.get("session_id") or "")
@@ -338,7 +346,7 @@ def capture_post_tool_skill_receipt(payload: dict[str, Any], repo_root: Path) ->
     event = _extract_receipt_event(tool_name, args, repo_root)
     if event is None:
         return None
-    response = payload.get("tool_response") if _is_claude_payload(payload) else None
+    response = payload.get("tool_response") if is_claude else None
     if isinstance(response, dict) and response.get("success") is False:
         return None  # a failed activation is not evidence the skill ran
 

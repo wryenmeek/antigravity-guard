@@ -161,9 +161,18 @@ def _add_maintenance_commands(subparsers: argparse._SubParsersAction[argparse.Ar
     p_prune.add_argument("--cwd", type=str, default=None, help="Target repository directory")
     p_prune.add_argument("--quiet", action="store_true", help="Suppress verbose output")
 
-    subparsers.add_parser("hook-pre-tool", help="Antigravity PreToolUse hook handler")
-    subparsers.add_parser("hook-post-tool", help="Antigravity PostToolUse hook handler")
-    subparsers.add_parser("hook-stop", help="Antigravity Stop hook handler")
+    for hook_cmd, hook_help in (
+        ("hook-pre-tool", "PreToolUse hook handler"),
+        ("hook-post-tool", "PostToolUse hook handler"),
+        ("hook-stop", "Stop hook handler"),
+    ):
+        p_hook = subparsers.add_parser(hook_cmd, help=hook_help)
+        p_hook.add_argument(
+            "--harness",
+            choices=("antigravity", "claude"),
+            default="antigravity",
+            help="Payload dialect of the calling harness (default: antigravity)",
+        )
 
     p_val = subparsers.add_parser("validate-plugin", help="Validate plugin manifest and assets")
     p_val.add_argument("--repo-root", type=Path, default=None, help="Repository root containing plugin/")
@@ -380,9 +389,9 @@ def main() -> None:
         "audit-skills": lambda: _run_audit_skills(args),
         "init-skills": lambda: _run_init_skills(args),
         "discover-skills": lambda: _run_discover_skills(args),
-        "hook-pre-tool": lambda: (handle_pre_tool_hook(), 0)[1],
-        "hook-post-tool": lambda: (handle_post_tool_hook(), 0)[1],
-        "hook-stop": lambda: (handle_stop_hook_cli(), 0)[1],
+        "hook-pre-tool": lambda: (handle_pre_tool_hook(args.harness), 0)[1],
+        "hook-post-tool": lambda: (handle_post_tool_hook(args.harness), 0)[1],
+        "hook-stop": lambda: (handle_stop_hook_cli(args.harness), 0)[1],
         "validate-plugin": lambda: _run_validate_plugin(args),
         "sync-plugin": lambda: _run_sync_plugin(args),
     }

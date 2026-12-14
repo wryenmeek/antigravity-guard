@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import io
 import json
 from pathlib import Path
@@ -189,3 +190,40 @@ def test_claude_failed_skill_activation_records_no_receipt(tmp_path: Path) -> No
     assert capture_post_tool_skill_receipt(payload, tmp_path) is None
     payload["tool_response"] = {"success": True}
     assert capture_post_tool_skill_receipt(payload, tmp_path) is not None
+
+
+def _run_pre_harness(payload: dict[str, Any], harness: str | None) -> dict[str, Any]:
+    out = io.StringIO()
+    with patch("sys.stdin", io.StringIO(json.dumps(payload))), patch("sys.stdout", out):
+        hooks.handle_pre_tool_hook(harness)
+    return json.loads(out.getvalue())
+
+
+def test_explicit_harness_claude_routes_claude_payload(tmp_path: Path) -> None:
+    result = _run_pre_harness(_bash("git status", str(tmp_path)), "claude")
+    assert "permissionDecision" not in json.dumps(result) or "deny" not in json.dumps(result)
+
+
+def test_explicit_harness_claude_denies_antigravity_shaped_payload() -> None:
+    result = _run_pre_harness({"toolCall": {"name": "run_command", "args": {"CommandLine": "ls"}}}, "claude")
+    assert result["hookSpecificOutput"]["permissionDecision"] == "deny"
+
+
+def test_explicit_harness_antigravity_does_not_sniff_claude_payload(tmp_path: Path) -> None:
+    result = _run_pre_harness(_bash("git status", str(tmp_path)), "antigravity")
+    assert "deny" in json.dumps(result)
+
+
+def test_hooks_json_and_cli_pass_explicit_harness_flag() -> None:
+    import antigravity_guard.cli as guard_cli
+
+    config = json.loads((Path(__file__).parents[2] / "hooks" / "hooks.json").read_text(encoding="utf-8"))
+    commands = [h["command"] for event in config["hooks"].values() for entry in event for h in entry["hooks"]]
+    assert commands and all("--harness claude" in c for c in commands)
+    with (
+        patch("sys.argv", ["antigravity-guard", "hook-stop", "--harness", "claude"]),
+        patch.object(guard_cli, "handle_stop_hook_cli") as stop,
+        contextlib.suppress(SystemExit),
+    ):
+        guard_cli.main()
+    stop.assert_called_once_with("claude")

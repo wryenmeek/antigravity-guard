@@ -19,10 +19,10 @@ from antigravity_guard.skill_receipts import (
     SESSION_ID_SAFE_RE,
     SESSION_TRAILER_ALTERNATION,
     SessionTrailerLabel,
-    _is_claude_payload,
     _resolve_repo_root,
     capture_post_tool_skill_receipt,
     collect_pending_footers,
+    payload_is_claude,
     verify_skills,
 )
 
@@ -848,8 +848,11 @@ def _deny_unparseable(reason: str) -> dict[str, Any]:
     }
 
 
-def handle_pre_tool_hook() -> None:
-    """PreToolUse stdin/stdout JSON hook entrypoint; denies input it cannot classify instead of allowing it."""
+def handle_pre_tool_hook(harness: str | None = None) -> None:
+    """PreToolUse stdin/stdout JSON hook entrypoint; denies input it cannot classify instead of allowing it.
+
+    `harness` is the explicit `--harness` routing; None falls back to payload-shape sniffing.
+    """
     try:
         payload = json.load(sys.stdin)
     except Exception:
@@ -859,7 +862,9 @@ def handle_pre_tool_hook() -> None:
         sys.stdout.write(json.dumps(_deny_unparseable("antigravity-guard received a non-object PreToolUse payload.")))
         return
     try:
-        if _is_claude_payload(payload):
+        if harness == "claude" and "toolCall" in payload:
+            result = _deny_unparseable("antigravity-guard --harness claude received an Antigravity-shaped payload.")
+        elif payload_is_claude(payload, harness):
             result = _render_claude_pre_tool(_evaluate_pre_tool_payload(_normalize_claude_pre_tool(payload)), payload)
         elif "toolCall" in payload:
             # The Claude marker is set only by our own normaliser; never trust it from raw Antigravity input.
@@ -875,7 +880,7 @@ def handle_pre_tool_hook() -> None:
     sys.stdout.write(json.dumps(result))
 
 
-def handle_post_tool_hook() -> None:
+def handle_post_tool_hook(harness: str | None = None) -> None:
     """Antigravity PostToolUse hook capturing skill receipts and auto-pruning merged worktrees."""
     try:
         payload = json.load(sys.stdin)
@@ -887,7 +892,7 @@ def handle_post_tool_hook() -> None:
         sys.stdout.write(json.dumps({}))
         return
     original = payload
-    if _is_claude_payload(payload):
+    if payload_is_claude(payload, harness):
         payload = _normalize_claude_pre_tool(payload)
 
     tool_call = payload.get("toolCall") or {}
@@ -910,11 +915,11 @@ def handle_post_tool_hook() -> None:
 
     trusted = resolve_trusted_cwd(raw_cwd) if raw_cwd else None
     if trusted:
-        capture_post_tool_skill_receipt(original, _resolve_repo_root(trusted))
+        capture_post_tool_skill_receipt(original, _resolve_repo_root(trusted), harness)
 
     sys.stdout.write(json.dumps({}))
 
 
-def handle_stop_hook_cli() -> None:
-    """Antigravity Stop stdin/stdout JSON hook entrypoint."""
-    sys.stdout.write(json.dumps(handle_stop_hook()))
+def handle_stop_hook_cli(harness: str | None = None) -> None:
+    """Stop stdin/stdout JSON hook entrypoint."""
+    sys.stdout.write(json.dumps(handle_stop_hook(harness=harness)))

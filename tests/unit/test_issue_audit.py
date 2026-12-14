@@ -585,25 +585,44 @@ def test_stop_hook_falls_back_to_head_when_no_default_branch_exists(tmp_path: Pa
     assert stop_res.get("decision") == "continue"
 
 
-def test_claude_subagent_id_verified_against_parent_transcript(tmp_path):
+def test_claude_review_evidence_corroborated_against_parent_transcript(tmp_path):
     from antigravity_guard import issue_audit
 
     agent_id = "a1b2c3d4e5f607182"
+    evidence = {"harness": "claude", "agent_id": agent_id}
     parent = tmp_path / "sess.jsonl"
     sub_dir = tmp_path / "sess" / "subagents"
     sub_dir.mkdir(parents=True)
+    check = issue_audit._validate_review_evidence
 
     # No parent transcript, missing subagent log, then unreported agent: all rejected.
-    assert issue_audit._verify_subagent_transcript(agent_id, None)
+    assert check(evidence, True, None)
     parent.write_text("{}\n", encoding="utf-8")
-    assert issue_audit._verify_subagent_transcript(agent_id, parent)
+    assert check(evidence, True, parent)
     (sub_dir / f"agent-{agent_id}.jsonl").write_text("{}\n", encoding="utf-8")
-    assert issue_audit._verify_subagent_transcript(agent_id, parent)
+    assert check(evidence, True, parent)
 
     # Parent reports the agent in a toolUseResult: accepted.
     parent.write_text(json.dumps({"toolUseResult": {"agentId": agent_id}}) + "\n", encoding="utf-8")
-    assert issue_audit._verify_subagent_transcript(agent_id, parent) == []
-    assert issue_audit._verify_subagent_transcript("not-an-id", parent)
+    assert check(evidence, True, parent) == []
+    assert check({"harness": "claude", "agent_id": "not-an-id"}, True, parent)
+    assert check({"harness": "mystery", "agent_id": agent_id}, False, None)
+    assert check("nope", False, None)
+    assert check({"harness": "claude", "agent_id": ""}, False, None)
+    assert check(evidence, False, None) == []
+
+
+def test_top_level_subagent_id_is_strict_uuid_not_claude_hex(tmp_path):
+    from antigravity_guard import issue_audit
+
+    assert not issue_audit._is_valid_subagent_id("a1b2c3d4e5f607182")
+    assert issue_audit._verify_subagent_transcript("a1b2c3d4e5f607182", None)
+    data = {"subagent_conversation_id": "a1b2c3d4e5f607182"}
+    assert issue_audit._validate_subagent_field("l.json", data, False, None)
+    ok = {"review_evidence": {"harness": "claude", "agent_id": "a1b2c3d4e5f607182"}}
+    assert issue_audit._validate_subagent_field("l.json", ok, False, None) == []
+    both = dict(ok, subagent_conversation_id="bad")
+    assert issue_audit._validate_subagent_field("l.json", both, False, None)
 
 
 def test_claude_parent_reports_agent_streams_and_handles_oserror(tmp_path: Path) -> None:
