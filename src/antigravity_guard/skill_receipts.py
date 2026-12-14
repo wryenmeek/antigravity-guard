@@ -338,6 +338,9 @@ def capture_post_tool_skill_receipt(payload: dict[str, Any], repo_root: Path) ->
     event = _extract_receipt_event(tool_name, args, repo_root)
     if event is None:
         return None
+    response = payload.get("tool_response") if _is_claude_payload(payload) else None
+    if isinstance(response, dict) and response.get("success") is False:
+        return None  # a failed activation is not evidence the skill ran
 
     extra: dict[str, Any] = {}
     if event.get("typeName"):
@@ -488,17 +491,17 @@ def load_skill_receipts(
         if session_id and use_time_fallback
         else None
     )
-    plugin_rows: list[dict[str, Any]] = []
-    for row in raw_plugin_rows:
-        if sids:
-            row_sid = str(row.get("sessionId") or "").strip().lower()
-            row_epoch = _parse_row_epoch(row)
-            if row_sid not in sids and (
-                subagent_since is None or row_epoch is None or row_epoch < subagent_since - 5.0
-            ):
-                continue
-        plugin_rows.append(row)
-    return [*repo_rows, *plugin_rows]
+
+    def _in_scope(row: dict[str, Any]) -> bool:
+        if not sids:
+            return True
+        row_sid = str(row.get("sessionId") or "").strip().lower()
+        if row_sid in sids:
+            return True
+        row_epoch = _parse_row_epoch(row)
+        return subagent_since is not None and row_epoch is not None and row_epoch >= subagent_since - 5.0
+
+    return [row for row in [*repo_rows, *raw_plugin_rows] if _in_scope(row)]
 
 
 def _footer_matches_session(
@@ -543,12 +546,12 @@ def collect_pending_footers(
     return [entry[1] for entry in newest_by_skill.values()]
 
 
-def _git_files(repo_root: Path, staged_only: bool) -> list[str]:
-    """Returns staged paths (excluding deletions) or all tracked files inside `repo_root`."""
+def _git_files(repo_root: Path, staged_only: bool) -> list[str] | None:
+    """Returns staged paths (excluding deletions) or all tracked files inside `repo_root`; None if git failed."""
     args = ["diff", "--cached", "--name-only", "--diff-filter=ACMR"] if staged_only else ["ls-files"]
     out = _run_git(repo_root, *args, timeout=10)
     if out is None:
-        return []
+        return None
     return [line.strip() for line in out.splitlines() if line.strip()]
 
 
@@ -832,6 +835,8 @@ def verify_skills(
     cfg = json.loads(config_file.read_text(encoding="utf-8"))
     rules = [r for r in (cfg.get("rules", []) if isinstance(cfg, dict) else []) if isinstance(r, dict)]
     files = _git_files(repo_root, staged_only=staged_only)
+    if files is None:
+        return False, "Could not list changed files (git failed); refusing to treat unknown state as passing."
     allowed_sessions, has_explicit_children = _allowed_session_ids(session_id, transcript_path)
     receipts = load_skill_receipts(
         repo_root,

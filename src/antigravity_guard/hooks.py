@@ -5,6 +5,7 @@ from __future__ import annotations
 import contextlib
 import importlib
 import json
+import os
 import re
 import shlex
 import sys
@@ -442,6 +443,78 @@ def _insert_into_commit_segment(cmd_line: str, addition: str) -> str | None:
     return None
 
 
+def _join_static_dir(base: str, target: str) -> str | None:
+    """Joins `target` onto `base`; None when `target` cannot be resolved without running a shell."""
+    if target == "-" or any(ch in target for ch in "$`"):
+        return None
+    return os.path.normpath(os.path.join(base, os.path.expanduser(target)))
+
+
+def _git_dash_c_dir(seg: list[str], cur: str) -> str | None:
+    """Applies the leading `git -C <dir>` options of a segment to `cur`."""
+    idx, target = 1, cur
+    while idx < len(seg) and seg[idx].startswith("-"):
+        if seg[idx] == "-C" and idx + 1 < len(seg):
+            joined = _join_static_dir(target, seg[idx + 1])
+            if joined is None:
+                return None
+            target = joined
+        idx += 2 if seg[idx] in _GIT_ARG_FLAGS else 1
+    return target
+
+
+def _commit_target_dir(segments: list[list[str]], base_cwd: str | None) -> str | None:
+    """Directory a `git commit` segment really runs in, following earlier `cd <dir>` and `git -C <dir>`.
+
+    Returns None when the base is unknown or a target cannot be resolved statically, so the caller denies
+    instead of gating the wrong repository.
+    """
+    cur = base_cwd
+    for seg in segments:
+        if cur is None:
+            return None
+        if Path(seg[0]).name in {"cd", "pushd"}:
+            args = [t for t in seg[1:] if t != "--"]
+            cur = _join_static_dir(cur, args[0]) if args else None
+            continue
+        sub = _git_subcommand(seg)
+        if sub and sub[0] == "commit":
+            return _git_dash_c_dir(seg, cur)
+    return cur
+
+
+def _untrusted_commit_dir_denial() -> dict[str, Any]:
+    return {
+        "decision": "deny",
+        "reason": (
+            "[ANTIGRAVITY COMMIT GUARD BLOCKED]\nCould not determine a trusted repository directory for this "
+            "commit, so receipts and audits cannot be checked. Run `git commit` from the repository directory "
+            "with a literal path (no variables, `cd -`, or untrusted cwd)."
+        ),
+    }
+
+
+def _run_commit_pre_gates(
+    cmd_line: str,
+    conv_id: str,
+    raw_cwd: str | None,
+    payload: dict[str, Any],
+    segments: list[list[str]] | None,
+    commit_args: list[str] | None,
+) -> tuple[str | None, str | None, dict[str, Any] | None]:
+    """Resolves the commit's real directory and runs the gates; returns `(trusted_cwd, transcript, denial)`."""
+    target_dir = _commit_target_dir(segments if segments is not None else _split_shell_segments(cmd_line), raw_cwd)
+    trusted_cwd = resolve_trusted_cwd(target_dir) if target_dir else None
+    if trusted_cwd is None:
+        return None, None, _untrusted_commit_dir_denial()
+    raw_transcript = payload.get("transcriptPath")
+    transcript_path = str(raw_transcript) if raw_transcript else None
+    denial = _check_commit_gates(
+        cmd_line, conv_id, trusted_cwd, payload, segments, commit_args, transcript_path=transcript_path
+    )
+    return trusted_cwd, transcript_path, denial
+
+
 def _handle_commit_hook(
     cmd_line: str,
     conv_id: str,
@@ -451,17 +524,8 @@ def _handle_commit_hook(
     commit_args: list[str] | None = None,
 ) -> dict[str, Any] | None:
     """Enforces commit pre-gates, `-F` path-traversal safety, and trailer/footer injection."""
-    trusted_cwd = resolve_trusted_cwd(raw_cwd) if raw_cwd else None
-    raw_transcript = payload.get("transcriptPath")
-    transcript_path = str(raw_transcript) if raw_transcript else None
-    gate_denial = _check_commit_gates(
-        cmd_line,
-        conv_id,
-        trusted_cwd,
-        payload,
-        segments,
-        commit_args,
-        transcript_path=transcript_path,
+    trusted_cwd, transcript_path, gate_denial = _run_commit_pre_gates(
+        cmd_line, conv_id, raw_cwd, payload, segments, commit_args
     )
     if gate_denial is not None:
         return gate_denial

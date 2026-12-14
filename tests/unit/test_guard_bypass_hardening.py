@@ -507,3 +507,62 @@ def test_every_chained_merge_is_gated_not_only_the_first(monkeypatch: pytest.Mon
     decision = hooks._evaluate_pre_tool_payload(payload)
     assert decision["decision"] == "deny"
     assert seen == [1, 2]
+
+
+@pytest.mark.parametrize(
+    ("cmd", "base", "expected"),
+    [
+        ("git commit -m x", "/repo", "/repo"),
+        ("cd sub && git commit -m x", "/repo", "/repo/sub"),
+        ("cd /other && git commit -m x", "/repo", "/other"),
+        ("cd a && cd -- b && git commit -m x", "/repo", "/repo/a/b"),
+        ("git -C sub commit -m x", "/repo", "/repo/sub"),
+        ("cd a && git -C ../b commit -m x", "/repo", "/repo/b"),
+        ("git -c k=v commit -m x", "/repo", "/repo"),
+        ("pushd sub && git commit -m x", "/repo", "/repo/sub"),
+        ("cd $HOME && git commit -m x", "/repo", None),
+        ("cd - && git commit -m x", "/repo", None),
+        ("cd && git commit -m x", "/repo", None),
+        ("git -C $D commit -m x", "/repo", None),
+        ("git commit -m x", None, None),
+    ],
+)
+def test_commit_target_dir_follows_cd_and_dash_c(cmd: str, base: str | None, expected: str | None) -> None:
+    assert hooks._commit_target_dir(hooks._split_shell_segments(cmd), base) == expected
+
+
+def test_commit_in_unresolvable_dir_is_denied(tmp_path: Path) -> None:
+    result = hooks._handle_commit_hook("cd $SOMEWHERE && git commit -m x", "", str(tmp_path), {})
+    assert result is not None
+    assert result["decision"] == "deny"
+    assert "trusted repository directory" in result["reason"]
+
+
+def test_commit_without_cwd_is_denied() -> None:
+    result = hooks._handle_commit_hook("git commit -m x", "", None, {})
+    assert result is not None
+    assert result["decision"] == "deny"
+
+
+def test_issue_audit_fails_closed_when_git_cannot_list_staged(tmp_path: Path) -> None:
+    from antigravity_guard import issue_audit
+
+    with patch("antigravity_guard.issue_audit._git_files", return_value=None):
+        ok, msg = issue_audit.verify_issue_audits(tmp_path, mode="commit", commit_msg="Closes #5")
+    assert not ok
+    assert "git failed" in msg
+
+
+def test_verify_skills_fails_closed_when_git_cannot_list_files(tmp_path: Path) -> None:
+    from antigravity_guard import skill_receipts
+
+    config = tmp_path / ".github" / "required-skills.json"
+    config.parent.mkdir()
+    config.write_text('{"rules": []}', encoding="utf-8")
+    with (
+        patch.object(skill_receipts, "validate_required_skills_config", return_value=[]),
+        patch.object(skill_receipts, "_git_files", return_value=None),
+    ):
+        ok, msg = skill_receipts.verify_skills(tmp_path)
+    assert not ok
+    assert "git failed" in msg

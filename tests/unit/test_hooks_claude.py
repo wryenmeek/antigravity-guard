@@ -174,3 +174,18 @@ def test_claude_plugin_data_env_is_used(tmp_path: Path, monkeypatch: Any) -> Non
     monkeypatch.setenv("CLAUDE_PLUGIN_DATA", str(data))
     _post("Skill", {"skill": "tdd"}, tmp_path)
     assert (data / "skill-receipts.jsonl").is_file()
+
+
+def test_claude_failed_skill_activation_records_no_receipt(tmp_path: Path) -> None:
+    from antigravity_guard.skill_receipts import capture_post_tool_skill_receipt
+
+    payload = {
+        "hook_event_name": "PostToolUse",
+        "session_id": "sid-9",
+        "tool_name": "Skill",
+        "tool_input": {"skill": "tdd"},
+        "tool_response": {"success": False},
+    }
+    assert capture_post_tool_skill_receipt(payload, tmp_path) is None
+    payload["tool_response"] = {"success": True}
+    assert capture_post_tool_skill_receipt(payload, tmp_path) is not None

@@ -7,6 +7,7 @@ import io
 import json
 import os
 import subprocess
+import tempfile
 import unittest
 from unittest.mock import MagicMock, patch
 
@@ -172,6 +173,7 @@ class TestAntigravityTelemetryCli(unittest.TestCase):
             json.dumps(
                 {
                     "conversationId": "53ab9a5b-7ca6-4d25-9e39-21463c3bcd6b",
+                    "cwd": tempfile.gettempdir(),
                     "toolCall": {"name": "run_command", "args": {"CommandLine": "git " + 'commit -m "feat: initial"'}},
                 }
             )
