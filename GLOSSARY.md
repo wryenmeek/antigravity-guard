@@ -40,6 +40,10 @@ _Avoid_: foreign commit, third-party receipt, manual override
 Effective token expenditure after applying the prompt-cache discount to cached input tokens, used as the canonical spend metric on pull requests.
 _Avoid_: raw tokens, total tokens
 
+**Estimated Spend**:
+A priced, labeled approximation of a session's cost derived from a Harness transcript, stating where and when its prices came from. It is never combined with Billed Tokens.
+_Avoid_: billed cost, exact spend, token cost
+
 ### Skill Governance
 
 **Enforcement Gate**:
