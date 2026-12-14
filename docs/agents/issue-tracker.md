@@ -10,7 +10,7 @@ Use the gh CLI with --repo wryenmeek/antigravity-guard.
 - Labels: gh issue edit <number> --add-label "..." --remove-label "..."
 - Close: gh issue close <number>
 
-Include the repository flag on these commands.
+Include the repository flag on these commands. Apply one category, one state, and one `priority:1`–`priority:5` label per `docs/agents/triage-labels.md`.
 
 **PRs as a request surface: no.**
 
