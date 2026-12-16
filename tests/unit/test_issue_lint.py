@@ -107,9 +107,11 @@ def test_lint_issue_skill_ac_parity_and_hitl_strictness(tmp_path: Path) -> None:
     assert "codebase-design" in msg
 
     hitl_body = (
-        "## Blast Radius (infigraph)\nChecked.\n\n"
+        "## Blast Radius (infigraph)\nChecked `src/app/handler.py`.\n\n"
         "Requires manual human curation and private Google Drive upload.\n\n"
-        "## Acceptance Criteria\n- [ ] Documentation: N/A — no doc changes.\n"
+        "## Acceptance Criteria\n"
+        "- [ ] Skill reviews: `tdd`, `code-review`.\n"
+        "- [ ] Documentation: N/A — no doc changes.\n"
     )
     ok_warn, msg_warn = issue_lint.lint_issue_body(hitl_body, tmp_path, labels=["ready-for-agent"], strict=False)
     assert ok_warn
@@ -277,3 +279,82 @@ def test_lint_issue_blocked_by_mismatch_and_all_ready_list(tmp_path: Path) -> No
         assert "missing from `## Blocked by`" in msg
         assert "missing from GitHub blocked_by" in msg
         assert issue_lint._fetch_all_ready_issue_numbers(tmp_path, "o/r") == [20]
+
+
+def test_lint_issue_strict_fails_when_ac_section_or_checklist_missing(tmp_path: Path) -> None:
+    """`--strict` fails closed when `## Acceptance Criteria` or `- [ ]` checklist items are missing (#114)."""
+    _write_required_skills(tmp_path)
+    no_ac_body = (
+        "## Blast Radius\ninfigraph\n### Skill Review Criteria\n- `tdd`\nDocumentation: N/A — no doc changes.\n"
+    )
+    ok_non_strict, _ = issue_lint.lint_issue_body(no_ac_body, tmp_path, strict=False)
+    assert not ok_non_strict  # _check_skill_ac_parity catches missing AC when Skill Review Criteria is present
+
+    vacuous_no_ac = "## Blast Radius\ninfigraph\nDocumentation: N/A — no doc changes.\n"
+    ok_nonstrict_vacuous, _ = issue_lint.lint_issue_body(vacuous_no_ac, tmp_path, strict=False)
+    assert ok_nonstrict_vacuous
+
+    ok_strict, msg_strict = issue_lint.lint_issue_body(vacuous_no_ac, tmp_path, strict=True)
+    assert not ok_strict
+    assert "Acceptance Criteria" in msg_strict
+    assert "- [ ]" in msg_strict
+
+    empty_ac_body = (
+        "## Blast Radius\ninfigraph\n"
+        "## Acceptance Criteria\n"
+        "Prose without any checklist item. Documentation: N/A — no doc changes.\n"
+    )
+    ok_empty_ac, msg_empty_ac = issue_lint.lint_issue_body(empty_ac_body, tmp_path, strict=True)
+    assert not ok_empty_ac
+    assert "- [ ]" in msg_empty_ac
+
+
+def test_lint_issue_strict_fails_on_vacuous_skill_match(tmp_path: Path) -> None:
+    """`--strict` fails closed when no required skills match and `### Skill Review Criteria` is absent (#114)."""
+    _write_required_skills(tmp_path)
+    vacuous_body = "## Blast Radius\ninfigraph\n## Acceptance Criteria\n- [ ] Documentation: N/A — no doc changes.\n"
+    ok_non_strict, _ = issue_lint.lint_issue_body(vacuous_body, tmp_path, strict=False)
+    assert ok_non_strict
+
+    ok_strict, msg_strict = issue_lint.lint_issue_body(vacuous_body, tmp_path, strict=True)
+    assert not ok_strict
+    assert "ready-for-human" in msg_strict
+    assert "Skill Review Criteria" in msg_strict
+
+
+def test_lint_issue_strict_passes_for_valid_issues(tmp_path: Path) -> None:
+    """Valid `ready-for-agent` issues with ACs and matched skills or explicit Skill Review Criteria pass `--strict` (#114)."""
+    _write_required_skills(tmp_path)
+    with_matched_paths = (
+        "## Blast Radius\ninfigraph checked `src/app/handler.py`.\n"
+        "## Acceptance Criteria\n"
+        "- [ ] Skill reviews: `tdd`, `code-review`.\n"
+        "- [ ] Documentation: N/A — no doc changes.\n"
+    )
+    ok_paths, msg_paths = issue_lint.lint_issue_body(with_matched_paths, tmp_path, strict=True)
+    assert ok_paths, msg_paths
+
+    with_explicit_criteria = (
+        "## Blast Radius\ninfigraph\n"
+        "### Skill Review Criteria\n- `tdd`\n"
+        "## Acceptance Criteria\n"
+        "- [ ] Complete `tdd` review.\n"
+        "- [ ] Documentation: N/A — no doc changes.\n"
+    )
+    ok_explicit, msg_explicit = issue_lint.lint_issue_body(with_explicit_criteria, tmp_path, strict=True)
+    assert ok_explicit, msg_explicit
+
+    empty_skill_criteria = (
+        "## Blast Radius\ninfigraph\n"
+        "### Skill Review Criteria\nNone\n"
+        "## Acceptance Criteria\n"
+        "- [ ] Documentation: N/A — no doc changes.\n"
+    )
+    ok_empty_criteria, msg_empty_criteria = issue_lint.lint_issue_body(empty_skill_criteria, tmp_path, strict=True)
+    assert not ok_empty_criteria
+    assert "Skill Review Criteria" in msg_empty_criteria
+
+    ok_human, msg_human = issue_lint.lint_issue_body(
+        empty_skill_criteria, tmp_path, labels=["ready-for-human"], strict=True
+    )
+    assert ok_human, msg_human

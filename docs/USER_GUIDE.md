@@ -40,7 +40,7 @@ Running `antigravity-guard lint-issue` before labeling an issue `ready-for-agent
 
 - **Detects human-only work:** Flags `ready-for-agent` issues that mention manual curation, private uploads, or paid approvals (suggesting `ready-for-human`, or `<!-- lint-issue: allow-hitl -->` if intentional).
 - **Keeps dependency graphs honest:** Cross-checks `## Blocked by` links in the issue text against GitHub's native `blocked_by` edges and catches dependency cycles.
-- **Checks completeness:** Verifies blast-radius notes, documentation criteria, and parity between `### Skill Review Criteria` and `## Acceptance Criteria`.
+- **Checks completeness:** Verifies blast-radius notes, documentation criteria, and parity between `### Skill Review Criteria` and `## Acceptance Criteria`. With `--strict`, also fails closed if `## Acceptance Criteria` lacks `- [ ]` checklist items or if no required skills match and no `### Skill Review Criteria` section is present (catching unsliced specs before `ready-for-agent`).
 
 ### 4. Confidence That Closed Issues Are Truly Complete (`verify-issue`)
 When a PR or commit closes an issue (`Closes #N`), Antigravity Guard checks `.infigraph/reviews/issue_<N>_audit.json` to verify:
