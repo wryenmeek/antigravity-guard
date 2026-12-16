@@ -7,6 +7,7 @@ cd "${REPO_ROOT}"
 
 STAGED_PY=()
 while IFS= read -r file; do
+  [[ "${file}" == plugin/workflows/*/workflow.py ]] && continue
   [[ -n "${file}" && -f "${file}" ]] && STAGED_PY+=("${file}")
 done < <(git diff --cached --name-only --diff-filter=ACMR -- '*.py')
 

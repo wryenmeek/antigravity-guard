@@ -14,7 +14,7 @@
     ],
     "PostToolUse": [
       {
-        "matcher": "run_command|read_file|view_file|invoke_subagent",
+        "matcher": "run_command|read_file|view_file|invoke_subagent|run_workflow",
         "hooks": [
           {
             "type": "command",

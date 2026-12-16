@@ -551,6 +551,182 @@ class TestVerifyPrTelemetry(unittest.TestCase):
         self.assertTrue(passed_ok)
         self.assertIn("ANTIGRAVITY MERGE GUARD PASSED", msg_ok)
 
+    @patch("subprocess.run")
+    @patch.object(vpr, "get_session_telemetry")
+    @patch.object(vpr, "get_pr_commits")
+    def test_post_rolls_up_workflow_and_subagent_child_sessions(self, mock_commits, mock_tel, mock_run):
+        import os
+        import tempfile
+        from pathlib import Path
+
+        parent_id = "11111111-1111-4111-8111-111111111111"
+        child_wf = "22222222-2222-4222-8222-222222222222"
+        child_sub = "33333333-3333-4333-8333-333333333333"
+        child_missing = "44444444-4444-4444-8444-444444444444"
+
+        mock_commits.return_value = [
+            {
+                "oid": "deadbeef1234",
+                "messageHeadline": "feat: workflows",
+                "messageBody": f"Antigravity-Session-ID: {parent_id}",
+            }
+        ]
+
+        def fake_tel(cid):
+            if cid == parent_id:
+                return {
+                    "cid": parent_id,
+                    "turns": 5,
+                    "model": "gemini-4-neon",
+                    "uncached_prompt": 1000,
+                    "cached_prompt": 9000,
+                    "thoughts": 100,
+                    "candidates": 200,
+                    "output_total": 300,
+                    "gross_context": 10300,
+                    "billed_tokens_75": 3550,
+                }
+            if cid in {child_wf, child_sub}:
+                return {
+                    "cid": cid,
+                    "turns": 2,
+                    "model": "gemini-3.8-flash",
+                    "uncached_prompt": 500,
+                    "cached_prompt": 1500,
+                    "thoughts": 50,
+                    "candidates": 50,
+                    "output_total": 100,
+                    "gross_context": 2100,
+                    "billed_tokens_75": 975,
+                }
+            return None
+
+        mock_tel.side_effect = fake_tel
+        mock_run.return_value = MagicMock(returncode=0, stdout="https://github.com/o/r/pull/125#c1", stderr="")
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            logs_dir = Path(tmpdir) / parent_id / ".system_generated" / "logs"
+            logs_dir.mkdir(parents=True)
+            (logs_dir / "transcript.jsonl").write_text(
+                "\n".join(
+                    [
+                        json.dumps(
+                            {
+                                "type": "GENERIC",
+                                "status": "DONE",
+                                "content": f"- [agent:research] Review: done, turn 1 ({child_wf}): ok\n- [agent:research] Missing: done ({child_missing}): ok",
+                            }
+                        ),
+                        json.dumps(
+                            {
+                                "type": "GENERIC",
+                                "status": "DONE",
+                                "content": f"Created the following subagent: {child_sub}",
+                            }
+                        ),
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            with patch.dict(os.environ, {"ANTIGRAVITY_BRAIN_DIR": tmpdir}):
+                ok = vpr.generate_and_post_telemetry(125, repo="o/r")
+
+        self.assertTrue(ok)
+        comment_cmd = mock_run.call_args[0][0]
+        body = comment_cmd[comment_cmd.index("--body") + 1]
+        self.assertIn("**Active Model:** `gemini-4-neon`", body)
+        self.assertIn("**Child Agent**", body)
+        self.assertIn(child_wf, body)
+        self.assertIn(child_sub, body)
+        self.assertNotIn(child_missing, body)
+        self.assertIn('"direct_session_count": 1', body)
+        self.assertIn('"child_session_count": 2', body)
+        self.assertIn('"total_billed_tokens": 5500', body)
+
+    @patch("subprocess.run")
+    @patch.object(vpr, "get_session_telemetry")
+    @patch.object(vpr, "get_pr_commits")
+    def test_post_rolls_up_many_child_agents_by_model_and_deduplicates_direct(self, mock_commits, mock_tel, mock_run):
+        import os
+        import tempfile
+        from pathlib import Path
+
+        parent_id = "11111111-1111-4111-8111-111111111111"
+        child_ids = [f"22222222-2222-4222-8222-{idx:012d}" for idx in range(10)]
+        # child_ids[0] also authored a direct commit -> must not be double-counted as a Child Agent
+        mock_commits.return_value = [
+            {
+                "oid": "aaa111",
+                "messageHeadline": "feat: parent",
+                "messageBody": f"Antigravity-Session-ID: {parent_id}",
+            },
+            {
+                "oid": "bbb222",
+                "messageHeadline": "feat: direct child",
+                "messageBody": f"Antigravity-Session-ID: {child_ids[0]}",
+            },
+        ]
+
+        def fake_tel(cid):
+            if cid == parent_id:
+                return {
+                    "cid": parent_id,
+                    "turns": 10,
+                    "model": "gemini-4-neon",
+                    "uncached_prompt": 1000,
+                    "cached_prompt": 9000,
+                    "thoughts": 100,
+                    "candidates": 200,
+                    "output_total": 300,
+                    "gross_context": 10300,
+                    "billed_tokens_75": 3550,
+                }
+            idx = child_ids.index(cid)
+            return {
+                "cid": cid,
+                "turns": 1,
+                "model": "gemini-3.8-flash" if idx <= 5 else "gemini-4-neon",
+                "uncached_prompt": 100,
+                "cached_prompt": 900,
+                "thoughts": 10,
+                "candidates": 20,
+                "output_total": 30,
+                "gross_context": 1030,
+                "billed_tokens_75": 355,
+            }
+
+        mock_tel.side_effect = fake_tel
+        mock_run.return_value = MagicMock(returncode=0, stdout="https://github.com/o/r/pull/125#c2", stderr="")
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            logs_dir = Path(tmpdir) / parent_id / ".system_generated" / "logs"
+            logs_dir.mkdir(parents=True)
+            log_lines = "\n".join(f"- [agent:research] R{i}: done ({cid}): ok" for i, cid in enumerate(child_ids))
+            (logs_dir / "transcript.jsonl").write_text(
+                json.dumps({"type": "GENERIC", "status": "DONE", "content": log_lines}) + "\n",
+                encoding="utf-8",
+            )
+            with patch.dict(os.environ, {"ANTIGRAVITY_BRAIN_DIR": tmpdir}):
+                ok = vpr.generate_and_post_telemetry(125, repo="o/r")
+
+        self.assertTrue(ok)
+        comment_cmd = mock_run.call_args[0][0]
+        body = comment_cmd[comment_cmd.index("--body") + 1]
+        # 9 remaining child agents: 5 flash (indices 1..5) + 4 neon (indices 6..9)
+        self.assertIn(
+            "**Child Agents (×5)**<br><sub>subagents & workflows</sub> | `gemini-3.8-flash` | 5 | 500 | 4,500 | 90.0% | 50 | 100 | **1,775**",
+            body,
+        )
+        self.assertIn(
+            "**Child Agents (×4)**<br><sub>subagents & workflows</sub> | `gemini-4-neon` | 4 | 400 | 3,600 | 90.0% | 40 | 80 | **1,420**",
+            body,
+        )
+        self.assertIn('"direct_session_count": 2', body)
+        self.assertIn('"child_session_count": 9', body)
+        # 3550 (parent) + 10 * 355 (1 direct child + 9 rolled-up children, no double-count) = 7100
+        self.assertIn('"total_billed_tokens": 7100', body)
+
 
 if __name__ == "__main__":
     unittest.main()

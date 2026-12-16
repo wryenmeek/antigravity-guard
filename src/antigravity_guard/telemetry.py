@@ -14,7 +14,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, NamedTuple
 
-from antigravity_guard import claude_usage
+from antigravity_guard import claude_usage, skill_receipts
 
 RECEIPT_START = "<!-- ANTIGRAVITY-TELEMETRY-RECEIPT-START"
 RECEIPT_END = "ANTIGRAVITY-TELEMETRY-RECEIPT-END -->"
@@ -40,6 +40,12 @@ _DEFAULT_CONV_DIRS = (
     "~/.gemini/antigravity-ide/conversations",
     "~/.gemini/antigravity-cli/conversations",
 )
+_DEFAULT_BRAIN_DIRS = (
+    "~/.gemini/antigravity/brain",
+    "~/.gemini/antigravity-ide/brain",
+    "~/.gemini/antigravity-cli/brain",
+)
+_MAX_INDIVIDUAL_CHILD_ROWS = 8
 
 
 def _cli_mod() -> Any:
@@ -407,6 +413,10 @@ def _aggregate_session_totals(covered_sessions: list[dict[str, Any]]) -> dict[st
     cost = calc_usd_cost(uncached, cached, output)
     savings_pct = (1.0 - (billed / gross)) * 100.0 if gross > 0 else 0.0
     cache_pct = (cached / (uncached + cached) * 100.0) if (uncached + cached) > 0 else 0.0
+    direct_models = [str(s["model"]) for s in covered_sessions if s.get("role") != "Child Agent" and s.get("model")]
+    active_model = (
+        direct_models[-1] if direct_models else str(covered_sessions[-1].get("model", "gemini-3.8-flash-tiered"))
+    )
     return {
         "uncached": uncached,
         "cached": cached,
@@ -419,7 +429,7 @@ def _aggregate_session_totals(covered_sessions: list[dict[str, Any]]) -> dict[st
         "cost": cost,
         "savings_pct": savings_pct,
         "cache_pct": cache_pct,
-        "model": str(covered_sessions[-1].get("model", "gemini-3.8-flash-tiered")),
+        "model": active_model,
     }
 
 
@@ -460,6 +470,60 @@ def _build_estimated_spend_section(estimates: list[dict[str, Any]], source: str)
     )
 
 
+def _format_single_session_row(role_html: str, model: str, metrics: dict[str, Any]) -> str:
+    uncached = int(metrics["uncached_prompt"])
+    cached = int(metrics["cached_prompt"])
+    tot_prompt = uncached + cached
+    hit_pct = (cached / tot_prompt * 100.0) if tot_prompt > 0 else 0.0
+    return (
+        f"| {role_html} | `{model}` | {int(metrics['turns'])} | "
+        f"{uncached:,} | {cached:,} | {hit_pct:.1f}% | "
+        f"{int(metrics['thoughts']):,} | {int(metrics['candidates']):,} | **{int(metrics['billed_tokens_75']):,}** |"
+    )
+
+
+def _format_child_session_rows(children: list[dict[str, Any]]) -> list[str]:
+    if len(children) <= _MAX_INDIVIDUAL_CHILD_ROWS:
+        return [
+            _format_single_session_row(f"**Child Agent**<br><sub>`{str(s['cid'])[:8]}`</sub>", str(s["model"]), s)
+            for s in children
+        ]
+    by_model: dict[str, list[dict[str, Any]]] = {}
+    for s in children:
+        by_model.setdefault(str(s["model"]), []).append(s)
+    rows: list[str] = []
+    for model_name, group in sorted(by_model.items()):
+        agg = {
+            "turns": sum(int(x["turns"]) for x in group),
+            "uncached_prompt": sum(int(x["uncached_prompt"]) for x in group),
+            "cached_prompt": sum(int(x["cached_prompt"]) for x in group),
+            "thoughts": sum(int(x["thoughts"]) for x in group),
+            "candidates": sum(int(x["candidates"]) for x in group),
+            "billed_tokens_75": sum(int(x["billed_tokens_75"]) for x in group),
+        }
+        rows.append(
+            _format_single_session_row(
+                f"**Child Agents (×{len(group)})**<br><sub>subagents & workflows</sub>", model_name, agg
+            )
+        )
+    return rows
+
+
+def _format_session_breakdown_rows(covered_sessions: list[dict[str, Any]]) -> str:
+    direct = [s for s in covered_sessions if s.get("role") != "Child Agent"]
+    children = [s for s in covered_sessions if s.get("role") == "Child Agent"]
+    rows = [
+        _format_single_session_row(
+            f"**{s.get('role', 'Agent')}**<br><sub>`{str(s['cid'])[:8]}`</sub>",
+            str(s["model"]),
+            s,
+        )
+        for s in direct
+    ]
+    rows.extend(_format_child_session_rows(children))
+    return "\n".join(rows)
+
+
 def _build_telemetry_markdown(
     pr_num: int,
     repo_slug: str,
@@ -474,13 +538,16 @@ def _build_telemetry_markdown(
     price_source = claude_spend.price_source if claude_spend else ""
     covered_ids = sorted({str(s["cid"]).lower() for s in covered_sessions})
     external_ids = sorted({e["session_id"] for e in ext_list})
+    direct_count = sum(1 for s in covered_sessions if s.get("role") != "Child Agent")
+    child_count = len(covered_sessions) - direct_count
     receipt_obj = {
         "version": "2.0",
         "pr": pr_num,
         "repo": repo_slug,
         "covered_session_ids": covered_ids,
         "external_session_ids": external_ids,
-        "direct_session_count": len(covered_sessions),
+        "direct_session_count": direct_count,
+        **({"child_session_count": child_count} if child_count else {}),
         "external_session_count": len(ext_list),
         "total_billed_tokens": totals["billed"],
         "cache_hit_pct": round(float(totals["cache_pct"]), 1),
@@ -497,16 +564,7 @@ def _build_telemetry_markdown(
         "verified_at": datetime.now(UTC).isoformat(),
     }
     receipt_block = f"{RECEIPT_START}\n{json.dumps(receipt_obj, indent=2)}\n{RECEIPT_END}"
-    session_rows: list[str] = []
-    for s in covered_sessions:
-        tot_prompt = int(s["uncached_prompt"]) + int(s["cached_prompt"])
-        hit_pct = (int(s["cached_prompt"]) / tot_prompt * 100.0) if tot_prompt > 0 else 0.0
-        session_rows.append(
-            f"| **{s.get('role', 'Agent')}**<br><sub>`{str(s['cid'])[:8]}`</sub> | `{s['model']}` | {s['turns']} | "
-            f"{s['uncached_prompt']:,} | {s['cached_prompt']:,} | {hit_pct:.1f}% | "
-            f"{s['thoughts']:,} | {s['candidates']:,} | **{s['billed_tokens_75']:,}** |"
-        )
-    rows_text = "\n".join(session_rows)
+    rows_text = _format_session_breakdown_rows(covered_sessions)
     ext_section = _build_external_attestation_section(ext_list) + _build_estimated_spend_section(
         estimates or [], price_source
     )
@@ -557,6 +615,26 @@ def _estimate_claude_sessions(external_sessions: list[dict[str, str]]) -> Claude
     return ClaudeSpend(found, source)
 
 
+def _discover_child_sessions(
+    direct_session_ids: set[str],
+    brain_dirs: tuple[str, ...] | None = None,
+) -> list[str]:
+    """Discovers `invoke_subagent` and `run_workflow` child UUIDs from parent session transcripts."""
+    env_dir = os.getenv("ANTIGRAVITY_BRAIN_DIR", "").strip()
+    roots = brain_dirs or ((env_dir,) if env_dir else _DEFAULT_BRAIN_DIRS)
+    direct_lower = {cid.lower() for cid in direct_session_ids}
+    discovered: set[str] = set()
+    for cid in sorted(direct_lower):
+        if not _UUID_SAFE_RE.match(cid):
+            continue
+        for root in roots:
+            transcript = Path(os.path.expanduser(root)) / cid / ".system_generated" / "logs" / "transcript.jsonl"
+            if transcript.is_file():
+                discovered.update(skill_receipts._extract_child_subagent_ids(transcript))
+                break
+    return sorted(discovered - direct_lower)
+
+
 def generate_and_post_telemetry(
     pr_num: int,
     repo: str | None = None,
@@ -583,6 +661,12 @@ def generate_and_post_telemetry(
     if missing or (not covered_sessions and not external_sessions):
         sys.stderr.write(f"Error: Could not resolve telemetry DBs for PR #{pr_num} sessions: {sorted(missing)}\n")
         return False
+
+    for child_cid in _discover_child_sessions(direct_session_ids):
+        child_tel = cli.get_session_telemetry(child_cid)
+        if child_tel:
+            child_tel["role"] = "Child Agent"
+            covered_sessions.append(child_tel)
 
     repo_slug = _resolve_repo_slug(repo, cwd, timeout)
     totals = _aggregate_session_totals(covered_sessions)

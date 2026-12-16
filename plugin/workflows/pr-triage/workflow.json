@@ -1,0 +1,56 @@
+{
+  "name": "pr-triage",
+  "description": "Concurrently discover and pre-fetch open PRs across repos in Python, short-circuit drafts, and fan out 1-turn read-only Flash agents.",
+  "entry": "workflow.py",
+  "args": {
+    "type": "object",
+    "additionalProperties": false,
+    "properties": {
+      "repos": {
+        "type": "array",
+        "items": { "type": "string" },
+        "description": "Explicit list of 'owner/repo' slugs. Defaults to current workspace origin if omitted and no catalog_path is given."
+      },
+      "catalog_path": {
+        "type": "string",
+        "description": "Optional path to a JSON repo-manifest file with shape {\"projects\": [{\"id\": \"...\", \"remote\": \"https://github.com/owner/repo.git\", \"area\": \"...\"}]}."
+      },
+      "project_ids": {
+        "type": "array",
+        "items": { "type": "string" },
+        "description": "Optional manifest project ID filter."
+      },
+      "area": {
+        "type": "string",
+        "description": "Optional manifest area filter (matches project.area)."
+      },
+      "limit_per_repo": {
+        "type": "integer",
+        "minimum": 1,
+        "maximum": 50,
+        "default": 15
+      },
+      "max_prs": {
+        "type": "integer",
+        "minimum": 1,
+        "maximum": 100,
+        "default": 25
+      },
+      "include_drafts": {
+        "type": "boolean",
+        "default": false,
+        "description": "When false, draft PRs without failing CI are classified deterministically in Python (0 LLM tokens)."
+      },
+      "model": {
+        "type": "string",
+        "enum": ["flash_lite", "flash", "inherit", "pro"],
+        "default": "flash"
+      },
+      "dry_run": {
+        "type": "boolean",
+        "default": false,
+        "description": "When true, run Phase 1 discovery only (zero LLM calls)."
+      }
+    }
+  }
+}
