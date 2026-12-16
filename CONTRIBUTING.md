@@ -58,3 +58,7 @@ The repository's `.githooks/commit-msg` accepts a native `Antigravity-Session-ID
 External Session Attestations declare provenance; the hook does not independently authenticate the session or account for external token spend. They do not waive Skill Receipt freshness, issue audits, or the [PR telemetry `post` / `verify` workflow](README.md#mixed-tool-telemetry--operational-gotchas).
 
 Release tags (`vX.Y.Z`) automatically verify version parity (`pyproject.toml` == `plugin/plugin.json` == tag), run CI checks, build wheels/sdists, publish the GitHub Release, and advance floating `v1`/`v2` compatibility tags.
+
+## Review Guidelines
+
+- **Test Naming Consistency:** Flag negative assertions (e.g. `assert not ok`) inside positively named test functions (`test_*_passes_*`); move them to a negative test or rename the function.
