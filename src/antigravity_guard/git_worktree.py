@@ -103,9 +103,9 @@ def _resolve_common_repo_root(start_dir: str) -> str:
     if res and res.returncode == 0:
         common_dir = res.stdout.strip()
         if os.path.isabs(common_dir):
-            return os.path.dirname(common_dir)
-        return os.path.abspath(os.path.join(start_dir, common_dir, ".."))
-    return start_dir
+            return _canonical_path(os.path.dirname(common_dir))
+        return _canonical_path(os.path.abspath(os.path.join(start_dir, common_dir, "..")))
+    return _canonical_path(start_dir)
 
 
 def _parse_porcelain_worktrees(stdout: str) -> list[dict[str, str]]:
