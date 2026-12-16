@@ -1,0 +1,49 @@
+{
+  "name": "issue-readiness-audit",
+  "description": "Fetch candidate issues, run in-process antigravity_guard.issue_lint + path existence checks in Python, then fan out parallel read-only Flash agents.",
+  "entry": "workflow.py",
+  "args": {
+    "type": "object",
+    "additionalProperties": false,
+    "properties": {
+      "repo_path": {
+        "type": "string",
+        "description": "Absolute path to the local repository checkout. Defaults to WORKSPACES[0]."
+      },
+      "repo_slug": {
+        "type": "string",
+        "description": "Optional 'owner/repo' slug. Auto-detected from origin remote if omitted."
+      },
+      "label": {
+        "type": "string",
+        "description": "Optional GitHub label filter (e.g. 'needs-triage' or 'ready-for-agent')."
+      },
+      "issues": {
+        "type": "array",
+        "items": { "type": "integer" },
+        "description": "Optional explicit list of issue numbers to audit."
+      },
+      "limit": {
+        "type": "integer",
+        "minimum": 1,
+        "maximum": 50,
+        "default": 15
+      },
+      "fast_fail_lint": {
+        "type": "boolean",
+        "default": false,
+        "description": "When true, issues with deterministic lint-issue errors are reported immediately without spending an LLM turn."
+      },
+      "model": {
+        "type": "string",
+        "enum": ["flash_lite", "flash", "inherit", "pro"],
+        "default": "flash"
+      },
+      "dry_run": {
+        "type": "boolean",
+        "default": false,
+        "description": "When true, run Phase 1 fetch + lint-issue + path checks only (zero LLM calls)."
+      }
+    }
+  }
+}

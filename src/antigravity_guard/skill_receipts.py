@@ -43,6 +43,11 @@ SESSION_TRAILER_LABELS: tuple[str, ...] = get_args(SessionTrailerLabel)
 SESSION_TRAILER_ALTERNATION = "|".join(SESSION_TRAILER_LABELS)
 SESSION_ID_SAFE_RE = re.compile(r"[A-Za-z0-9._-]{4,128}")
 _UUID4_RE = re.compile(r"\b[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\b", re.IGNORECASE)
+_WORKFLOW_AGENT_DONE_RE = re.compile(
+    r"-\s+\[agent:[^\]]+\][^\n]*?\bdone(?:,\s*turn\s+\d+)?\s+\(([0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12})\)",
+    re.IGNORECASE,
+)
+_CHILD_DELEGATION_TOOLS = frozenset({"invoke_subagent", "run_workflow"})
 
 
 def _clean_env() -> dict[str, str]:
@@ -212,6 +217,11 @@ def _extract_receipt_event(tool_name: str, args: dict[str, Any], repo_root: Path
         role = str(args.get("Role") or args.get("description") or "").strip()
         skill_label = f"subagent:{type_name}"
         return {"skill": skill_label, "path": None, "typeName": type_name, "role": role}
+    if tool_name == "run_workflow":
+        script_path = str(args.get("ScriptPath") or "").strip()
+        desc = str(args.get("Description") or "").strip()
+        wf_name = Path(script_path).parent.name if script_path else "inline"
+        return {"skill": f"workflow:{wf_name or 'inline'}", "path": None, "description": desc}
     return None
 
 
@@ -312,7 +322,7 @@ def record_skill_receipt(
     if plugin_data:
         _append_jsonl_line(Path(plugin_data).resolve() / "skill-receipts.jsonl", record)
 
-    if not skill.startswith("subagent:"):
+    if not skill.startswith(("subagent:", "workflow:")):
         footer = f"validated-by: {skill} at {iso_ts} (sessionId {session_id or 'unknown'}, resultType {tool_name})"
         _append_footer_line(_resolve_git_dir(repo_root), footer)
     return record
@@ -355,6 +365,8 @@ def capture_post_tool_skill_receipt(
         extra["typeName"] = event["typeName"]
     if event.get("role"):
         extra["role"] = event["role"]
+    if event.get("description"):
+        extra["description"] = event["description"]
     return record_skill_receipt(
         skill=str(event["skill"]),
         tool_name=tool_name,
@@ -402,7 +414,7 @@ def _parse_row_epoch(row: dict[str, Any]) -> float | None:
 
 
 def _entry_child_subagent_ids(entry: dict[str, Any]) -> set[str]:
-    """Extracts lowercase UUIDv4 subagent IDs from a non-error parent transcript entry."""
+    """Extracts lowercase UUIDv4 subagent and workflow child IDs from a non-error parent transcript entry."""
     found: set[str] = set()
     for tc in entry.get("tool_calls", []):
         if isinstance(tc, dict) and tc.get("name") == "invoke_subagent":
@@ -411,27 +423,58 @@ def _entry_child_subagent_ids(entry: dict[str, Any]) -> set[str]:
     if tool_name == "invoke_subagent" and "[ANTIGRAVITY ISSUE" not in str(entry.get("content", "")):
         found.update(m.lower() for m in _UUID4_RE.findall(json.dumps(entry)))
     content = str(entry.get("content", ""))
-    if entry.get("type") == "GENERIC" and "created the following subagent:" in content.lower():
+    entry_type = str(entry.get("type", ""))
+    if entry_type == "GENERIC" and "created the following subagent:" in content.lower():
         found.update(m.lower() for m in _UUID4_RE.findall(content))
+    if entry_type in {"GENERIC", "SYSTEM_MESSAGE"} and "[agent:" in content:
+        found.update(m.lower() for m in _WORKFLOW_AGENT_DONE_RE.findall(content))
     return found
 
 
+def _scan_transcript_for_child_ids(path: Path) -> tuple[set[str], bool]:
+    """Streams one transcript JSONL file for child IDs and reports whether content truncation occurred."""
+    child_ids: set[str] = set()
+    saw_truncated = False
+    with contextlib.suppress(OSError), path.open(encoding="utf-8", errors="ignore") as fh:
+        for line in fh:
+            if not any(
+                tok in line
+                for tok in (
+                    "Created the following subagent:",
+                    "invoke_subagent",
+                    "[agent:",
+                    "truncated_fields",
+                )
+            ):
+                continue
+            with contextlib.suppress(json.JSONDecodeError):
+                entry = json.loads(line)
+                if not isinstance(entry, dict) or str(entry.get("status", "")).upper() == "ERROR":
+                    continue
+                child_ids.update(_entry_child_subagent_ids(entry))
+                truncated = entry.get("truncated_fields")
+                if (
+                    isinstance(truncated, list)
+                    and "content" in truncated
+                    and entry.get("type") in {"GENERIC", "SYSTEM_MESSAGE"}
+                ):
+                    saw_truncated = True
+    return child_ids, saw_truncated
+
+
 def _extract_child_subagent_ids(transcript_path: str | Path | None) -> set[str]:
-    """Extracts child subagent UUIDv4 IDs spawned from a parent transcript file."""
+    """Extracts child subagent and `run_workflow` UUIDv4 IDs spawned from a parent transcript file."""
     if not transcript_path:
         return set()
     path = Path(transcript_path)
     if not path.is_file():
         return set()
-    child_ids: set[str] = set()
-    with contextlib.suppress(OSError):
-        for line in path.read_text(encoding="utf-8", errors="ignore").splitlines():
-            if "Created the following subagent:" not in line and "invoke_subagent" not in line:
-                continue
-            with contextlib.suppress(json.JSONDecodeError):
-                entry = json.loads(line)
-                if isinstance(entry, dict) and str(entry.get("status", "")).upper() != "ERROR":
-                    child_ids.update(_entry_child_subagent_ids(entry))
+    child_ids, saw_truncated = _scan_transcript_for_child_ids(path)
+    if saw_truncated and path.name == "transcript.jsonl":
+        full_path = path.with_name("transcript_full.jsonl")
+        if full_path.is_file():
+            full_ids, _ = _scan_transcript_for_child_ids(full_path)
+            child_ids.update(full_ids)
     return child_ids
 
 
@@ -462,11 +505,11 @@ def _read_plugin_data_rows(repo_root: Path) -> list[dict[str, Any]]:
 
 
 def _earliest_subagent_epoch_from_rows(rows: list[dict[str, Any]], session_id: str) -> float | None:
-    """Finds earliest `invoke_subagent` receipt epoch recorded by `session_id` in pre-read rows."""
+    """Finds earliest `invoke_subagent` or `run_workflow` receipt epoch recorded by `session_id`."""
     target_sid = session_id.strip().lower()
     epochs: list[float] = []
     for row in rows:
-        if row.get("tool") == "invoke_subagent" and str(row.get("sessionId") or "").strip().lower() == target_sid:
+        if row.get("tool") in _CHILD_DELEGATION_TOOLS and str(row.get("sessionId") or "").strip().lower() == target_sid:
             ep = _parse_row_epoch(row)
             if ep is not None:
                 epochs.append(ep)

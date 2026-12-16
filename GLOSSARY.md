@@ -18,6 +18,10 @@ _Avoid_: default gate, global config
 A repository that has explicitly enabled repository-level governance capabilities such as skill verification, issue readiness linting, or issue completion audits.
 _Avoid_: managed repo, tracked repo, guarded repo
 
+**Bundled Workflow**:
+A plugin-shipped orchestration workflow that performs deterministic local pre-work before fanning out isolated child agents, keeping heavy read-only or review work out of the parent conversation context.
+_Avoid_: bare workflow, legacy workflow, ad-hoc script
+
 ### Provenance & Receipts
 
 **Commit Receipt**:
@@ -25,7 +29,7 @@ Provenance metadata attached to a git commit identifying the authoring AI sessio
 _Avoid_: bare receipt, commit tag, session note
 
 **Skill Receipt**:
-Verifiable proof recorded during a session that an agent read or executed a required skill, evaluated for freshness against changed files.
+Verifiable proof recorded during a session—by the parent agent or a corroborated child agent (subagent or Bundled Workflow agent)—that a required skill was read or executed, evaluated for freshness against changed files.
 _Avoid_: bare receipt, skill log, review claim
 
 **Telemetry Receipt**:
