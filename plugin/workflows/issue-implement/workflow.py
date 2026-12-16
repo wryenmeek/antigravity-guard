@@ -403,8 +403,11 @@ else:
                     f"You are an independent adversarial acceptance-criteria auditor for {repo_slug}#{num} "
                     f"inspecting worktree `{worktree_path}`.\n"
                     f"Verify every acceptance criterion in the issue against the staged diff and live files.\n"
-                    f"For each AC, provide the exact repo-relative `artifact` path and key Python/code `symbols` "
-                    f"(function/class/Class.method names that actually exist in that artifact)."
+                    f"For each AC, provide a single existing repo-relative `artifact` file path and `symbols`:\n"
+                    f"- For `.py` artifacts: exact top-level `def`/`async def`/`class` or `Class.method` names "
+                    f"defined in that `artifact` file.\n"
+                    f"- For non-`.py` artifacts (e.g. `.md`): exact literal substrings present in that "
+                    f"`artifact` file, or `[]`."
                 )
                 auditor = agent(
                     auditor_standing,
@@ -580,9 +583,9 @@ else:
                 auditor_cid = auditor.conversation_id or ""
                 reviewers.clear()
                 del implementer
-                del auditor
 
                 if failed_precheck is not None or blocking_skills or ac_blockers or ac_result.get("verdict") != "pass":
+                    del auditor
                     err_parts: list[str] = []
                     if failed_precheck is not None:
                         err_parts.append(f"Pre-check failed: `{failed_precheck['command']}`")
@@ -610,15 +613,36 @@ else:
                     phase("Deterministic Audit Ledger, Commit & PR Submission")
                     ledger_rel: str | None = None
                     if write_audit_ledger:
-                        ledger_path = wf.write_issue_audit_ledger(
-                            worktree_path,
-                            issue_num=num,
-                            auditor_conversation_id=auditor_cid,
-                            acceptance_criteria=list(ac_result.get("acceptance_criteria") or []),
-                            findings=adjudicated_findings,
-                        )
+                        try:
+                            ledger_path = wf.write_issue_audit_ledger(
+                                worktree_path,
+                                issue_num=num,
+                                auditor_conversation_id=auditor_cid,
+                                acceptance_criteria=list(ac_result.get("acceptance_criteria") or []),
+                                findings=adjudicated_findings,
+                            )
+                        except RuntimeError as exc:
+                            log(f"Audit ledger validation failed ({exc}); requesting 1-turn schema repair...")
+                            repaired = await auditor(
+                                "Your `acceptance_criteria` failed deterministic ledger validation:\n"
+                                f"{exc}\n\n"
+                                "Fix the failing `artifact`/`symbols` entries per the symbol rules so every symbol "
+                                "exists directly in its named `artifact` file, and return the corrected full JSON "
+                                "via `finish`.",
+                                AC_AUDIT_SCHEMA,
+                            )
+                            ac_result = repaired
+                            auditor_cid = str(auditor.conversation_id or auditor_cid)
+                            ledger_path = wf.write_issue_audit_ledger(
+                                worktree_path,
+                                issue_num=num,
+                                auditor_conversation_id=auditor_cid,
+                                acceptance_criteria=list(ac_result.get("acceptance_criteria") or []),
+                                findings=adjudicated_findings,
+                            )
                         ledger_rel = str(ledger_path.relative_to(worktree_path))
                         log(f"Validated audit ledger written to `{ledger_rel}`.")
+                    del auditor
 
                     validated_skills = [r["skill"] for r in skill_results if r.get("verdict") == "pass"]
                     skill_sessions = {

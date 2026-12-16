@@ -55,5 +55,6 @@ Read the target workflow's `workflow.json` under `~/.gemini/config/plugins/antig
 - **Pre-Commit Multi-Skill Review** (`pre-commit-review/workflow.py`): Runs fail-fast pre-checks, matches staged files via `.github/required-skills.json`, pre-slices diffs, and fans out stateful model-tiered reviewers.
 - **Batch Issue Readiness Audit** (`issue-readiness-audit/workflow.py`): Runs in-process `lint-issue` + referenced-path checks, then fans out parallel `flash` `research` agents.
 - **Ready-for-Agent Issue Implementation** (`issue-implement/workflow.py`): Selects an explicit or top unblocked `ready-for-agent` issue, implements acceptance criteria in an isolated worktree via a stateful implementer, runs parallel model-tiered skill reviews + adversarial AC audit with warm-cache re-verification, writes a validated audit ledger, and opens a PR.
+  - Pass the repo's formatter/linter/typecheck commands in `Args.pre_checks` so issues are caught before LLM reviews, and on manual worktree recovery put `Closes #<N>` in the PR body rather than the commit message (since `PreToolUse` resolves `.infigraph/reviews/` from the parent `cwd`).
 
 *(Backwards-compatible alias `antigravity-telemetry` supports all commands and flags.)*
