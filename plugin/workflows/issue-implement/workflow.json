@@ -1,0 +1,108 @@
+{
+  "name": "issue-implement",
+  "description": "Select an explicit or top unblocked ready-for-agent issue, implement acceptance criteria in an isolated worktree using a stateful implementer, fan out parallel model-tiered skill reviewers + an adversarial AC auditor with warm-cache re-verification, write a validated issue audit ledger, and submit a PR.",
+  "entry": "workflow.py",
+  "args": {
+    "type": "object",
+    "additionalProperties": false,
+    "properties": {
+      "repo_path": {
+        "type": "string",
+        "description": "Absolute path to the target git repository. Defaults to WORKSPACES[0]."
+      },
+      "repo_slug": {
+        "type": "string",
+        "description": "Optional 'owner/repo' slug. Auto-detected from origin remote if omitted."
+      },
+      "issue": {
+        "type": "integer",
+        "minimum": 1,
+        "description": "Optional explicit GitHub issue number. When omitted, selects the highest-priority unblocked open issue matching `label`."
+      },
+      "label": {
+        "type": "string",
+        "default": "ready-for-agent",
+        "description": "GitHub label filter used when auto-selecting an issue."
+      },
+      "base_branch": {
+        "type": "string",
+        "description": "Optional base branch for the worktree and PR. Auto-detected from origin/HEAD or main/master if omitted."
+      },
+      "branch_prefix": {
+        "type": "string",
+        "description": "Optional git branch prefix override (defaults to 'fix' for bug-labeled issues, else 'feat')."
+      },
+      "pre_checks": {
+        "type": "array",
+        "items": { "type": "string" },
+        "default": [],
+        "description": "Deterministic commands (formatters, linters, typecheck, tests) run before LLM reviews and before commit."
+      },
+      "extra_skills": {
+        "type": "array",
+        "items": { "type": "string" },
+        "default": [],
+        "description": "Optional extra skill names to evaluate beyond .github/required-skills.json and issue Skill Review Criteria."
+      },
+      "light_skills": {
+        "type": "array",
+        "items": { "type": "string" },
+        "default": [],
+        "description": "Optional skill names forced to use light_model (added to LIGHT_REVIEW_SKILLS)."
+      },
+      "heavy_skills": {
+        "type": "array",
+        "items": { "type": "string" },
+        "default": [],
+        "description": "Optional skill names forced to use heavy_model (overrides LIGHT_REVIEW_SKILLS)."
+      },
+      "heavy_model": {
+        "type": "string",
+        "enum": ["flash_lite", "flash", "inherit", "pro"],
+        "default": "inherit"
+      },
+      "light_model": {
+        "type": "string",
+        "enum": ["flash_lite", "flash", "inherit", "pro"],
+        "default": "flash"
+      },
+      "max_fix_rounds": {
+        "type": "integer",
+        "minimum": 0,
+        "maximum": 4,
+        "default": 2,
+        "description": "Maximum warm-cache remediation rounds for pre-check or review/audit findings."
+      },
+      "fail_on_lint": {
+        "type": "boolean",
+        "default": false,
+        "description": "When true, abort with zero LLM calls if in-process `lint-issue` reports errors."
+      },
+      "write_audit_ledger": {
+        "type": "boolean",
+        "default": true,
+        "description": "When true, write and validate `.infigraph/reviews/issue_<N>_audit.json` before committing."
+      },
+      "draft": {
+        "type": "boolean",
+        "default": false,
+        "description": "When true, open the PR as a draft. Defaults to false (ready for review)."
+      },
+      "post_telemetry": {
+        "type": "boolean",
+        "default": true,
+        "description": "When true, run best-effort `antigravity-guard post --pr <N>` after creating the PR."
+      },
+      "cleanup_worktree": {
+        "type": "boolean",
+        "default": true,
+        "description": "When true, remove the temporary `.worktrees/issue-<N>` directory after PR creation (retained on failure)."
+      },
+      "dry_run": {
+        "type": "boolean",
+        "default": false,
+        "description": "When true, run Phase 1 issue selection, lint-issue, and path checks only (zero LLM calls)."
+      }
+    }
+  }
+}

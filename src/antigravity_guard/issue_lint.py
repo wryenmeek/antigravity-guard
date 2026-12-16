@@ -10,7 +10,12 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
 
-from antigravity_guard.github import get_repo_owner_and_name
+from antigravity_guard.github import (
+    fetch_all_ready_issue_numbers,
+    fetch_blocked_by_via_gh,
+    fetch_issue_via_gh,
+    get_repo_owner_and_name,
+)
 from antigravity_guard.skill_receipts import (
     _clean_env,
     _pattern_matches,
@@ -42,6 +47,7 @@ _AC_SEC_RE = re.compile(
     r"(?im)^#{2,3}\s+acceptance\s+criteria\b(.*?)(?=^#{1,2}\s+|\Z)",
     re.DOTALL,
 )
+_AC_CHECKLIST_RE = re.compile(r"(?m)^\s*-\s+\[\s*\]")
 _SKILL_TOKEN_RE = re.compile(r"`([a-zA-Z0-9][a-zA-Z0-9_-]{1,63})`")
 _HITL_INDICATOR_RE = re.compile(
     r"\b(?:manual\s+(?:human\s+)?curation|human\s+(?:curation|approval|upload|testing\s+only)"
@@ -139,6 +145,25 @@ def _check_hitl_mismatch(body: str, labels: list[str], *, strict: bool) -> tuple
     return ([msg], []) if strict else ([], [msg])
 
 
+def _check_strict_structure(body: str, matched_skills: list[str]) -> list[str]:
+    """Fails closed under `--strict` when AC checklist items or skill matches are missing."""
+    errors: list[str] = []
+    ac_match = _AC_SEC_RE.search(body)
+    if not ac_match:
+        errors.append(
+            "Strict mode requires an `## Acceptance Criteria` section with at least one `- [ ]` checklist item."
+        )
+    elif not _AC_CHECKLIST_RE.search(ac_match.group(1)):
+        errors.append("Strict mode requires at least one `- [ ]` checklist item inside `## Acceptance Criteria`.")
+
+    if not matched_skills and not _extract_skill_review_criteria(body):
+        errors.append(
+            "Strict mode requires at least one matched required skill (via concrete repo file paths) or an explicit "
+            "`### Skill Review Criteria` section; keep unsliced specs in `ready-for-human` until sliced via `/to-issues`."
+        )
+    return errors
+
+
 def _skill_mentioned_in_body(skill: str, body_lower: str) -> bool:
     norm = _normalize_skill(skill)
     return skill.lower() in body_lower or norm in body_lower.replace("-", "_")
@@ -203,7 +228,7 @@ def _detect_single_cycle(start_num: int, direct_blockers: set[int], repo_root: P
         if curr in visited or depth >= 10:
             continue
         visited.add(curr)
-        upstream = _fetch_blocked_by_via_gh(curr, repo_root, repo_slug) or set()
+        upstream = fetch_blocked_by_via_gh(curr, repo_root, repo_slug) or set()
         for nxt in upstream:
             queue.append((nxt, depth + 1))
     return False
@@ -288,6 +313,10 @@ def lint_issue_body(
     hitl_errs, hitl_warns = _check_hitl_mismatch(body, labels or [], strict=strict)
     errors.extend(hitl_errs)
 
+    lower_labels = {lbl.strip().lower() for lbl in (labels or [])}
+    if strict and not ("ready-for-human" in lower_labels and "ready-for-agent" not in lower_labels):
+        errors.extend(_check_strict_structure(body, matched_skills))
+
     if errors:
         return False, "Pre-ready-for-agent lint failed:\n" + "\n".join(f"  - {e}" for e in errors)
     msg = f"Issue satisfies Pre-ready-for-agent governance gate (matched skills: {matched_skills or ['none']})."
@@ -307,14 +336,14 @@ def _lint_single_remote_issue(
 ) -> dict[str, Any]:
     """Fetches and lints one remote GitHub issue, returning a structured result dict."""
     try:
-        data = _fetch_issue_via_gh(issue_num, repo_root, repo)
+        data = fetch_issue_via_gh(issue_num, repo_root, repo)
     except Exception as exc:
         return {"issue": issue_num, "passed": False, "message": str(exc), "blockers": set()}
 
     body = f"{data.get('title', '')}\n\n{data.get('body', '')}"
     labels = [str(lbl.get("name", "")) for lbl in data.get("labels", []) if isinstance(lbl, dict)]
     ok, msg = lint_issue_body(body, repo_root, labels=labels, strict=strict)
-    native_blockers = _fetch_blocked_by_via_gh(issue_num, repo_root, repo_slug)
+    native_blockers = fetch_blocked_by_via_gh(issue_num, repo_root, repo_slug)
     dag_errors = _check_blocked_by_consistency(
         issue_num,
         body,
@@ -353,26 +382,6 @@ def parse_issue_spec(spec: str) -> list[int]:
     return sorted(nums)
 
 
-def _fetch_all_ready_issue_numbers(repo_root: Path, repo: str | None) -> list[int]:
-    """Lists open issues labeled `ready-for-agent` or `ready-for-human`."""
-    cmd = ["gh", "issue", "list", "--state", "open", "--json", "number,labels", "--limit", "200"]
-    if repo:
-        cmd.extend(["-R", repo])
-    res = subprocess.run(
-        cmd, cwd=str(repo_root), capture_output=True, text=True, timeout=15, check=False, env=_clean_env()
-    )
-    if res.returncode != 0:
-        raise RuntimeError(res.stderr.strip() or f"gh issue list failed with exit {res.returncode}")
-    items = json.loads(res.stdout)
-    ready_labels = {"ready-for-agent", "ready-for-human"}
-    numbers: list[int] = []
-    for item in items if isinstance(items, list) else []:
-        lbls = {str(lbl.get("name", "")).lower() for lbl in item.get("labels", []) if isinstance(lbl, dict)}
-        if lbls & ready_labels and "number" in item:
-            numbers.append(int(item["number"]))
-    return sorted(set(numbers))
-
-
 def _resolve_repo_slug(repo: str | None) -> str | None:
     if repo:
         return repo
@@ -394,7 +403,7 @@ def lint_issues_batch(
     """Lints a batch of GitHub issues concurrently using `ThreadPoolExecutor(max_workers=5)`."""
     repo_root = _resolve_repo_root(cwd)
     repo_slug = _resolve_repo_slug(repo)
-    targets = _fetch_all_ready_issue_numbers(repo_root, repo) if all_ready else sorted(set(issue_nums or []))
+    targets = fetch_all_ready_issue_numbers(repo_root, repo) if all_ready else sorted(set(issue_nums or []))
     if not targets:
         return True, {"passed": True, "results": [], "cycle_errors": []}
 

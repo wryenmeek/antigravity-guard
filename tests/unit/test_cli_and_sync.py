@@ -134,7 +134,10 @@ def _make_valid_bundle(tmp_path: Path) -> Path:
     (repo_root / "pyproject.toml").write_text(f'[project]\nversion = "{__version__}"\n', encoding="utf-8")
     (plugin_dir / "assets" / "logo.svg").write_text("<svg></svg>", encoding="utf-8")
     (plugin_dir / "hooks.json").write_text("{}", encoding="utf-8")
-    (plugin_dir / "skills" / "antigravity-guard" / "SKILL.md").write_text("# skill\n", encoding="utf-8")
+    (plugin_dir / "skills" / "antigravity-guard" / "SKILL.md").write_text(
+        "---\nname: antigravity-guard\ndescription: Guard skill\n---\n# skill\n",
+        encoding="utf-8",
+    )
     (plugin_dir / "rules" / "AGENTS.md").write_text("# rules\n", encoding="utf-8")
     (plugin_dir / "plugin.json").write_text(
         json.dumps(
@@ -191,6 +194,77 @@ def test_plugin_validate_and_sync_local_removes_legacy_plugin(tmp_path: Path, mo
 
     with pytest.raises(RuntimeError):
         plugin_sync.sync_plugin_local(repo_root=repo_root, target_config_dir=dest_dir)
+
+
+def test_validate_plugin_bundle_checks_all_skill_frontmatter(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """validate_plugin_bundle checks every skill dir for SKILL.md with valid name and description without agy."""
+    repo_root = tmp_path / "repo"
+    plugin_dir = repo_root / "plugin"
+    (plugin_dir / "assets").mkdir(parents=True)
+    (plugin_dir / "rules").mkdir(parents=True)
+    (repo_root / "pyproject.toml").write_text(f'[project]\nversion = "{__version__}"\n', encoding="utf-8")
+    (plugin_dir / "assets" / "logo.svg").write_text("<svg></svg>", encoding="utf-8")
+    (plugin_dir / "hooks.json").write_text("{}", encoding="utf-8")
+    (plugin_dir / "rules" / "AGENTS.md").write_text("# rules\n", encoding="utf-8")
+    (plugin_dir / "plugin.json").write_text(
+        json.dumps(
+            {
+                "name": "antigravity-guard",
+                "displayName": "Antigravity Guard",
+                "version": __version__,
+                "logo": "assets/logo.svg",
+                "suggestedPrompts": ["verify"],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    monkeypatch.setattr(plugin_sync.shutil, "which", lambda _name: None)
+    orig_is_file = Path.is_file
+    monkeypatch.setattr(
+        Path,
+        "is_file",
+        lambda self: False if str(self) == "/Users/wryen/.local/bin/agy" else orig_is_file(self),
+    )
+
+    # Missing skills directory fails
+    ok_no_skills, errs_no_skills = plugin_sync.validate_plugin_bundle(repo_root=repo_root, strict=True)
+    assert not ok_no_skills and "Missing plugin/skills/*/SKILL.md" in errs_no_skills
+
+    # Empty skills directory fails
+    (plugin_dir / "skills").mkdir(parents=True)
+    ok_empty_skills, errs_empty_skills = plugin_sync.validate_plugin_bundle(repo_root=repo_root, strict=True)
+    assert not ok_empty_skills and "Missing plugin/skills/*/SKILL.md" in errs_empty_skills
+
+    # Valid multi-skill bundle (including folded >- description) passes
+    (plugin_dir / "skills" / "skill-a").mkdir(parents=True)
+    (plugin_dir / "skills" / "skill-a" / "SKILL.md").write_text(
+        "---\nname: skill-a\ndescription: >-\n  First line\n  second line.\n---\n# A\n",
+        encoding="utf-8",
+    )
+    (plugin_dir / "skills" / "skill-b").mkdir(parents=True)
+    (plugin_dir / "skills" / "skill-b" / "SKILL.md").write_text(
+        "---\nname: skill-b\ndescription: Second skill\n---\n# B\n",
+        encoding="utf-8",
+    )
+    ok_valid, errs_valid = plugin_sync.validate_plugin_bundle(repo_root=repo_root, strict=True, require_agy=False)
+    assert ok_valid and not errs_valid
+
+    # Broken second skill (missing description, missing name, missing SKILL.md) is caught
+    (plugin_dir / "skills" / "skill-b" / "SKILL.md").write_text(
+        "---\nname: skill-b\ndescription: >-\n---\n# B\n",
+        encoding="utf-8",
+    )
+    (plugin_dir / "skills" / "skill-c").mkdir(parents=True)
+    (plugin_dir / "skills" / "skill-c" / "SKILL.md").write_text("# no frontmatter\n", encoding="utf-8")
+    (plugin_dir / "skills" / "skill-d").mkdir(parents=True)
+
+    ok_broken, errs_broken = plugin_sync.validate_plugin_bundle(repo_root=repo_root, strict=True)
+    assert not ok_broken
+    joined = "\n".join(errs_broken)
+    assert "skill-b/SKILL.md" in joined and "description" in joined
+    assert "skill-c/SKILL.md" in joined and "name" in joined
+    assert "Missing SKILL.md in plugin/skills/skill-d" in joined
 
 
 def test_github_fallbacks_and_error_branches() -> None:

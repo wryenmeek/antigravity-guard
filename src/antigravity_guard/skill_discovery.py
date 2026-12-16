@@ -71,6 +71,49 @@ def _parse_yaml_list(raw_val: str, lines: list[str], start_idx: int) -> tuple[li
     return items, idx
 
 
+_BLOCK_SCALARS = {">", ">-", ">+", "|", "|-", "|+"}
+
+
+def _fold_yaml_lines(block_lines: list[str]) -> str:
+    """Folds YAML `>` block lines into paragraphs, joining wrapped lines with spaces."""
+    paragraphs: list[str] = []
+    current: list[str] = []
+    for line in block_lines:
+        if not line:
+            if current:
+                paragraphs.append(" ".join(current))
+                current = []
+        else:
+            current.append(line)
+    if current:
+        paragraphs.append(" ".join(current))
+    return "\n\n".join(paragraphs)
+
+
+def _parse_yaml_scalar(raw_val: str, lines: list[str], start_idx: int) -> tuple[str, int]:
+    """Parses inline or multiline/folded YAML scalar values (`>-`, `|`, etc.)."""
+    val = raw_val.strip()
+    if val not in _BLOCK_SCALARS and val != "":
+        return val.strip("\"'"), start_idx + 1
+    if val == "" and (start_idx + 1 >= len(lines) or not lines[start_idx + 1].startswith((" ", "\t"))):
+        return "", start_idx + 1
+
+    block_lines: list[str] = []
+    idx = start_idx + 1
+    while idx < len(lines):
+        line = lines[idx]
+        if line.strip() and not line.startswith((" ", "\t")):
+            break
+        block_lines.append(line.strip())
+        idx += 1
+
+    while block_lines and not block_lines[-1]:
+        block_lines.pop()
+    if val.startswith("|"):
+        return "\n".join(block_lines), idx
+    return _fold_yaml_lines(block_lines), idx
+
+
 def _parse_frontmatter(text: str) -> tuple[dict[str, Any], str]:
     """Extracts YAML frontmatter (`name`, `description`, `depends_on`/`requires`) and body."""
     match = _FRONTMATTER_RE.match(text)
@@ -90,8 +133,7 @@ def _parse_frontmatter(text: str) -> tuple[dict[str, Any], str]:
             items, idx = _parse_yaml_list(raw_val, lines, idx)
             meta["depends_on"] = meta.get("depends_on", []) + items
             continue
-        meta[k] = raw_val.strip().strip("\"'")
-        idx += 1
+        meta[k], idx = _parse_yaml_scalar(raw_val, lines, idx)
     return meta, text[match.end() :]
 
 

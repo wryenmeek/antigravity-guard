@@ -41,13 +41,13 @@ def test_version_and_shim_identity() -> None:
 def test_ast_complexity_ceiling_under_ten() -> None:
     """All functions in src/antigravity_guard maintain McCabe complexity <= 10."""
     offenders: list[tuple[str, str, int]] = []
-    for py_file in sorted(SRC_PKG.glob("*.py")):
+    for py_file in sorted(SRC_PKG.rglob("*.py")):
         tree = ast.parse(py_file.read_text(encoding="utf-8"), filename=py_file.name)
         for node in ast.walk(tree):
             if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
                 score = _compute_mccabe(node)
                 if score > 10:
-                    offenders.append((py_file.name, node.name, score))
+                    offenders.append((str(py_file.relative_to(SRC_PKG)), node.name, score))
     assert not offenders, f"Complexity ceiling (>10) exceeded: {offenders}"
 
 

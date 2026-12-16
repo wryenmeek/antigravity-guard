@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Any
 
 from antigravity_guard import __version__
+from antigravity_guard.skill_discovery import _parse_frontmatter
 
 
 def _read_pyproject_version(repo_root: Path) -> str | None:
@@ -20,6 +21,27 @@ def _read_pyproject_version(repo_root: Path) -> str | None:
     data = tomllib.loads(pyproject.read_text(encoding="utf-8"))
     version = data.get("project", {}).get("version")
     return str(version) if isinstance(version, str) else None
+
+
+def _validate_plugin_skills(skills_dir: Path) -> list[str]:
+    """Validates that every plugin skill directory has a SKILL.md with `name` and `description` frontmatter."""
+    if not skills_dir.is_dir():
+        return ["Missing plugin/skills/*/SKILL.md"]
+    skill_dirs = [p for p in sorted(skills_dir.iterdir()) if p.is_dir() and not p.name.startswith(".")]
+    if not skill_dirs:
+        return ["Missing plugin/skills/*/SKILL.md"]
+    errors: list[str] = []
+    for skill_dir in skill_dirs:
+        skill_md = skill_dir / "SKILL.md"
+        if not skill_md.is_file():
+            errors.append(f"Missing SKILL.md in plugin/skills/{skill_dir.name}")
+            continue
+        meta, _ = _parse_frontmatter(skill_md.read_text(encoding="utf-8", errors="replace"))
+        if not str(meta.get("name") or "").strip():
+            errors.append(f"Missing frontmatter `name` in plugin/skills/{skill_dir.name}/SKILL.md")
+        if not str(meta.get("description") or "").strip():
+            errors.append(f"Missing frontmatter `description` in plugin/skills/{skill_dir.name}/SKILL.md")
+    return errors
 
 
 def _check_required_plugin_assets(plugin_dir: Path, manifest: dict[str, Any]) -> list[str]:
@@ -38,8 +60,7 @@ def _check_required_plugin_assets(plugin_dir: Path, manifest: dict[str, Any]) ->
         except json.JSONDecodeError as exc:
             errors.append(f"Invalid JSON in plugin/hooks.json: {exc}")
 
-    if not any((plugin_dir / "skills").glob("*/SKILL.md")):
-        errors.append("Missing plugin/skills/*/SKILL.md")
+    errors.extend(_validate_plugin_skills(plugin_dir / "skills"))
     if not (plugin_dir / "rules" / "AGENTS.md").is_file():
         errors.append("Missing plugin/rules/AGENTS.md")
     return errors

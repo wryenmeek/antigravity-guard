@@ -7,15 +7,20 @@ cache TTL), and strictly aligned with Antigravity Guard schemas.
 
 from __future__ import annotations
 
+import hashlib
 import json
+import os
 import re
 import shlex
+import shutil
 import subprocess
+import tempfile
 from concurrent.futures import ThreadPoolExecutor
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-from antigravity_guard import github, issue_lint, skill_receipts
+from antigravity_guard import github, issue_audit, issue_lint, skill_receipts
 
 LIGHT_REVIEW_SKILLS: frozenset[str] = frozenset(
     {
@@ -611,4 +616,496 @@ def format_issue_audit_markdown(results: list[dict[str, Any]]) -> str:
         lint_label = "pass" if item.get("lint_passed") else "fail/n-a"
         landed = "yes" if item.get("already_landed") else "no"
         lines.append(f"| #{item['number']} | {item.get('readiness', '?')} | {lint_label} | {landed} | {gaps} |")
+    return "\n".join(lines)
+
+
+_PRIORITY_LABEL_RE = re.compile(r"^priority:([1-5])$", re.IGNORECASE)
+_SLUG_NON_ALNUM_RE = re.compile(r"[^a-z0-9]+")
+_PR_URL_NUM_RE = re.compile(r"/pull/(\d+)\b")
+
+
+def fetch_open_blockers(repo_slug: str, issue_num: int, *, timeout_sec: int = 15) -> list[int]:
+    """Return sorted open native GitHub `blocked_by` issue numbers for `issue_num`.
+
+    Fails closed: any `gh` failure, timeout, or malformed payload raises `RuntimeError` so a blocked
+    issue is never mistaken for an unblocked one.
+    """
+    try:
+        proc = subprocess.run(
+            ["gh", "api", f"repos/{repo_slug}/issues/{issue_num}/dependencies/blocked_by"],
+            capture_output=True,
+            text=True,
+            timeout=timeout_sec,
+            check=False,
+        )
+        if proc.returncode != 0 or not proc.stdout.strip():
+            detail = (proc.stderr or proc.stdout).strip()[:200]
+            raise RuntimeError(f"blocked_by lookup failed for {repo_slug}#{issue_num}: {detail or 'empty response'}")
+        items = json.loads(proc.stdout)
+    except (subprocess.TimeoutExpired, OSError, json.JSONDecodeError) as exc:
+        raise RuntimeError(f"blocked_by lookup failed for {repo_slug}#{issue_num}: {str(exc)[:200]}") from exc
+    if not isinstance(items, list):
+        raise RuntimeError(f"blocked_by lookup returned unexpected payload for {repo_slug}#{issue_num}")
+    open_nums = [
+        int(item["number"])
+        for item in items
+        if isinstance(item, dict) and "number" in item and str(item.get("state") or "open").lower() != "closed"
+    ]
+    return sorted(set(open_nums))
+
+
+def _issue_priority_rank(issue: dict[str, Any]) -> tuple[int, int]:
+    """Sort key `(priority_band, issue_number)` favoring `priority:1`..`priority:5` then lowest number."""
+    best = 99
+    for lbl in issue.get("labels") or []:
+        name = str(lbl.get("name", "") if isinstance(lbl, dict) else lbl).strip()
+        match = _PRIORITY_LABEL_RE.match(name)
+        if match:
+            best = min(best, int(match.group(1)))
+    return best, int(issue.get("number") or 0)
+
+
+def select_ready_issue(
+    repo_slug: str,
+    *,
+    issue_num: int | None = None,
+    label: str = "ready-for-agent",
+    limit: int = 20,
+    timeout_sec: int = 30,
+    max_workers: int = 8,
+) -> dict[str, Any]:
+    """Select an explicit issue or the highest-priority unblocked `ready-for-agent` issue."""
+    if issue_num is not None:
+        fetched = fetch_candidate_issues(repo_slug, issues=[int(issue_num)], timeout_sec=timeout_sec)
+        if not fetched or str(fetched[0].get("state") or "OPEN").upper() != "OPEN":
+            return {"issue": None, "open_blockers": [], "skipped_blocked": []}
+        blockers = fetch_open_blockers(repo_slug, int(issue_num), timeout_sec=min(timeout_sec, 15))
+        return {"issue": fetched[0], "open_blockers": blockers, "skipped_blocked": []}
+
+    candidates = fetch_candidate_issues(repo_slug, label=label, limit=limit, timeout_sec=timeout_sec)
+    if not candidates:
+        return {"issue": None, "open_blockers": [], "skipped_blocked": []}
+
+    blocker_timeout = min(timeout_sec, 15)
+    workers = max(1, min(max_workers, len(candidates)))
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        blocker_lists = list(
+            pool.map(
+                lambda iss: fetch_open_blockers(repo_slug, int(iss["number"]), timeout_sec=blocker_timeout),
+                candidates,
+            )
+        )
+
+    unblocked: list[dict[str, Any]] = []
+    skipped_blocked: list[dict[str, Any]] = []
+    for iss, blockers in zip(candidates, blocker_lists, strict=True):
+        if blockers:
+            skipped_blocked.append({"number": int(iss["number"]), "blockers": blockers})
+        else:
+            unblocked.append(iss)
+    if not unblocked:
+        return {"issue": None, "open_blockers": [], "skipped_blocked": skipped_blocked}
+    unblocked.sort(key=_issue_priority_rank)
+    return {"issue": unblocked[0], "open_blockers": [], "skipped_blocked": skipped_blocked}
+
+
+def extract_issue_review_skills(body: str) -> list[str]:
+    """Extract canonical skill names listed under `### Skill Review Criteria` in an issue body."""
+    return issue_lint._extract_skill_review_criteria(body or "")
+
+
+def make_issue_branch_name(issue: dict[str, Any], *, prefix: str | None = None) -> str:
+    """Build a deterministic git branch name from issue number, labels, and title."""
+    num = int(issue["number"])
+    if prefix is None:
+        label_names = {
+            str(lbl.get("name", "") if isinstance(lbl, dict) else lbl).strip().lower()
+            for lbl in (issue.get("labels") or [])
+        }
+        branch_prefix = "fix" if "bug" in label_names else "feat"
+    else:
+        branch_prefix = prefix.strip().strip("/") or "feat"
+    raw_slug = _SLUG_NON_ALNUM_RE.sub("-", str(issue.get("title") or "").lower()).strip("-")[:40].strip("-")
+    slug = raw_slug or "work"
+    return f"{branch_prefix}/issue-{num}-{slug}"
+
+
+def detect_default_branch(repo_path: Path, *, timeout_sec: int = 10) -> str:
+    """Detect repository default branch from `origin/HEAD` or local/remote `main`/`master`."""
+    sym = skill_receipts._run_git(repo_path, "symbolic-ref", "--short", "refs/remotes/origin/HEAD", timeout=timeout_sec)
+    if sym and "/" in sym:
+        return sym.split("/", 1)[1].strip()
+    for candidate in ("main", "master"):
+        if skill_receipts._run_git(repo_path, "rev-parse", "--verify", f"refs/heads/{candidate}", timeout=timeout_sec):
+            return candidate
+        if skill_receipts._run_git(
+            repo_path, "rev-parse", "--verify", f"refs/remotes/origin/{candidate}", timeout=timeout_sec
+        ):
+            return candidate
+    return "main"
+
+
+def _run_git_cmd(repo_path: Path, *git_args: str, timeout_sec: int = 30) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        ["git", "-C", str(repo_path), *git_args],
+        capture_output=True,
+        text=True,
+        timeout=timeout_sec,
+        check=False,
+        env=skill_receipts._clean_env(),
+    )
+
+
+def prepare_issue_worktree(
+    repo_path: Path,
+    issue_num: int,
+    branch_name: str,
+    *,
+    base_branch: str | None = None,
+    worktree_root: Path | None = None,
+    timeout_sec: int = 30,
+) -> dict[str, Any]:
+    """Create or reuse an isolated git worktree for implementing `issue_num`."""
+    resolved_base = base_branch or detect_default_branch(repo_path)
+    wt_parent = (worktree_root or (repo_path / ".worktrees")).resolve()
+    wt_path = wt_parent / f"issue-{int(issue_num)}"
+    if (wt_path / ".git").exists():
+        raw_head = (skill_receipts._run_git(wt_path, "rev-parse", "--abbrev-ref", "HEAD", timeout=10) or "").strip()
+        if not raw_head or raw_head == "HEAD":
+            raise RuntimeError(
+                f"Existing worktree {wt_path} is in detached HEAD state; check out `{branch_name}` or remove it."
+            )
+        return {
+            "worktree_path": str(wt_path),
+            "branch": raw_head,
+            "base_branch": resolved_base,
+            "created": False,
+        }
+
+    wt_parent.mkdir(parents=True, exist_ok=True)
+    branch_exists = (
+        _run_git_cmd(repo_path, "rev-parse", "--verify", f"refs/heads/{branch_name}", timeout_sec=10).returncode == 0
+    )
+    if branch_exists:
+        add_args: tuple[str, ...] = ("worktree", "add", str(wt_path), branch_name)
+    else:
+        _run_git_cmd(repo_path, "fetch", "origin", resolved_base, timeout_sec=timeout_sec)
+        origin_ref = f"origin/{resolved_base}"
+        has_origin = _run_git_cmd(repo_path, "rev-parse", "--verify", origin_ref, timeout_sec=10).returncode == 0
+        start_point = origin_ref if has_origin else resolved_base
+        add_args = ("worktree", "add", "-b", branch_name, str(wt_path), start_point)
+
+    proc = _run_git_cmd(repo_path, *add_args, timeout_sec=timeout_sec)
+    if proc.returncode != 0:
+        raise RuntimeError(f"git worktree add failed: {(proc.stderr or proc.stdout).strip()}")
+    return {
+        "worktree_path": str(wt_path),
+        "branch": branch_name,
+        "base_branch": resolved_base,
+        "created": True,
+    }
+
+
+def cleanup_issue_worktree(
+    repo_path: Path,
+    worktree_path: Path,
+    *,
+    force: bool = False,
+    timeout_sec: int = 20,
+) -> bool:
+    """Remove an isolated issue worktree cleanly."""
+    args = ["worktree", "remove"]
+    if force:
+        args.append("--force")
+    args.append(str(worktree_path))
+    return _run_git_cmd(repo_path, *args, timeout_sec=timeout_sec).returncode == 0
+
+
+def snapshot_file_hashes(repo_path: Path, files: list[str]) -> dict[str, str]:
+    """Compute SHA-256 hex digests for existing repo-relative files."""
+    root = repo_path.resolve()
+    hashes: dict[str, str] = {}
+    for rel in files:
+        target = (root / rel).resolve()
+        if target.is_relative_to(root) and target.is_file():
+            hashes[rel] = hashlib.sha256(target.read_bytes()).hexdigest()
+    return hashes
+
+
+def _hydrate_ac_entry(ac: dict[str, Any], repo_root: Path) -> dict[str, Any]:
+    entry = dict(ac)
+    entry["status"] = str(entry.get("status") or "").upper()
+    rel_artifact = str(entry.get("artifact") or "").strip()
+    if rel_artifact:
+        target = (repo_root / rel_artifact).resolve()
+        if target.is_relative_to(repo_root) and target.is_file():
+            entry["artifact_sha256"] = hashlib.sha256(target.read_bytes()).hexdigest()
+    return entry
+
+
+def write_issue_audit_ledger(
+    repo_path: Path,
+    *,
+    issue_num: int,
+    auditor_conversation_id: str,
+    acceptance_criteria: list[dict[str, Any]],
+    findings: list[dict[str, Any]],
+) -> Path:
+    """Write and validate `.infigraph/reviews/issue_<N>_audit.json` in `VERIFIED_COMPLETE` phase."""
+    root = repo_path.resolve()
+    ledger_path = root / ".infigraph" / "reviews" / f"issue_{int(issue_num)}_audit.json"
+    ledger_path.parent.mkdir(parents=True, exist_ok=True)
+    payload = {
+        "issue": int(issue_num),
+        "audit_phase": "VERIFIED_COMPLETE",
+        "subagent_conversation_id": auditor_conversation_id.strip().lower(),
+        "acceptance_criteria": [_hydrate_ac_entry(ac, root) for ac in acceptance_criteria],
+        "findings": list(findings),
+    }
+    fd, tmp_name = tempfile.mkstemp(dir=ledger_path.parent, prefix=f".{ledger_path.stem}.", suffix=".tmp")
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(json.dumps(payload, indent=2) + "\n")
+        errors = issue_audit.validate_audit_ledger(
+            tmp_path,
+            root,
+            allow_seeded=False,
+            verify_transcripts=False,
+            parent_transcript=None,
+        )
+        if errors:
+            raise RuntimeError("Generated issue audit ledger failed validation: " + "; ".join(errors))
+        tmp_path.replace(ledger_path)
+    except Exception:
+        tmp_path.unlink(missing_ok=True)
+        raise
+    return ledger_path
+
+
+def _build_commit_message(
+    *,
+    issue: dict[str, Any],
+    branch: str,
+    session_id: str,
+    validated_skills: list[str],
+    summary_bullets: list[str],
+    skill_sessions: dict[str, str] | None = None,
+) -> str:
+    num = int(issue["number"])
+    prefix = "fix" if branch.startswith("fix/") else "feat"
+    title = str(issue.get("title") or f"implement issue #{num}").strip()
+    subject = f"{prefix}: {title}"[:72]
+    lines = [subject, ""]
+    for bullet in summary_bullets[:8]:
+        cleaned = str(bullet).strip().lstrip("-").strip()
+        if cleaned:
+            lines.append(f"- {cleaned}")
+    if summary_bullets:
+        lines.append("")
+    lines.append(f"Closes #{num}")
+    lines.append("")
+    lines.append(f"Antigravity-Session-ID: {session_id}")
+    iso_ts = datetime.now(UTC).isoformat().replace("+00:00", "Z")
+    sessions_map = skill_sessions or {}
+    for skill in sorted(set(validated_skills)):
+        sid = str(sessions_map.get(skill) or session_id or "unknown").strip() or "unknown"
+        lines.append(f"validated-by: {skill} at {iso_ts} (sessionId {sid}, resultType run_workflow)")
+    return "\n".join(lines) + "\n"
+
+
+def _build_pr_body(
+    *,
+    issue: dict[str, Any],
+    summary_bullets: list[str],
+    validated_skills: list[str],
+    ledger_rel: str | None,
+) -> str:
+    num = int(issue["number"])
+    lines = ["## Summary", ""]
+    for bullet in summary_bullets[:10]:
+        cleaned = str(bullet).strip().lstrip("-").strip()
+        if cleaned:
+            lines.append(f"- {cleaned}")
+    lines.extend(["", f"Closes #{num}"])
+    if validated_skills:
+        lines.extend(["", f"**Validated skills:** {', '.join(f'`{s}`' for s in sorted(set(validated_skills)))}"])
+    if ledger_rel:
+        lines.append(f"**Issue audit ledger:** `{ledger_rel}`")
+    return "\n".join(lines) + "\n"
+
+
+def _post_pr_telemetry_best_effort(repo_slug: str, pr_number: int, timeout_sec: int = 30) -> bool:
+    exe = shutil.which("antigravity-guard")
+    if not exe:
+        return False
+    try:
+        proc = subprocess.run(
+            [exe, "post", "--pr", str(pr_number), "--repo", repo_slug],
+            capture_output=True,
+            text=True,
+            timeout=timeout_sec,
+            check=False,
+        )
+        return proc.returncode == 0
+    except (subprocess.TimeoutExpired, OSError):
+        return False
+
+
+def _create_github_pr(
+    worktree_path: Path,
+    *,
+    repo_slug: str,
+    branch: str,
+    base_branch: str,
+    pr_title: str,
+    pr_body: str,
+    draft: bool,
+    timeout_sec: int,
+) -> tuple[int | None, str]:
+    pr_cmd = [
+        "gh",
+        "pr",
+        "create",
+        "--repo",
+        repo_slug,
+        "--base",
+        base_branch,
+        "--head",
+        branch,
+        "--title",
+        pr_title,
+        "--body",
+        pr_body,
+    ]
+    if draft:
+        pr_cmd.append("--draft")
+    pr_proc = subprocess.run(
+        pr_cmd,
+        cwd=str(worktree_path),
+        capture_output=True,
+        text=True,
+        timeout=timeout_sec,
+        check=False,
+        env=skill_receipts._clean_env(),
+    )
+    if pr_proc.returncode != 0:
+        raise RuntimeError(f"gh pr create failed: {(pr_proc.stderr or pr_proc.stdout).strip()}")
+    pr_url = pr_proc.stdout.strip().splitlines()[-1].strip() if pr_proc.stdout.strip() else ""
+    pr_match = _PR_URL_NUM_RE.search(pr_url)
+    return (int(pr_match.group(1)) if pr_match else None), pr_url
+
+
+_UUID4_FULL_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$", re.IGNORECASE)
+_PROTECTED_BRANCHES = frozenset({"main", "master"})
+
+
+def _validate_ship_inputs(branch: str, base_branch: str, session_id: str) -> None:
+    """Fail closed before commit/push: no protected-branch pushes and a valid session UUID trailer."""
+    if branch in _PROTECTED_BRANCHES or branch == base_branch:
+        raise RuntimeError(f"Refusing to commit/push directly to protected or base branch `{branch}`.")
+    if not _UUID4_FULL_RE.match(session_id.strip()):
+        raise RuntimeError(f"Invalid session_id for Antigravity-Session-ID trailer: {session_id!r}")
+
+
+def commit_push_and_open_pr(
+    worktree_path: Path,
+    *,
+    repo_slug: str,
+    issue: dict[str, Any],
+    branch: str,
+    base_branch: str,
+    session_id: str,
+    validated_skills: list[str],
+    summary_bullets: list[str],
+    skill_sessions: dict[str, str] | None = None,
+    ledger_rel: str | None = None,
+    draft: bool = False,
+    post_telemetry: bool = True,
+    timeout_sec: int = 60,
+) -> dict[str, Any]:
+    """Commit staged changes, push branch, open GitHub PR, and optionally post PR telemetry."""
+    _validate_ship_inputs(branch, base_branch, session_id)
+    committed_ledger_rel: str | None = None
+    if ledger_rel:
+        is_ignored = _run_git_cmd(worktree_path, "check-ignore", "-q", "--", ledger_rel, timeout_sec=10).returncode == 0
+        is_tracked = (
+            is_ignored
+            and _run_git_cmd(worktree_path, "ls-files", "--error-unmatch", "--", ledger_rel, timeout_sec=10).returncode
+            == 0
+        )
+        if not is_ignored or is_tracked:
+            add_proc = _run_git_cmd(worktree_path, "add", "--", ledger_rel, timeout_sec=15)
+            if add_proc.returncode != 0:
+                raise RuntimeError(f"git add {ledger_rel} failed: {(add_proc.stderr or add_proc.stdout).strip()}")
+            committed_ledger_rel = ledger_rel
+
+    commit_msg = _build_commit_message(
+        issue=issue,
+        branch=branch,
+        session_id=session_id,
+        validated_skills=validated_skills,
+        summary_bullets=summary_bullets,
+        skill_sessions=skill_sessions,
+    )
+    commit_proc = _run_git_cmd(worktree_path, "commit", "-m", commit_msg, timeout_sec=timeout_sec)
+    if commit_proc.returncode != 0:
+        raise RuntimeError(f"git commit failed: {(commit_proc.stderr or commit_proc.stdout).strip()}")
+    commit_sha = (skill_receipts._run_git(worktree_path, "rev-parse", "HEAD", timeout=10) or "").strip()
+
+    push_proc = _run_git_cmd(worktree_path, "push", "-u", "origin", branch, timeout_sec=timeout_sec)
+    if push_proc.returncode != 0:
+        raise RuntimeError(f"git push failed: {(push_proc.stderr or push_proc.stdout).strip()}")
+
+    pr_title = f"{'fix' if branch.startswith('fix/') else 'feat'}: {issue.get('title', '')}".strip()[:120]
+    pr_body = _build_pr_body(
+        issue=issue,
+        summary_bullets=summary_bullets,
+        validated_skills=validated_skills,
+        ledger_rel=committed_ledger_rel,
+    )
+    pr_number, pr_url = _create_github_pr(
+        worktree_path,
+        repo_slug=repo_slug,
+        branch=branch,
+        base_branch=base_branch,
+        pr_title=pr_title,
+        pr_body=pr_body,
+        draft=draft,
+        timeout_sec=timeout_sec,
+    )
+    telemetry_posted = (
+        _post_pr_telemetry_best_effort(repo_slug, pr_number) if (post_telemetry and pr_number is not None) else False
+    )
+    return {
+        "commit_sha": commit_sha,
+        "pr_number": pr_number,
+        "pr_url": pr_url,
+        "telemetry_posted": telemetry_posted,
+    }
+
+
+def format_issue_implement_markdown(result: dict[str, Any]) -> str:
+    """Format an `issue-implement` workflow outcome as a compact Markdown report."""
+    lines = [
+        f"### Issue Implementation Report (#{result.get('issue_number', '?')})",
+        "",
+        f"- **Issue:** #{result.get('issue_number', '?')} — {result.get('title', '')}",
+        f"- **Status:** {result.get('status', 'unknown')}",
+        f"- **Branch:** `{result.get('branch', '—')}` (base `{result.get('base_branch', '—')}`)",
+    ]
+    if result.get("pr_url"):
+        lines.append(f"- **PR:** {result['pr_url']}")
+    if result.get("commit_sha"):
+        lines.append(f"- **Commit:** `{str(result['commit_sha'])[:12]}`")
+    if result.get("ledger_path"):
+        lines.append(f"- **Audit Ledger:** `{result['ledger_path']}`")
+    if result.get("worktree_path") and not result.get("worktree_cleaned", True):
+        lines.append(f"- **Worktree (retained):** `{result['worktree_path']}`")
+    if result.get("error"):
+        lines.extend(["", f"**Blocker / Error:** {result['error']}"])
+    prechecks = result.get("prechecks") or []
+    skill_results = result.get("skill_results") or []
+    if prechecks or skill_results:
+        lines.extend(["", format_skill_review_markdown(prechecks, skill_results)])
     return "\n".join(lines)

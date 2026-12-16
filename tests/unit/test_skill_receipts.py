@@ -831,3 +831,159 @@ def test_verify_skills_honors_post_tool_run_workflow_epoch_fallback(
     )
     ok, _ = skill_receipts.verify_skills(repo, staged_only=True, session_id=parent_id)
     assert ok
+
+
+def test_linked_worktree_reads_primary_checkout_receipts_and_symlink_plugin_data(
+    git_worktree_env: GitWorktreeFixture,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Linked worktrees honor primary-checkout JSONL, common SKILL_FOOTERS, and symlinked $PLUGIN_DATA rows."""
+    from antigravity_guard import skill_receipts
+
+    repo = git_worktree_env.repo_dir
+    wt = git_worktree_env.worktree_dir
+    plugin_data = tmp_path / "plugin_data"
+    monkeypatch.setenv("PLUGIN_DATA", str(plugin_data))
+
+    # Invariant: _resolve_repo_root stays strictly worktree-scoped
+    assert skill_receipts._resolve_repo_root(wt) == wt.resolve()
+
+    (wt / ".github").mkdir(parents=True, exist_ok=True)
+    (wt / ".github" / "required-skills.json").write_text(
+        json.dumps({"rules": [{"pattern": "*.py", "required_skills": ["ce-code-review"], "enforcement": "gate"}]}),
+        encoding="utf-8",
+    )
+    staged_py = wt / "wt_feature.py"
+    staged_py.write_text("x = 1\n", encoding="utf-8")
+    subprocess.run(
+        ["git", "-C", str(wt), "add", "wt_feature.py", ".github/required-skills.json"],
+        check=True,
+        capture_output=True,
+        timeout=15,
+        env=_clean_git_env(),
+    )
+
+    # 1. Stale receipt in primary checkout still fails closed in linked worktree
+    stale_epoch = staged_py.stat().st_mtime - 60.0
+    primary_jsonl = repo / ".github" / "hooks" / "state" / "skill-receipts.jsonl"
+    primary_jsonl.parent.mkdir(parents=True, exist_ok=True)
+    primary_jsonl.write_text(
+        json.dumps(
+            {
+                "skill": "ce-code-review",
+                "tool": "read_file",
+                "epoch": stale_epoch,
+                "sessionId": "11111111-1111-4111-8111-111111111111",
+                "repoRoot": str(repo.resolve()),
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    ok_stale, msg_stale = skill_receipts.verify_skills(wt, staged_only=True)
+    assert not ok_stale
+    assert "stale receipt" in msg_stale
+
+    # 2. Fresh receipt + SKILL_FOOTERS recorded in primary checkout satisfy linked worktree
+    skill_md = repo / ".github" / "skills" / "ce-code-review" / "SKILL.md"
+    skill_md.parent.mkdir(parents=True, exist_ok=True)
+    skill_md.write_text("---\nname: ce-code-review\n---\n", encoding="utf-8")
+    cid = "22222222-2222-4222-8222-222222222222"
+    os.utime(staged_py, (time.time() - 5.0, time.time() - 5.0))
+    skill_receipts.capture_post_tool_skill_receipt(
+        {"conversationId": cid, "toolCall": {"name": "read_file", "args": {"Path": str(skill_md)}}},
+        repo,
+    )
+
+    ok_fresh, _ = skill_receipts.verify_skills(wt, staged_only=True, session_id=cid)
+    assert ok_fresh
+    footers = skill_receipts.collect_pending_footers(wt, session_id=cid)
+    assert any(f.startswith("validated-by: ce-code-review at ") and cid in f for f in footers)
+
+    # 3. $PLUGIN_DATA-only fallback across symlinked primary checkout path (macOS /var vs /private/var parity)
+    primary_jsonl.unlink()
+    (plugin_data / "skill-receipts.jsonl").unlink()
+    symlink_repo = tmp_path / "symlink_primary"
+    symlink_repo.symlink_to(repo)
+    parent_id = "33333333-3333-4333-8333-333333333333"
+    child_id = "44444444-4444-4444-8444-444444444444"
+    now = time.time()
+    (plugin_data / "skill-receipts.jsonl").write_text(
+        "\n".join(
+            [
+                json.dumps(
+                    {
+                        "skill": "subagent:self",
+                        "tool": "invoke_subagent",
+                        "epoch": now,
+                        "sessionId": parent_id,
+                        "repoRoot": str(symlink_repo),
+                    }
+                ),
+                json.dumps(
+                    {
+                        "skill": "ce-code-review",
+                        "tool": "read_file",
+                        "epoch": now + 1.0,
+                        "sessionId": child_id,
+                        "repoRoot": str(symlink_repo),
+                    }
+                ),
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    ok_symlink, _ = skill_receipts.verify_skills(wt, staged_only=True, session_id=parent_id)
+    assert ok_symlink
+
+
+def test_linked_worktree_rejects_unrelated_repo_receipts(
+    git_worktree_env: GitWorktreeFixture,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Receipts and SKILL_FOOTERS from an unrelated repository never satisfy a linked worktree."""
+    from antigravity_guard import skill_receipts
+
+    wt = git_worktree_env.worktree_dir
+    plugin_data = tmp_path / "plugin_data"
+    monkeypatch.setenv("PLUGIN_DATA", str(plugin_data))
+
+    (wt / ".github").mkdir(parents=True, exist_ok=True)
+    (wt / ".github" / "required-skills.json").write_text(
+        json.dumps({"rules": [{"pattern": "*.py", "required_skills": ["ce-code-review"], "enforcement": "gate"}]}),
+        encoding="utf-8",
+    )
+    (wt / "wt_only.py").write_text("z = 3\n", encoding="utf-8")
+    subprocess.run(
+        ["git", "-C", str(wt), "add", "wt_only.py", ".github/required-skills.json"],
+        check=True,
+        capture_output=True,
+        timeout=15,
+        env=_clean_git_env(),
+    )
+
+    unrelated = tmp_path / "unrelated_repo"
+    unrelated.mkdir()
+    subprocess.run(
+        ["git", "-C", str(unrelated), "init", "--initial-branch=main"],
+        check=True,
+        capture_output=True,
+        timeout=15,
+        env=_clean_git_env(),
+    )
+    other_skill = unrelated / ".github" / "skills" / "ce-code-review" / "SKILL.md"
+    other_skill.parent.mkdir(parents=True, exist_ok=True)
+    other_skill.write_text("---\nname: ce-code-review\n---\n", encoding="utf-8")
+    cid = "55555555-5555-4555-8555-555555555555"
+    skill_receipts.capture_post_tool_skill_receipt(
+        {"conversationId": cid, "toolCall": {"name": "read_file", "args": {"Path": str(other_skill)}}},
+        unrelated,
+    )
+
+    ok, msg = skill_receipts.verify_skills(wt, staged_only=True, session_id=cid)
+    assert not ok
+    assert "missing receipt" in msg
+    assert skill_receipts.collect_pending_footers(wt, session_id=cid) == []

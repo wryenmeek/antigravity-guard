@@ -19,7 +19,7 @@ A repository that has explicitly enabled repository-level governance capabilitie
 _Avoid_: managed repo, tracked repo, guarded repo
 
 **Bundled Workflow**:
-A plugin-shipped orchestration workflow that performs deterministic local pre-work before fanning out isolated child agents, keeping heavy read-only or review work out of the parent conversation context.
+A plugin-shipped orchestration workflow that performs deterministic local pre-work before fanning out isolated child agents, keeping heavy read-only, review, or end-to-end implementation and shipping work out of the parent conversation context.
 _Avoid_: bare workflow, legacy workflow, ad-hoc script
 
 ### Provenance & Receipts
@@ -77,7 +77,7 @@ A protective check enforced at key workflow transitions—such as committing, pu
 _Avoid_: bare gate, hook check
 
 **Issue Audit Ledger**:
-The structured per-issue completion record attesting independent subagent verification, full findings remediation, and verified implementation of every acceptance criterion.
+The structured per-issue completion record attesting independent verification by a corroborated child agent (subagent or Bundled Workflow agent), full findings remediation, and verified implementation of every acceptance criterion.
 _Avoid_: bare audit, completion ledger, review ledger
 
 **Audit Phase**:
