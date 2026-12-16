@@ -4,15 +4,18 @@ from __future__ import annotations
 
 import json
 import re
-import subprocess
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
 
-from antigravity_guard.github import get_repo_owner_and_name
+from antigravity_guard.github import (
+    fetch_all_ready_issue_numbers,
+    fetch_blocked_by_via_gh,
+    fetch_issue_via_gh,
+    get_repo_owner_and_name,
+)
 from antigravity_guard.skill_receipts import (
-    _clean_env,
     _pattern_matches,
     _resolve_repo_root,
     validate_required_skills_config,
@@ -164,52 +167,6 @@ def _skill_mentioned_in_body(skill: str, body_lower: str) -> bool:
     return skill.lower() in body_lower or norm in body_lower.replace("-", "_")
 
 
-def _fetch_issue_via_gh(issue_num: int, repo_root: Path, repo: str | None) -> dict[str, Any]:
-    """Fetches issue title, body, and labels via `gh issue view`."""
-    cmd = ["gh", "issue", "view", str(issue_num), "--json", "title,body,labels"]
-    if repo:
-        cmd.extend(["-R", repo])
-    res = subprocess.run(
-        cmd,
-        cwd=str(repo_root),
-        capture_output=True,
-        text=True,
-        timeout=15,
-        check=False,
-        env=_clean_env(),
-    )
-    if res.returncode != 0:
-        raise RuntimeError(res.stderr.strip() or f"gh issue view #{issue_num} failed with exit {res.returncode}")
-    data = json.loads(res.stdout)
-    if not isinstance(data, dict):
-        raise RuntimeError(f"Unexpected gh issue view payload for #{issue_num}")
-    return data
-
-
-def _fetch_blocked_by_via_gh(issue_num: int, repo_root: Path, repo_slug: str | None) -> set[int] | None:
-    """Fetches native GitHub `blocked_by` issue numbers via `gh api`, returning None if unavailable."""
-    if not repo_slug:
-        return None
-    res = subprocess.run(
-        ["gh", "api", f"repos/{repo_slug}/issues/{issue_num}/dependencies/blocked_by"],
-        cwd=str(repo_root),
-        capture_output=True,
-        text=True,
-        timeout=15,
-        check=False,
-        env=_clean_env(),
-    )
-    if res.returncode != 0:
-        return None
-    try:
-        items = json.loads(res.stdout)
-    except json.JSONDecodeError:
-        return None
-    if not isinstance(items, list):
-        return None
-    return {int(item["number"]) for item in items if isinstance(item, dict) and "number" in item}
-
-
 def _detect_single_cycle(start_num: int, direct_blockers: set[int], repo_root: Path, repo_slug: str | None) -> bool:
     """Bounded BFS (`depth <= 10`) to detect a `blocked_by` cycle back to `start_num`."""
     if not direct_blockers or not repo_slug:
@@ -223,7 +180,7 @@ def _detect_single_cycle(start_num: int, direct_blockers: set[int], repo_root: P
         if curr in visited or depth >= 10:
             continue
         visited.add(curr)
-        upstream = _fetch_blocked_by_via_gh(curr, repo_root, repo_slug) or set()
+        upstream = fetch_blocked_by_via_gh(curr, repo_root, repo_slug) or set()
         for nxt in upstream:
             queue.append((nxt, depth + 1))
     return False
@@ -331,14 +288,14 @@ def _lint_single_remote_issue(
 ) -> dict[str, Any]:
     """Fetches and lints one remote GitHub issue, returning a structured result dict."""
     try:
-        data = _fetch_issue_via_gh(issue_num, repo_root, repo)
+        data = fetch_issue_via_gh(issue_num, repo_root, repo)
     except Exception as exc:
         return {"issue": issue_num, "passed": False, "message": str(exc), "blockers": set()}
 
     body = f"{data.get('title', '')}\n\n{data.get('body', '')}"
     labels = [str(lbl.get("name", "")) for lbl in data.get("labels", []) if isinstance(lbl, dict)]
     ok, msg = lint_issue_body(body, repo_root, labels=labels, strict=strict)
-    native_blockers = _fetch_blocked_by_via_gh(issue_num, repo_root, repo_slug)
+    native_blockers = fetch_blocked_by_via_gh(issue_num, repo_root, repo_slug)
     dag_errors = _check_blocked_by_consistency(
         issue_num,
         body,
@@ -377,26 +334,6 @@ def parse_issue_spec(spec: str) -> list[int]:
     return sorted(nums)
 
 
-def _fetch_all_ready_issue_numbers(repo_root: Path, repo: str | None) -> list[int]:
-    """Lists open issues labeled `ready-for-agent` or `ready-for-human`."""
-    cmd = ["gh", "issue", "list", "--state", "open", "--json", "number,labels", "--limit", "200"]
-    if repo:
-        cmd.extend(["-R", repo])
-    res = subprocess.run(
-        cmd, cwd=str(repo_root), capture_output=True, text=True, timeout=15, check=False, env=_clean_env()
-    )
-    if res.returncode != 0:
-        raise RuntimeError(res.stderr.strip() or f"gh issue list failed with exit {res.returncode}")
-    items = json.loads(res.stdout)
-    ready_labels = {"ready-for-agent", "ready-for-human"}
-    numbers: list[int] = []
-    for item in items if isinstance(items, list) else []:
-        lbls = {str(lbl.get("name", "")).lower() for lbl in item.get("labels", []) if isinstance(lbl, dict)}
-        if lbls & ready_labels and "number" in item:
-            numbers.append(int(item["number"]))
-    return sorted(set(numbers))
-
-
 def _resolve_repo_slug(repo: str | None) -> str | None:
     if repo:
         return repo
@@ -418,7 +355,7 @@ def lint_issues_batch(
     """Lints a batch of GitHub issues concurrently using `ThreadPoolExecutor(max_workers=5)`."""
     repo_root = _resolve_repo_root(cwd)
     repo_slug = _resolve_repo_slug(repo)
-    targets = _fetch_all_ready_issue_numbers(repo_root, repo) if all_ready else sorted(set(issue_nums or []))
+    targets = fetch_all_ready_issue_numbers(repo_root, repo) if all_ready else sorted(set(issue_nums or []))
     if not targets:
         return True, {"passed": True, "results": [], "cycle_errors": []}
 

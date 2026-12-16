@@ -8,9 +8,10 @@ import json
 import os
 import re
 import subprocess
+from pathlib import Path
 from typing import Any
 
-from antigravity_guard.git_worktree import resolve_trusted_cwd
+from antigravity_guard.git_worktree import _GIT_HOOK_ENV_VARS, resolve_trusted_cwd
 from antigravity_guard.telemetry import DEFAULT_TIMEOUT_SEC
 
 _REMOTE_SLUG_RE = re.compile(r"[:/]([^/]+/[^/]+?)(?:\.git)?$")
@@ -350,3 +351,93 @@ def post_commit_status(
     if res.returncode != 0:
         return False, f"Failed to post commit status: {res.stderr.strip()}"
     return True, "Commit status posted successfully."
+
+
+def _clean_gh_env() -> dict[str, str]:
+    """Returns a copy of `os.environ` with git hook variables stripped."""
+    env = os.environ.copy()
+    for var in _GIT_HOOK_ENV_VARS:
+        env.pop(var, None)
+    return env
+
+
+def _run_gh_json(cmd: list[str], *, cwd: Path | None = None, timeout: int = DEFAULT_TIMEOUT_SEC) -> Any:
+    """Runs a `gh` CLI command with hook-env stripping and fail-closed JSON parsing."""
+    try:
+        res = subprocess.run(
+            cmd,
+            cwd=str(cwd) if cwd is not None else None,
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            check=False,
+            env=_clean_gh_env(),
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise RuntimeError(f"{' '.join(cmd[:3])} failed: {exc}") from exc
+    if res.returncode != 0:
+        raise RuntimeError(res.stderr.strip() or f"{' '.join(cmd[:3])} failed with exit {res.returncode}")
+    try:
+        return json.loads(res.stdout)
+    except json.JSONDecodeError as exc:
+        raise RuntimeError(f"Invalid JSON from {' '.join(cmd[:3])}: {exc}") from exc
+
+
+def fetch_issue_via_gh(
+    issue_num: int,
+    repo_root: Path,
+    repo: str | None = None,
+    *,
+    timeout: int = DEFAULT_TIMEOUT_SEC,
+) -> dict[str, Any]:
+    """Fetches issue title, body, and labels via `gh issue view`."""
+    cmd = ["gh", "issue", "view", str(issue_num), "--json", "title,body,labels"]
+    if repo:
+        cmd.extend(["-R", repo])
+    data = _run_gh_json(cmd, cwd=repo_root, timeout=timeout)
+    if not isinstance(data, dict):
+        raise RuntimeError(f"Unexpected gh issue view payload for #{issue_num}")
+    return data
+
+
+def fetch_blocked_by_via_gh(
+    issue_num: int,
+    repo_root: Path,
+    repo_slug: str | None,
+    *,
+    timeout: int = DEFAULT_TIMEOUT_SEC,
+) -> set[int] | None:
+    """Fetches native GitHub `blocked_by` issue numbers via `gh api`, returning None if unavailable."""
+    if not repo_slug:
+        return None
+    try:
+        items = _run_gh_json(
+            ["gh", "api", f"repos/{repo_slug}/issues/{issue_num}/dependencies/blocked_by"],
+            cwd=repo_root,
+            timeout=timeout,
+        )
+    except RuntimeError:
+        return None
+    if not isinstance(items, list):
+        return None
+    return {int(item["number"]) for item in items if isinstance(item, dict) and "number" in item}
+
+
+def fetch_all_ready_issue_numbers(
+    repo_root: Path,
+    repo: str | None = None,
+    *,
+    timeout: int = DEFAULT_TIMEOUT_SEC,
+) -> list[int]:
+    """Lists open issues labeled `ready-for-agent` or `ready-for-human`."""
+    cmd = ["gh", "issue", "list", "--state", "open", "--json", "number,labels", "--limit", "200"]
+    if repo:
+        cmd.extend(["-R", repo])
+    items = _run_gh_json(cmd, cwd=repo_root, timeout=timeout)
+    ready_labels = {"ready-for-agent", "ready-for-human"}
+    numbers: list[int] = []
+    for item in items if isinstance(items, list) else []:
+        lbls = {str(lbl.get("name", "")).lower() for lbl in item.get("labels", []) if isinstance(lbl, dict)}
+        if lbls & ready_labels and "number" in item:
+            numbers.append(int(item["number"]))
+    return sorted(set(numbers))

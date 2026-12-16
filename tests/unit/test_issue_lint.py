@@ -8,7 +8,7 @@ import sys
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
-from antigravity_guard import issue_lint
+from antigravity_guard import github, issue_lint
 from tests.conftest import _clean_git_env
 
 
@@ -89,7 +89,10 @@ def test_lint_issue_cli_fetches_via_gh_and_exits_one_on_failure(tmp_path: Path) 
         "body": "Blast radius checked with infigraph for `src/core.py`.\nSkills: tdd, code-review.\nDocumentation: README.md updated.",
         "labels": [{"name": "ready-for-agent"}],
     }
-    with patch("subprocess.run", return_value=MagicMock(returncode=0, stdout=json.dumps(gh_payload), stderr="")):
+    with patch(
+        "antigravity_guard.github.subprocess.run",
+        return_value=MagicMock(returncode=0, stdout=json.dumps(gh_payload), stderr=""),
+    ):
         ok, msg = issue_lint.lint_issue(tmp_path, issue_num=14)
     assert ok, msg
 
@@ -158,7 +161,7 @@ def test_lint_issue_blocked_by_dag_and_batch_mode(tmp_path: Path) -> None:
         return MagicMock(returncode=1, stdout="", stderr="not found")
 
     with (
-        patch("antigravity_guard.issue_lint.subprocess.run", side_effect=_fake_run),
+        patch("antigravity_guard.github.subprocess.run", side_effect=_fake_run),
         patch("antigravity_guard.issue_lint.get_repo_owner_and_name", return_value=("o", "r")),
     ):
         # Batch with cycle 10 <-> 11 fails closed and stays ordered
@@ -273,12 +276,12 @@ def test_lint_issue_blocked_by_mismatch_and_all_ready_list(tmp_path: Path) -> No
             )
         return MagicMock(returncode=0, stdout="[]", stderr="")
 
-    with patch("antigravity_guard.issue_lint.subprocess.run", side_effect=_fake_run):
+    with patch("antigravity_guard.github.subprocess.run", side_effect=_fake_run):
         ok, msg = issue_lint.lint_issue(tmp_path, issue_num=20, repo="o/r")
         assert not ok
         assert "missing from `## Blocked by`" in msg
         assert "missing from GitHub blocked_by" in msg
-        assert issue_lint._fetch_all_ready_issue_numbers(tmp_path, "o/r") == [20]
+        assert github.fetch_all_ready_issue_numbers(tmp_path, "o/r") == [20]
 
 
 def test_lint_issue_strict_fails_when_ac_section_or_checklist_missing(tmp_path: Path) -> None:
@@ -358,3 +361,27 @@ def test_lint_issue_strict_passes_for_valid_issues(tmp_path: Path) -> None:
         empty_skill_criteria, tmp_path, labels=["ready-for-human"], strict=True
     )
     assert ok_human, msg_human
+
+
+def test_github_issue_adapter_fails_closed(tmp_path: Path) -> None:
+    """TimeoutExpired, OSError, malformed JSON, and non-zero exits fail closed in github.py (#92)."""
+    import subprocess as _subprocess
+
+    import pytest
+
+    for side_effect in (
+        _subprocess.TimeoutExpired(cmd=["gh"], timeout=15),
+        OSError("gh not found"),
+        MagicMock(returncode=1, stdout="", stderr="boom"),
+        MagicMock(returncode=0, stdout="{not-json", stderr=""),
+    ):
+        with (
+            patch("antigravity_guard.github.subprocess.run", side_effect=side_effect)
+            if isinstance(side_effect, Exception)
+            else patch("antigravity_guard.github.subprocess.run", return_value=side_effect)
+        ):
+            with pytest.raises(RuntimeError):
+                github.fetch_issue_via_gh(1, tmp_path, "o/r")
+            with pytest.raises(RuntimeError):
+                github.fetch_all_ready_issue_numbers(tmp_path, "o/r")
+            assert github.fetch_blocked_by_via_gh(1, tmp_path, "o/r") is None
