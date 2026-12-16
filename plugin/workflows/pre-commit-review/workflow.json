@@ -1,0 +1,59 @@
+{
+  "name": "pre-commit-review",
+  "description": "Run deterministic pre-checks and match .github/required-skills.json via antigravity_guard, pre-slice scoped diffs in Python, and fan out stateful model-tiered reviewers.",
+  "entry": "workflow.py",
+  "args": {
+    "type": "object",
+    "additionalProperties": false,
+    "properties": {
+      "repo_path": {
+        "type": "string",
+        "description": "Absolute path to the target git repository. Defaults to WORKSPACES[0]."
+      },
+      "pre_checks": {
+        "type": "array",
+        "items": { "type": "string" },
+        "default": [],
+        "description": "Deterministic commands (formatters, linters, tests) run before any LLM review."
+      },
+      "extra_skills": {
+        "type": "array",
+        "items": { "type": "string" },
+        "default": [],
+        "description": "Optional extra skill names to evaluate beyond .github/required-skills.json."
+      },
+      "light_skills": {
+        "type": "array",
+        "items": { "type": "string" },
+        "default": [],
+        "description": "Optional skill names forced to use light_model (added to LIGHT_REVIEW_SKILLS)."
+      },
+      "heavy_skills": {
+        "type": "array",
+        "items": { "type": "string" },
+        "default": [],
+        "description": "Optional skill names forced to use heavy_model (overrides LIGHT_REVIEW_SKILLS)."
+      },
+      "heavy_model": {
+        "type": "string",
+        "enum": ["flash_lite", "flash", "inherit", "pro"],
+        "default": "inherit"
+      },
+      "light_model": {
+        "type": "string",
+        "enum": ["flash_lite", "flash", "inherit", "pro"],
+        "default": "flash"
+      },
+      "fix_and_reverify": {
+        "type": "boolean",
+        "default": false,
+        "description": "When true, remediate blocking findings and re-verify on the same warm reviewer agents with only the updated diff."
+      },
+      "dry_run": {
+        "type": "boolean",
+        "default": false,
+        "description": "When true, run pre-checks and skill matching only (zero LLM calls)."
+      }
+    }
+  }
+}

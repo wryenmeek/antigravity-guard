@@ -2,7 +2,7 @@
   "name": "antigravity-guard",
   "displayName": "Antigravity Guard",
   "version": "2.1.0",
-  "description": "Enforces deterministic commit receipts, skill execution provenance, adversarial issue audits, automated PR spend telemetry, and pre-merge validation gates via harness hooks",
+  "description": "Enforces deterministic commit receipts, skill execution provenance, adversarial issue audits, automated PR spend telemetry, pre-merge validation gates, and Bundled Workflows via harness hooks",
   "logo": "assets/logo.svg",
   "suggestedPrompts": [
     "Verify PR telemetry and issue completion receipts before merging",

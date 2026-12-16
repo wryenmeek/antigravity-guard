@@ -652,3 +652,182 @@ def test_verify_skills_fails_closed_on_root_commit_and_same_second_tied_commits(
     )
     ok_tied, _ = skill_receipts.verify_skills(repo, staged_only=False)
     assert not ok_tied
+
+
+def test_verify_skills_corroborates_run_workflow_children_and_full_transcript_fallback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """verify_skills corroborates run_workflow child receipts in PLUGIN_DATA (sync, stateful turn, and full fallback)."""
+    from antigravity_guard import skill_receipts
+
+    repo = tmp_path / "wf_verify_repo"
+    repo.mkdir()
+    plugin_data = tmp_path / "plugin_data"
+    plugin_data.mkdir()
+    monkeypatch.setenv("PLUGIN_DATA", str(plugin_data))
+
+    env = _clean_git_env()
+    for args in (
+        ["init", "--initial-branch=main"],
+        ["config", "user.name", "Test Agent"],
+        ["config", "user.email", "test@example.com"],
+    ):
+        subprocess.run(["git", "-C", str(repo), *args], check=True, capture_output=True, timeout=15, env=env)
+
+    (repo / ".github").mkdir()
+    (repo / ".github" / "required-skills.json").write_text(
+        json.dumps(
+            {
+                "rules": [
+                    {"pattern": "*.py", "required_skills": ["tdd", "ce-code-review"], "enforcement": "gate"},
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    (repo / "app.py").write_text("x = 1\n", encoding="utf-8")
+    subprocess.run(["git", "-C", str(repo), "add", "app.py"], check=True, capture_output=True, timeout=15, env=env)
+
+    parent_id = "11111111-1111-4111-8111-111111111111"
+    child_sync = "22222222-2222-4222-8222-222222222222"
+    child_async = "33333333-3333-4333-8333-333333333333"
+    child_err = "44444444-4444-4444-8444-444444444444"
+
+    compact = tmp_path / "transcript.jsonl"
+    full = tmp_path / "transcript_full.jsonl"
+
+    sync_entry = {
+        "type": "GENERIC",
+        "status": "DONE",
+        "content": (
+            'Workflow "Pre-Commit Review" completed.\nLogs:\n'
+            f"- [agent:research] Review (tdd): done, turn 1 ({child_sync}): passed\n"
+        ),
+    }
+    truncated_async_entry = {
+        "type": "SYSTEM_MESSAGE",
+        "status": "DONE",
+        "truncated_fields": ["content"],
+        "content": 'Task id "t1" finished with result:\nWorkflow "Pre-Commit Review" completed.\nLogs:\n...',
+    }
+    err_entry = {
+        "type": "GENERIC",
+        "status": "ERROR",
+        "content": f"- [agent:research] Failed: done ({child_err}): boom\n",
+    }
+    full_async_entry = {
+        "type": "SYSTEM_MESSAGE",
+        "status": "DONE",
+        "content": (
+            'Task id "t1" finished with result:\nWorkflow "Pre-Commit Review" completed.\nLogs:\n'
+            f"- [agent:research] Review (ce-code-review): done ({child_async}): passed\n"
+        ),
+    }
+
+    compact.write_text(
+        "\n".join(json.dumps(e) for e in (sync_entry, truncated_async_entry, err_entry)) + "\n",
+        encoding="utf-8",
+    )
+    full.write_text(
+        "\n".join(json.dumps(e) for e in (sync_entry, full_async_entry, err_entry)) + "\n",
+        encoding="utf-8",
+    )
+
+    now = time.time() + 2.0
+    pd_jsonl = plugin_data / "skill-receipts.jsonl"
+    # Error-status child in PLUGIN_DATA cannot satisfy ce-code-review
+    pd_jsonl.write_text(
+        "\n".join(
+            json.dumps(
+                {"skill": s, "tool": "read_file", "epoch": now, "sessionId": sid, "repoRoot": str(repo.resolve())}
+            )
+            for s, sid in (("tdd", child_sync), ("ce-code-review", child_err))
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    ok_before, _ = skill_receipts.verify_skills(repo, staged_only=True, session_id=parent_id, transcript_path=compact)
+    assert not ok_before
+
+    # Corroborated child recovered from transcript_full.jsonl satisfies verify_skills
+    pd_jsonl.write_text(
+        pd_jsonl.read_text(encoding="utf-8")
+        + json.dumps(
+            {
+                "skill": "ce-code-review",
+                "tool": "read_file",
+                "epoch": now,
+                "sessionId": child_async,
+                "repoRoot": str(repo.resolve()),
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    ok_after, _ = skill_receipts.verify_skills(repo, staged_only=True, session_id=parent_id, transcript_path=compact)
+    assert ok_after
+
+
+def test_verify_skills_honors_post_tool_run_workflow_epoch_fallback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """PostToolUse run_workflow enables time-window child fallback in PLUGIN_DATA without writing SKILL_FOOTERS."""
+    from antigravity_guard import skill_receipts
+
+    repo = tmp_path / "wf_repo"
+    repo.mkdir()
+    plugin_data = tmp_path / "plugin_data"
+    plugin_data.mkdir()
+    monkeypatch.setenv("PLUGIN_DATA", str(plugin_data))
+
+    env = _clean_git_env()
+    for args in (
+        ["init", "--initial-branch=main"],
+        ["config", "user.name", "Test Agent"],
+        ["config", "user.email", "test@example.com"],
+    ):
+        subprocess.run(["git", "-C", str(repo), *args], check=True, capture_output=True, timeout=15, env=env)
+
+    (repo / ".github").mkdir()
+    (repo / ".github" / "required-skills.json").write_text(
+        json.dumps({"rules": [{"pattern": "*.py", "required_skills": ["tdd"], "enforcement": "gate"}]}),
+        encoding="utf-8",
+    )
+    (repo / "mod.py").write_text("y = 2\n", encoding="utf-8")
+    subprocess.run(["git", "-C", str(repo), "add", "mod.py"], check=True, capture_output=True, timeout=15, env=env)
+
+    parent_id = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+    child_id = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"
+    payload = {
+        "conversationId": parent_id,
+        "toolCall": {
+            "name": "run_workflow",
+            "args": {
+                "ScriptPath": "/tmp/plugin/workflows/pre-commit-review/workflow.py",
+                "Description": "Run pre-commit skill review",
+            },
+        },
+    }
+    rec = skill_receipts.capture_post_tool_skill_receipt(payload, repo)
+    assert rec is not None
+    assert rec["tool"] == "run_workflow"
+    assert rec["skill"] == "workflow:pre-commit-review"
+    assert not (repo / ".git" / "SKILL_FOOTERS").exists()
+
+    pd_jsonl = plugin_data / "skill-receipts.jsonl"
+    pd_jsonl.write_text(
+        pd_jsonl.read_text(encoding="utf-8")
+        + json.dumps(
+            {
+                "skill": "tdd",
+                "tool": "read_file",
+                "epoch": rec["epoch"] + 1.0,
+                "sessionId": child_id,
+                "repoRoot": str(repo.resolve()),
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    ok, _ = skill_receipts.verify_skills(repo, staged_only=True, session_id=parent_id)
+    assert ok
