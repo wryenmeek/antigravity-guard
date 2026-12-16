@@ -42,6 +42,7 @@ _AC_SEC_RE = re.compile(
     r"(?im)^#{2,3}\s+acceptance\s+criteria\b(.*?)(?=^#{1,2}\s+|\Z)",
     re.DOTALL,
 )
+_AC_CHECKLIST_RE = re.compile(r"(?m)^\s*-\s+\[\s*\]")
 _SKILL_TOKEN_RE = re.compile(r"`([a-zA-Z0-9][a-zA-Z0-9_-]{1,63})`")
 _HITL_INDICATOR_RE = re.compile(
     r"\b(?:manual\s+(?:human\s+)?curation|human\s+(?:curation|approval|upload|testing\s+only)"
@@ -137,6 +138,25 @@ def _check_hitl_mismatch(body: str, labels: list[str], *, strict: bool) -> tuple
         "(relabel `ready-for-human` or add `<!-- lint-issue: allow-hitl -->`)."
     )
     return ([msg], []) if strict else ([], [msg])
+
+
+def _check_strict_structure(body: str, matched_skills: list[str]) -> list[str]:
+    """Fails closed under `--strict` when AC checklist items or skill matches are missing."""
+    errors: list[str] = []
+    ac_match = _AC_SEC_RE.search(body)
+    if not ac_match:
+        errors.append(
+            "Strict mode requires an `## Acceptance Criteria` section with at least one `- [ ]` checklist item."
+        )
+    elif not _AC_CHECKLIST_RE.search(ac_match.group(1)):
+        errors.append("Strict mode requires at least one `- [ ]` checklist item inside `## Acceptance Criteria`.")
+
+    if not matched_skills and not _extract_skill_review_criteria(body):
+        errors.append(
+            "Strict mode requires at least one matched required skill (via concrete repo file paths) or an explicit "
+            "`### Skill Review Criteria` section; keep unsliced specs in `ready-for-human` until sliced via `/to-issues`."
+        )
+    return errors
 
 
 def _skill_mentioned_in_body(skill: str, body_lower: str) -> bool:
@@ -287,6 +307,10 @@ def lint_issue_body(
 
     hitl_errs, hitl_warns = _check_hitl_mismatch(body, labels or [], strict=strict)
     errors.extend(hitl_errs)
+
+    lower_labels = {lbl.strip().lower() for lbl in (labels or [])}
+    if strict and not ("ready-for-human" in lower_labels and "ready-for-agent" not in lower_labels):
+        errors.extend(_check_strict_structure(body, matched_skills))
 
     if errors:
         return False, "Pre-ready-for-agent lint failed:\n" + "\n".join(f"  - {e}" for e in errors)
