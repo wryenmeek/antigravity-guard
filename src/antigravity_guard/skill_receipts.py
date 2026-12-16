@@ -7,7 +7,6 @@ import hashlib
 import json
 import os
 import re
-import subprocess
 import time
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -15,9 +14,11 @@ from fnmatch import fnmatch
 from pathlib import Path, PurePosixPath
 from typing import Any
 
+from antigravity_guard import _git
+from antigravity_guard._git import (
+    resolve_common_repo_root as _resolve_common_repo_root,
+)
 from antigravity_guard.git_worktree import (
-    _GIT_HOOK_ENV_VARS,
-    _resolve_common_repo_root,
     resolve_trusted_cwd,
     resolve_worktree_root,
 )
@@ -38,11 +39,6 @@ _WORKFLOW_AGENT_DONE_RE = re.compile(
 _CHILD_DELEGATION_TOOLS = frozenset({"invoke_subagent", "run_workflow"})
 
 
-def _clean_env() -> dict[str, str]:
-    """Removes outer git hook environment overrides so git -C targets the requested repo."""
-    return {k: v for k, v in os.environ.items() if k not in _GIT_HOOK_ENV_VARS}
-
-
 def _resolve_repo_root(cwd: str | Path | None) -> Path:
     """Resolves canonical active worktree/checkout root from an optional path."""
     if cwd is None:
@@ -53,25 +49,9 @@ def _resolve_repo_root(cwd: str | Path | None) -> Path:
     return Path(wt_root).resolve() if wt_root else base.resolve()
 
 
-def _run_git(repo_root: Path, *args: str, timeout: int = 5) -> str | None:
-    """Executes a fixed-binary git command inside `repo_root`, returning stdout on success."""
-    try:
-        res = subprocess.run(
-            ["git", "-C", str(repo_root), *args],
-            capture_output=True,
-            text=True,
-            timeout=timeout,
-            check=False,
-            env=_clean_env(),
-        )
-    except (OSError, subprocess.TimeoutExpired):
-        return None
-    return res.stdout if res.returncode == 0 else None
-
-
 def _resolve_git_path(repo_root: Path, flag: str) -> Path | None:
     """Resolves a git directory path via `git rev-parse <flag>`, returning None on failure."""
-    out = _run_git(repo_root, "rev-parse", flag, timeout=5)
+    out = _git.run_git_stdout(repo_root, "rev-parse", flag, timeout=5)
     if out and out.strip():
         raw = Path(out.strip())
         return raw.resolve() if raw.is_absolute() else (repo_root / raw).resolve()
@@ -513,7 +493,7 @@ def collect_pending_footers(
 def _git_files(repo_root: Path, staged_only: bool) -> list[str]:
     """Returns staged paths (excluding deletions) or all tracked files inside `repo_root`."""
     args = ["diff", "--cached", "--name-only", "--diff-filter=ACMR"] if staged_only else ["ls-files"]
-    out = _run_git(repo_root, *args, timeout=10)
+    out = _git.run_git_stdout(repo_root, *args, timeout=10)
     if out is None:
         return []
     return [line.strip() for line in out.splitlines() if line.strip()]
@@ -651,7 +631,7 @@ def _extract_commit_validated_skills(commit_body: str) -> frozenset[str]:
 
 def _parent_commit_timestamp(repo_root: Path, sha: str) -> float | None:
     """Returns newest parent committer timestamp of `sha`, or None on root commits / shallow clones."""
-    out = _run_git(repo_root, "log", "-1", "--format=%ct", f"{sha}^@", timeout=5)
+    out = _git.run_git_stdout(repo_root, "log", "-1", "--format=%ct", f"{sha}^@", timeout=5)
     if out and out.strip().isdigit():
         return float(out.strip())
     return None
@@ -659,7 +639,7 @@ def _parent_commit_timestamp(repo_root: Path, sha: str) -> float | None:
 
 def _latest_commit_meta(repo_root: Path, rel_path: str) -> _CommitContext | None:
     """Returns `_CommitContext` for the newest commit touching `rel_path`."""
-    out = _run_git(repo_root, "log", "-2", "--format=%H%x1f%ct%x1f%B%x1e", "--", rel_path, timeout=5)
+    out = _git.run_git_stdout(repo_root, "log", "-2", "--format=%H%x1f%ct%x1f%B%x1e", "--", rel_path, timeout=5)
     if not out or not out.strip():
         return None
     records = [rec.strip() for rec in out.split("\x1e") if rec.strip()]

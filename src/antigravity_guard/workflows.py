@@ -20,7 +20,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-from antigravity_guard import github, issue_audit, issue_lint, skill_receipts
+from antigravity_guard import _git, github, issue_audit, issue_lint, skill_receipts
 
 LIGHT_REVIEW_SKILLS: frozenset[str] = frozenset(
     {
@@ -348,12 +348,10 @@ def get_scoped_staged_diff(repo_path: Path, files: list[str], *, max_chars: int 
     """Return inline staged diff for `files`, falling back to `--stat` if over `max_chars`."""
     if not files:
         return ""
-    diff_text = skill_receipts._run_git(repo_path, "diff", "--cached", "--", *files, timeout=timeout_sec) or ""
+    diff_text = _git.run_git_stdout(repo_path, "diff", "--cached", "--", *files, timeout=timeout_sec) or ""
     if len(diff_text) <= max_chars:
         return diff_text
-    stat_text = (
-        skill_receipts._run_git(repo_path, "diff", "--cached", "--stat", "--", *files, timeout=timeout_sec) or ""
-    )
+    stat_text = _git.run_git_stdout(repo_path, "diff", "--cached", "--stat", "--", *files, timeout=timeout_sec) or ""
     return (
         f"[Diff truncated: {len(diff_text):,} chars > {max_chars:,} limit. "
         f"Inspect selectively with targeted reads.]\n{stat_text}"
@@ -732,13 +730,13 @@ def make_issue_branch_name(issue: dict[str, Any], *, prefix: str | None = None) 
 
 def detect_default_branch(repo_path: Path, *, timeout_sec: int = 10) -> str:
     """Detect repository default branch from `origin/HEAD` or local/remote `main`/`master`."""
-    sym = skill_receipts._run_git(repo_path, "symbolic-ref", "--short", "refs/remotes/origin/HEAD", timeout=timeout_sec)
+    sym = _git.run_git_stdout(repo_path, "symbolic-ref", "--short", "refs/remotes/origin/HEAD", timeout=timeout_sec)
     if sym and "/" in sym:
         return sym.split("/", 1)[1].strip()
     for candidate in ("main", "master"):
-        if skill_receipts._run_git(repo_path, "rev-parse", "--verify", f"refs/heads/{candidate}", timeout=timeout_sec):
+        if _git.run_git_stdout(repo_path, "rev-parse", "--verify", f"refs/heads/{candidate}", timeout=timeout_sec):
             return candidate
-        if skill_receipts._run_git(
+        if _git.run_git_stdout(
             repo_path, "rev-parse", "--verify", f"refs/remotes/origin/{candidate}", timeout=timeout_sec
         ):
             return candidate
@@ -746,13 +744,8 @@ def detect_default_branch(repo_path: Path, *, timeout_sec: int = 10) -> str:
 
 
 def _run_git_cmd(repo_path: Path, *git_args: str, timeout_sec: int = 30) -> subprocess.CompletedProcess[str]:
-    return subprocess.run(
-        ["git", "-C", str(repo_path), *git_args],
-        capture_output=True,
-        text=True,
-        timeout=timeout_sec,
-        check=False,
-        env=skill_receipts._clean_env(),
+    return _git.run_git(repo_path, *git_args, timeout=timeout_sec) or subprocess.CompletedProcess(
+        ["git", *git_args], 1, "", "git command failed"
     )
 
 
@@ -770,7 +763,7 @@ def prepare_issue_worktree(
     wt_parent = (worktree_root or (repo_path / ".worktrees")).resolve()
     wt_path = wt_parent / f"issue-{int(issue_num)}"
     if (wt_path / ".git").exists():
-        raw_head = (skill_receipts._run_git(wt_path, "rev-parse", "--abbrev-ref", "HEAD", timeout=10) or "").strip()
+        raw_head = (_git.run_git_stdout(wt_path, "rev-parse", "--abbrev-ref", "HEAD", timeout=10) or "").strip()
         if not raw_head or raw_head == "HEAD":
             raise RuntimeError(
                 f"Existing worktree {wt_path} is in detached HEAD state; check out `{branch_name}` or remove it."
@@ -987,7 +980,7 @@ def _create_github_pr(
         text=True,
         timeout=timeout_sec,
         check=False,
-        env=skill_receipts._clean_env(),
+        env=_git.clean_env(),
     )
     if pr_proc.returncode != 0:
         raise RuntimeError(f"gh pr create failed: {(pr_proc.stderr or pr_proc.stdout).strip()}")
@@ -1051,7 +1044,7 @@ def commit_push_and_open_pr(
     commit_proc = _run_git_cmd(worktree_path, "commit", "-m", commit_msg, timeout_sec=timeout_sec)
     if commit_proc.returncode != 0:
         raise RuntimeError(f"git commit failed: {(commit_proc.stderr or commit_proc.stdout).strip()}")
-    commit_sha = (skill_receipts._run_git(worktree_path, "rev-parse", "HEAD", timeout=10) or "").strip()
+    commit_sha = (_git.run_git_stdout(worktree_path, "rev-parse", "HEAD", timeout=10) or "").strip()
 
     push_proc = _run_git_cmd(worktree_path, "push", "-u", "origin", branch, timeout_sec=timeout_sec)
     if push_proc.returncode != 0:

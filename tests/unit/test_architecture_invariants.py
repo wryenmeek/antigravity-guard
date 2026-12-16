@@ -1,0 +1,101 @@
+"""AST architecture-invariant ratchet and `_git` fault-injection tests."""
+
+from __future__ import annotations
+
+import ast
+import subprocess
+from pathlib import Path
+from typing import Any
+from unittest.mock import patch
+
+import pytest
+
+from antigravity_guard import _git
+
+SRC_ROOT = Path(__file__).resolve().parents[2] / "src" / "antigravity_guard"
+
+# Pre-existing `_cli_mod` helpers tracked under issue #55 until consolidated.
+_CLI_MOD_ALLOWLIST = frozenset({"github.py", "hooks.py", "telemetry.py", "workflows.py"})
+
+
+def _is_git_subprocess_call(node: ast.Call) -> bool:
+    """Return True if `node` is `subprocess.run(["git", ...])`."""
+    func = node.func
+    is_subproc_run = (
+        isinstance(func, ast.Attribute)
+        and func.attr == "run"
+        and isinstance(func.value, ast.Name)
+        and func.value.id == "subprocess"
+    )
+    if not is_subproc_run or not node.args:
+        return False
+    first_arg = node.args[0]
+    if isinstance(first_arg, (ast.List, ast.Tuple)) and first_arg.elts:
+        head = first_arg.elts[0]
+        return isinstance(head, ast.Constant) and head.value == "git"
+    return False
+
+
+def find_architecture_violations(src_dir: Path) -> list[str]:
+    """Scan `src_dir` for raw git subprocess calls and duplicate git/cli wrappers."""
+    violations: list[str] = []
+    for py_file in sorted(src_dir.rglob("*.py")):
+        rel = py_file.relative_to(src_dir).as_posix()
+        tree = ast.parse(py_file.read_text(encoding="utf-8"), filename=str(py_file))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.FunctionDef) and node.name in {"_run_git", "_clean_env"} and rel != "_git.py":
+                violations.append(
+                    f"{rel}:{node.lineno}: duplicate `{node.name}` definition; use `antigravity_guard._git.run_git` / `clean_env`"
+                )
+            elif isinstance(node, ast.FunctionDef) and node.name == "_cli_mod" and rel not in _CLI_MOD_ALLOWLIST:
+                violations.append(f"{rel}:{node.lineno}: duplicate `_cli_mod` definition outside allowlist")
+            elif isinstance(node, ast.Call) and rel != "_git.py" and _is_git_subprocess_call(node):
+                violations.append(
+                    f"{rel}:{node.lineno}: raw `subprocess.run(['git', ...])` call; use `antigravity_guard._git.run_git`"
+                )
+    return violations
+
+
+def test_architecture_invariants_pass_on_repo() -> None:
+    """The refactored codebase has zero git-boundary or duplicate-wrapper violations."""
+    assert find_architecture_violations(SRC_ROOT) == []
+
+
+def test_architecture_invariants_reject_synthetic_violations(tmp_path: Path) -> None:
+    """Synthetic raw git subprocess calls and duplicate `_run_git`/`_clean_env` fail with `antigravity_guard._git.run_git`."""
+    bad_mod = tmp_path / "bad_caller.py"
+    bad_mod.write_text(
+        "import subprocess\n"
+        "def _clean_env():\n"
+        "    return {}\n"
+        "def _run_git():\n"
+        "    return subprocess.run(['git', 'status'])\n",
+        encoding="utf-8",
+    )
+    violations = find_architecture_violations(tmp_path)
+    assert len(violations) == 3
+    assert all("antigravity_guard._git.run_git" in msg for msg in violations)
+
+
+@pytest.mark.parametrize("exc", [subprocess.TimeoutExpired(cmd=["git"], timeout=5), OSError("git missing")])
+def test_run_git_returns_none_on_timeout_or_oserror(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, exc: Exception
+) -> None:
+    """`_git.run_git` returns `None` cleanly on TimeoutExpired/OSError and strips hook env vars."""
+    for var in _git.GIT_HOOK_ENV_VARS:
+        monkeypatch.setenv(var, "/tmp/poison")
+
+    captured_env: dict[Any, Any] = {}
+
+    def _fake_run(*_args: object, **kwargs: object) -> subprocess.CompletedProcess[str]:
+        nonlocal captured_env
+        env = kwargs.get("env")
+        assert isinstance(env, dict)
+        captured_env = env
+        raise exc
+
+    with patch.object(subprocess, "run", side_effect=_fake_run):
+        res = _git.run_git(tmp_path, "status", timeout=5)
+
+    assert res is None
+    assert not any(var in captured_env for var in _git.GIT_HOOK_ENV_VARS)

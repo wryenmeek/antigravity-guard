@@ -7,13 +7,12 @@ import hashlib
 import json
 import os
 import re
-import subprocess
 import sys
 from pathlib import Path
 from typing import Any
 
+from antigravity_guard import _git
 from antigravity_guard.skill_receipts import (
-    _clean_env,
     _extract_child_subagent_ids,
     _git_files,
     _resolve_repo_root,
@@ -226,26 +225,12 @@ def validate_audit_ledger(
 
 def _find_default_merge_base(repo_root: Path) -> str | None:
     """Finds merge-base commit between HEAD and the repository's default branch, if any."""
-    head_res = subprocess.run(
-        ["git", "-C", str(repo_root), "rev-parse", "--abbrev-ref", "HEAD"],
-        capture_output=True,
-        text=True,
-        timeout=5,
-        check=False,
-        env=_clean_env(),
-    )
-    if head_res.returncode == 0 and head_res.stdout.strip() in {"main", "master"}:
+    head_res = _git.run_git(repo_root, "rev-parse", "--abbrev-ref", "HEAD", timeout=5)
+    if head_res is not None and head_res.returncode == 0 and head_res.stdout.strip() in {"main", "master"}:
         return "HEAD"
     for ref in ("main", "master", "origin/main", "origin/master"):
-        res = subprocess.run(
-            ["git", "-C", str(repo_root), "merge-base", "HEAD", ref],
-            capture_output=True,
-            text=True,
-            timeout=5,
-            check=False,
-            env=_clean_env(),
-        )
-        if res.returncode == 0 and res.stdout.strip():
+        res = _git.run_git(repo_root, "merge-base", "HEAD", ref, timeout=5)
+        if res is not None and res.returncode == 0 and res.stdout.strip():
             return res.stdout.strip()
     return None
 
@@ -253,28 +238,14 @@ def _find_default_merge_base(repo_root: Path) -> str | None:
 def _is_ledger_dirty_or_branch_changed(repo_root: Path, ledger: Path) -> bool:
     """Returns True if ledger is untracked/modified in working tree or changed on current branch."""
     rel = str(ledger.relative_to(repo_root))
-    status = subprocess.run(
-        ["git", "-C", str(repo_root), "status", "--porcelain", "--", rel],
-        capture_output=True,
-        text=True,
-        timeout=5,
-        check=False,
-        env=_clean_env(),
-    )
-    if status.returncode == 0 and status.stdout.strip():
+    status = _git.run_git(repo_root, "status", "--porcelain", "--", rel, timeout=5)
+    if status is not None and status.returncode == 0 and status.stdout.strip():
         return True
     merge_base = _find_default_merge_base(repo_root)
     if not merge_base:
         return False
-    diff = subprocess.run(
-        ["git", "-C", str(repo_root), "diff", "--name-only", f"{merge_base}..HEAD", "--", rel],
-        capture_output=True,
-        text=True,
-        timeout=5,
-        check=False,
-        env=_clean_env(),
-    )
-    return diff.returncode == 0 and bool(diff.stdout.strip())
+    diff = _git.run_git(repo_root, "diff", "--name-only", f"{merge_base}..HEAD", "--", rel, timeout=5)
+    return diff is not None and diff.returncode == 0 and bool(diff.stdout.strip())
 
 
 def _read_ledger_phase(ledger: Path) -> str:
@@ -358,26 +329,18 @@ def _session_commit_files(repo_root: Path, conv_id: str) -> list[str]:
         return []
     merge_base = _find_default_merge_base(repo_root)
     commit_range = f"{merge_base}..HEAD" if merge_base and merge_base != "HEAD" else "HEAD"
-    res = subprocess.run(
-        [
-            "git",
-            "-C",
-            str(repo_root),
-            "log",
-            "-n",
-            "20",
-            f"--grep=Antigravity-Session-ID: {conv_id}",
-            "--name-only",
-            "--format=",
-            commit_range,
-        ],
-        capture_output=True,
-        text=True,
+    res = _git.run_git(
+        repo_root,
+        "log",
+        "-n",
+        "20",
+        f"--grep=Antigravity-Session-ID: {conv_id}",
+        "--name-only",
+        "--format=",
+        commit_range,
         timeout=10,
-        check=False,
-        env=_clean_env(),
     )
-    if res.returncode != 0:
+    if res is None or res.returncode != 0:
         return []
     return [line.strip() for line in res.stdout.splitlines() if line.strip()]
 

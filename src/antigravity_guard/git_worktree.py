@@ -4,8 +4,18 @@ from __future__ import annotations
 
 import contextlib
 import os
-import subprocess
 from typing import Any
+
+from antigravity_guard import _git
+from antigravity_guard._git import (
+    canonical_path as _canonical_path,
+)
+from antigravity_guard._git import (
+    clean_env as clean_hook_env,  # noqa: F401
+)
+from antigravity_guard._git import (
+    resolve_common_repo_root as _resolve_common_repo_root,
+)
 
 
 def resolve_trusted_cwd(raw_cwd: object) -> str | None:
@@ -25,11 +35,6 @@ def resolve_trusted_cwd(raw_cwd: object) -> str | None:
     return os.path.realpath(normalized) if os.path.exists(normalized) else normalized
 
 
-def _canonical_path(path: str) -> str:
-    """Normalizes a path with `os.path.realpath` when present on disk."""
-    return os.path.realpath(path) if os.path.exists(path) else os.path.abspath(path)
-
-
 def _sanitize_cli_dir(cwd: str | None) -> str:
     """Validates an explicit CLI directory string without assuming mocked dirs exist on disk."""
     if not isinstance(cwd, str) or not cwd.strip():
@@ -40,36 +45,12 @@ def _sanitize_cli_dir(cwd: str | None) -> str:
     return _canonical_path(os.path.normpath(cleaned))
 
 
-_GIT_HOOK_ENV_VARS = frozenset({"GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR", "GIT_OBJECT_DIRECTORY"})
-
-
-def clean_hook_env() -> dict[str, str]:
-    """Returns a copy of `os.environ` with git hook variables stripped."""
-    return {k: v for k, v in os.environ.items() if k not in _GIT_HOOK_ENV_VARS}
-
-
-def _run_git(repo_dir: str, *args: str, timeout: int = 10) -> subprocess.CompletedProcess[str] | None:
-    """Executes a fixed-binary git subcommand inside `repo_dir` without changing process CWD."""
-    clean_env = clean_hook_env()
-    try:
-        return subprocess.run(
-            ["git", "-C", repo_dir, *args],
-            capture_output=True,
-            text=True,
-            timeout=timeout,
-            check=False,
-            env=clean_env,
-        )
-    except Exception:
-        return None
-
-
 def resolve_worktree_root(raw_cwd: object) -> str | None:
     """Resolves the active checkout/worktree root (`--show-toplevel`) from a hook `cwd`."""
     trusted_cwd = resolve_trusted_cwd(raw_cwd)
     if trusted_cwd is None:
         return None
-    res = _run_git(trusted_cwd, "rev-parse", "--show-toplevel", timeout=5)
+    res = _git.run_git(trusted_cwd, "rev-parse", "--show-toplevel", timeout=5)
     if res and res.returncode == 0 and res.stdout.strip():
         return _canonical_path(res.stdout.strip())
     return trusted_cwd
@@ -81,11 +62,11 @@ def resolve_git_context(raw_cwd: object) -> tuple[str | None, bool, str]:
     if trusted_cwd is None:
         return None, False, ""
 
-    head_res = _run_git(trusted_cwd, "rev-parse", "--abbrev-ref", "HEAD", timeout=5)
+    head_res = _git.run_git(trusted_cwd, "rev-parse", "--abbrev-ref", "HEAD", timeout=5)
     current_branch = head_res.stdout.strip() if head_res and head_res.returncode == 0 else ""
 
-    git_dir_res = _run_git(trusted_cwd, "rev-parse", "--git-dir", timeout=5)
-    common_res = _run_git(trusted_cwd, "rev-parse", "--git-common-dir", timeout=5)
+    git_dir_res = _git.run_git(trusted_cwd, "rev-parse", "--git-dir", timeout=5)
+    common_res = _git.run_git(trusted_cwd, "rev-parse", "--git-common-dir", timeout=5)
     if not (git_dir_res and common_res and git_dir_res.returncode == 0 and common_res.returncode == 0):
         return trusted_cwd, False, current_branch
 
@@ -100,17 +81,6 @@ def resolve_git_context(raw_cwd: object) -> tuple[str | None, bool, str]:
     else:
         repo_root = os.path.abspath(os.path.join(trusted_cwd, common_dir, ".."))
     return repo_root, is_worktree, current_branch
-
-
-def _resolve_common_repo_root(start_dir: str) -> str:
-    """Resolves primary repository root using `--git-common-dir` so worktree callers clean safely."""
-    res = _run_git(start_dir, "rev-parse", "--git-common-dir", timeout=5)
-    if res and res.returncode == 0:
-        common_dir = res.stdout.strip()
-        if os.path.isabs(common_dir):
-            return _canonical_path(os.path.dirname(common_dir))
-        return _canonical_path(os.path.abspath(os.path.join(start_dir, common_dir, "..")))
-    return _canonical_path(start_dir)
 
 
 def _parse_porcelain_worktrees(stdout: str) -> list[dict[str, str]]:
@@ -137,7 +107,7 @@ def _parse_porcelain_worktrees(stdout: str) -> list[dict[str, str]]:
 def _collect_prune_candidates(repo_root: str, protected: set[str], default_branch: str) -> list[str]:
     """Finds non-protected local branches that are `[gone]` upstream or merged into default_branch."""
     candidates: set[str] = set()
-    vv_res = _run_git(repo_root, "branch", "-vv")
+    vv_res = _git.run_git(repo_root, "branch", "-vv")
     if vv_res and vv_res.returncode == 0:
         for raw_line in vv_res.stdout.splitlines():
             line = raw_line.strip()
@@ -146,7 +116,7 @@ def _collect_prune_candidates(repo_root: str, protected: set[str], default_branc
                 if branch and branch not in protected:
                     candidates.add(branch)
 
-    merged_res = _run_git(repo_root, "branch", "--merged", default_branch)
+    merged_res = _git.run_git(repo_root, "branch", "--merged", default_branch)
     if merged_res and merged_res.returncode == 0:
         for raw_line in merged_res.stdout.splitlines():
             branch = raw_line.strip().lstrip("*+").strip()
@@ -178,7 +148,7 @@ def _is_worktree_safe_to_prune(wt: dict[str, str], protected_paths: set[str]) ->
         return False
     if not os.path.exists(wt_path):
         return True
-    status_res = _run_git(wt_path, "status", "--porcelain", "--untracked-files=normal", timeout=10)
+    status_res = _git.run_git(wt_path, "status", "--porcelain", "--untracked-files=normal", timeout=10)
     if status_res is None or status_res.returncode != 0:
         return False
     return not status_res.stdout.strip()
@@ -198,16 +168,16 @@ def _prune_single_candidate(
             return None, False
         wt_path = os.path.abspath(wt["path"])
         if os.path.exists(wt_path):
-            rm_res = _run_git(repo_root, "worktree", "remove", "--", wt_path)
+            rm_res = _git.run_git(repo_root, "worktree", "remove", "--", wt_path)
             if not (rm_res and rm_res.returncode == 0):
                 return None, False
         else:
-            prune_res = _run_git(repo_root, "worktree", "prune")
+            prune_res = _git.run_git(repo_root, "worktree", "prune")
             if not (prune_res and prune_res.returncode == 0):
                 return None, False
         pruned_wt = {"branch": branch, "path": wt_path}
 
-    del_res = _run_git(repo_root, "branch", "-D", "--", branch)
+    del_res = _git.run_git(repo_root, "branch", "-D", "--", branch)
     return pruned_wt, bool(del_res and del_res.returncode == 0)
 
 
@@ -227,16 +197,16 @@ def _print_prune_summary(pruned_branches: list[str], pruned_worktrees: list[dict
 
 def _detect_protected_branches(repo_root: str, invoking_dir: str | None = None) -> tuple[str, set[str]]:
     """Determines default branch and protected branch names for a repository."""
-    head_res = _run_git(repo_root, "rev-parse", "--abbrev-ref", "HEAD")
+    head_res = _git.run_git(repo_root, "rev-parse", "--abbrev-ref", "HEAD")
     current_branch = head_res.stdout.strip() if head_res and head_res.returncode == 0 else ""
-    remote_res = _run_git(repo_root, "symbolic-ref", "refs/remotes/origin/HEAD", "--short")
+    remote_res = _git.run_git(repo_root, "symbolic-ref", "refs/remotes/origin/HEAD", "--short")
     remote_head = remote_res.stdout.strip() if remote_res and remote_res.returncode == 0 else ""
     default_branch = remote_head.replace("origin/", "") if remote_head else "main"
     protected = {"main", "master", "develop", default_branch}
     if current_branch and current_branch != "HEAD":
         protected.add(current_branch)
     if invoking_dir:
-        inv_res = _run_git(invoking_dir, "rev-parse", "--abbrev-ref", "HEAD")
+        inv_res = _git.run_git(invoking_dir, "rev-parse", "--abbrev-ref", "HEAD")
         inv_branch = inv_res.stdout.strip() if inv_res and inv_res.returncode == 0 else ""
         if inv_branch and inv_branch != "HEAD":
             protected.add(inv_branch)
@@ -263,7 +233,7 @@ def _prune_completed_untracked_ledgers(repo_root: str) -> list[str]:
     pruned: list[str] = []
     for ledger in sorted(reviews_dir.glob("issue_*_audit.json")):
         rel = str(ledger.relative_to(repo_root))
-        tracked = _run_git(repo_root, "ls-files", "--error-unmatch", rel, timeout=5)
+        tracked = _git.run_git(repo_root, "ls-files", "--error-unmatch", "--", rel, timeout=5)
         if tracked and tracked.returncode == 0:
             continue
         with contextlib.suppress(OSError, json.JSONDecodeError):
@@ -278,10 +248,10 @@ def prune_merged_branches_and_worktrees(cwd: str | None = None, quiet: bool = Fa
     """Prunes branches merged into default branch or gone upstream, plus clean linked worktrees."""
     start_dir = _sanitize_cli_dir(cwd)
     repo_root = _resolve_common_repo_root(start_dir)
-    _run_git(repo_root, "fetch", "--prune", timeout=30)
+    _git.run_git(repo_root, "fetch", "--prune", timeout=30)
     default_branch, protected = _detect_protected_branches(repo_root, invoking_dir=start_dir)
 
-    wt_res = _run_git(repo_root, "worktree", "list", "--porcelain")
+    wt_res = _git.run_git(repo_root, "worktree", "list", "--porcelain")
     if wt_res is None or wt_res.returncode != 0:
         if not quiet:
             _print_prune_summary([], [])
@@ -305,7 +275,7 @@ def prune_merged_branches_and_worktrees(cwd: str | None = None, quiet: bool = Fa
         if branch_deleted:
             pruned_branches.append(branch)
 
-    _run_git(repo_root, "worktree", "prune")
+    _git.run_git(repo_root, "worktree", "prune")
     _cleanup_empty_worktrees_dir(repo_root)
     pruned_ledgers = _prune_completed_untracked_ledgers(repo_root)
 
