@@ -143,3 +143,39 @@ def test_discover_skills_cli_json(tmp_path: Path) -> None:
     assert proc.returncode == 0
     data = json.loads(proc.stdout)
     assert "skills" in data and "total" in data
+
+
+def test_parse_frontmatter_multiline_yaml_scalars(tmp_path: Path) -> None:
+    """_parse_frontmatter and discover_skills parse folded (>-) and literal (|) YAML scalars cleanly."""
+    folded_md = (
+        "---\n"
+        "name: folded-skill\n"
+        "description: >-\n"
+        "  First paragraph line one\n"
+        "  line two.\n"
+        "\n"
+        "  Second paragraph.\n"
+        "depends_on: [other-skill]\n"
+        "---\n"
+        "Body text.\n"
+    )
+    meta_folded, body_folded = skill_discovery._parse_frontmatter(folded_md)
+    assert meta_folded["name"] == "folded-skill"
+    assert meta_folded["description"] == "First paragraph line one line two.\n\nSecond paragraph."
+    assert meta_folded["depends_on"] == ["other-skill"]
+    assert body_folded.strip() == "Body text."
+
+    literal_md = (
+        "---\nname: literal-skill\ndescription: |\n  Line one.\n  Line two.\nempty_key:\nnext_key: value\n---\n"
+    )
+    meta_literal, _ = skill_discovery._parse_frontmatter(literal_md)
+    assert meta_literal["description"] == "Line one.\nLine two."
+    assert meta_literal["empty_key"] == ""
+    assert meta_literal["next_key"] == "value"
+
+    # End-to-end discovery surfaces complete folded description instead of ">-"
+    home = tmp_path / "home"
+    _write_skill(home / ".gemini" / "config" / "skills", "folded-skill", folded_md)
+    catalog = skill_discovery.discover_skills(tmp_path, home=home, link_missing=False)
+    by_id = {s["id"]: s for s in catalog["skills"]}
+    assert by_id["folded-skill"]["description"] == "First paragraph line one line two.\n\nSecond paragraph."
