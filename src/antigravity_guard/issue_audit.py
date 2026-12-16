@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import ast
-import contextlib
 import hashlib
 import json
 import os
@@ -13,7 +12,12 @@ import sys
 from pathlib import Path
 from typing import Any
 
-from antigravity_guard.skill_receipts import _clean_env, _git_files, _resolve_repo_root
+from antigravity_guard.skill_receipts import (
+    _clean_env,
+    _extract_child_subagent_ids,
+    _git_files,
+    _resolve_repo_root,
+)
 
 _UUID4_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$")
 _CLOSE_ISSUE_RE = re.compile(r"(?i)\b(?:closes|fixes|resolves)\s+#(\d+)\b")
@@ -46,34 +50,9 @@ def is_bootstrap_only_paths(paths: list[str]) -> bool:
     return True
 
 
-def _entry_invoked_subagent(entry: dict[str, Any], subagent_uuid: str) -> bool:
-    """Checks a single non-error transcript entry for an explicit `invoke_subagent` call/result."""
-    for tc in entry.get("tool_calls", []):
-        if isinstance(tc, dict) and tc.get("name") == "invoke_subagent" and subagent_uuid in json.dumps(tc).lower():
-            return True
-    tool_name = entry.get("tool") or entry.get("name")
-    if tool_name == "invoke_subagent" and subagent_uuid in json.dumps(entry).lower():
-        return "[ANTIGRAVITY ISSUE" not in str(entry.get("content", ""))
-    content_lower = str(entry.get("content", "")).lower()
-    if entry.get("type") == "GENERIC" and "created the following subagent:" in content_lower:
-        return subagent_uuid in content_lower
-    return False
-
-
 def _parent_has_subagent_invocation(parent_log: Path, subagent_uuid: str) -> bool:
-    """Confirms `subagent_uuid` appears inside an `invoke_subagent` step in parent `transcriptPath`."""
-    if not parent_log.is_file():
-        return False
-    for raw_line in parent_log.read_text(encoding="utf-8", errors="ignore").splitlines():
-        if subagent_uuid not in raw_line.lower():
-            continue
-        with contextlib.suppress(json.JSONDecodeError):
-            entry = json.loads(raw_line)
-            if not isinstance(entry, dict) or str(entry.get("status", "")).upper() == "ERROR":
-                continue
-            if _entry_invoked_subagent(entry, subagent_uuid):
-                return True
-    return False
+    """Confirms `subagent_uuid` appears inside an `invoke_subagent` or `run_workflow` step in `parent_log`."""
+    return subagent_uuid.strip().lower() in _extract_child_subagent_ids(parent_log)
 
 
 def _verify_subagent_transcript(subagent_id: Any, parent_transcript: Path | None) -> list[str]:

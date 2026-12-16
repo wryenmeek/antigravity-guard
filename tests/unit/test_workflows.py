@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import subprocess
 from pathlib import Path
+from typing import Any
 from unittest.mock import patch
 
 import pytest
@@ -17,6 +18,15 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 
 def _completed(stdout: str = "", stderr: str = "", returncode: int = 0) -> subprocess.CompletedProcess[str]:
     return subprocess.CompletedProcess(args=["cmd"], returncode=returncode, stdout=stdout, stderr=stderr)
+
+
+def _git(repo: Path, *args: str) -> None:
+    subprocess.run(
+        ["git", "-C", str(repo), *args],
+        check=True,
+        capture_output=True,
+        env=skill_receipts._clean_env(),
+    )
 
 
 def test_parse_and_detect_repo_slug(tmp_path: Path) -> None:
@@ -365,7 +375,7 @@ def test_markdown_formatters() -> None:
 
 
 def test_bundled_plugin_workflow_manifests() -> None:
-    for name in ("pr-triage", "pre-commit-review", "issue-readiness-audit"):
+    for name in ("pr-triage", "pre-commit-review", "issue-readiness-audit", "issue-implement"):
         wf_dir = REPO_ROOT / "plugin" / "workflows" / name
         manifest = json.loads((wf_dir / "workflow.json").read_text(encoding="utf-8"))
         assert manifest["name"] == name
@@ -377,5 +387,521 @@ def test_bundled_plugin_workflow_manifests() -> None:
     ]["properties"]
     assert "light_skills" in pcr_props and "heavy_skills" in pcr_props
 
+    imp_props = json.loads((REPO_ROOT / "plugin" / "workflows" / "issue-implement" / "workflow.json").read_text())[
+        "args"
+    ]["properties"]
+    assert imp_props["draft"]["default"] is False
+    assert imp_props["write_audit_ledger"]["default"] is True
+    assert imp_props["cleanup_worktree"]["default"] is True
+
     prt_raw = (REPO_ROOT / "plugin" / "workflows" / "pr-triage" / "workflow.json").read_text(encoding="utf-8")
     assert "tabletop" not in prt_raw and "mct" not in prt_raw
+
+
+def test_fetch_open_blockers_and_select_ready_issue() -> None:
+    def fake_run(cmd: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
+        if "blocked_by" in " ".join(cmd):
+            if "/issues/10/" in " ".join(cmd):
+                return _completed(stdout=json.dumps([{"number": 2, "state": "open"}, {"number": 1, "state": "closed"}]))
+            if "/issues/11/" in " ".join(cmd):
+                return _completed(stdout=json.dumps([{"number": 3, "state": "closed"}]))
+            if "/issues/12/" in " ".join(cmd):
+                return _completed(stdout="[]")
+            return _completed(returncode=1)
+        if "issue" in cmd and "list" in cmd:
+            return _completed(
+                stdout=json.dumps(
+                    [
+                        {"number": 10, "title": "Blocked P1", "labels": [{"name": "priority:1"}]},
+                        {"number": 11, "title": "Unblocked P3", "labels": [{"name": "priority:3"}]},
+                        {"number": 12, "title": "Unblocked P2", "labels": [{"name": "priority:2"}]},
+                    ]
+                )
+            )
+        if "issue" in cmd and "view" in cmd:
+            return _completed(stdout=json.dumps({"number": 10, "title": "Blocked P1", "labels": []}))
+        return _completed(returncode=1)
+
+    with patch("subprocess.run", side_effect=fake_run):
+        assert wf.fetch_open_blockers("o/r", 10) == [2]
+        with pytest.raises(RuntimeError, match="blocked_by lookup failed"):
+            wf.fetch_open_blockers("o/r", 99)
+
+        picked = wf.select_ready_issue("o/r")
+        assert picked["issue"]["number"] == 12
+        assert picked["open_blockers"] == []
+        assert picked["skipped_blocked"] == [{"number": 10, "blockers": [2]}]
+
+        explicit = wf.select_ready_issue("o/r", issue_num=10)
+        assert explicit["issue"]["number"] == 10
+        assert explicit["open_blockers"] == [2]
+
+
+def test_select_ready_issue_returns_none_when_all_candidates_blocked() -> None:
+    def fake_run(cmd: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
+        joined = " ".join(cmd)
+        if "blocked_by" in joined:
+            if "/issues/20/" in joined:
+                return _completed(stdout=json.dumps([{"number": 5, "state": "open"}]))
+            if "/issues/21/" in joined:
+                return _completed(stdout=json.dumps([{"number": 6, "state": "open"}]))
+            return _completed(stdout="[]")
+        if "issue" in cmd and "list" in cmd:
+            return _completed(
+                stdout=json.dumps(
+                    [
+                        {"number": 20, "title": "Blocked A", "labels": [{"name": "priority:1"}]},
+                        {"number": 21, "title": "Blocked B", "labels": [{"name": "priority:2"}]},
+                    ]
+                )
+            )
+        return _completed(returncode=1)
+
+    with patch("subprocess.run", side_effect=fake_run):
+        res = wf.select_ready_issue("o/r")
+        assert res["issue"] is None
+        assert res["open_blockers"] == []
+        assert res["skipped_blocked"] == [
+            {"number": 20, "blockers": [5]},
+            {"number": 21, "blockers": [6]},
+        ]
+
+
+def test_branch_name_and_extract_issue_review_skills() -> None:
+    feat = {"number": 42, "title": "Add New Workflow Helper!", "labels": [{"name": "enhancement"}]}
+    bug = {"number": 7, "title": "Fix Crash on Empty Input", "labels": [{"name": "bug"}]}
+    assert wf.make_issue_branch_name(feat) == "feat/issue-42-add-new-workflow-helper"
+    assert wf.make_issue_branch_name(bug) == "fix/issue-7-fix-crash-on-empty-input"
+    assert wf.make_issue_branch_name(feat, prefix="chore") == "chore/issue-42-add-new-workflow-helper"
+
+    body = "## Summary\n\n### Skill Review Criteria\n- `tdd`\n- `ce-code-review`\n\n## Acceptance Criteria\n- done"
+    assert wf.extract_issue_review_skills(body) == ["tdd", "ce-code-review"]
+
+
+def test_worktree_lifecycle_and_default_branch(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    _git(repo, "init", "-b", "main")
+    _git(repo, "config", "user.email", "test@example.com")
+    _git(repo, "config", "user.name", "Test")
+    (repo / "README.md").write_text("hi\n", encoding="utf-8")
+    _git(repo, "add", "README.md")
+    _git(repo, "commit", "-m", "init")
+
+    assert wf.detect_default_branch(repo) == "main"
+    wt = wf.prepare_issue_worktree(repo, 99, "feat/issue-99-demo")
+    wt_path = Path(wt["worktree_path"])
+    assert wt["created"] is True
+    assert wt["branch"] == "feat/issue-99-demo"
+    assert wt_path.is_dir()
+
+    reused = wf.prepare_issue_worktree(repo, 99, "feat/issue-99-demo")
+    assert reused["created"] is False
+    assert reused["worktree_path"] == str(wt_path)
+    assert reused["branch"] == "feat/issue-99-demo"
+
+    _git(wt_path, "checkout", "--detach")
+    with pytest.raises(RuntimeError, match="detached HEAD"):
+        wf.prepare_issue_worktree(repo, 99, "feat/issue-99-demo")
+
+    assert wf.cleanup_issue_worktree(repo, wt_path, force=True) is True
+    assert not wt_path.exists()
+
+
+def test_fetch_open_blockers_fails_closed_on_errors() -> None:
+    for result in (_completed(returncode=1, stderr="rate limited"), _completed(stdout=""), _completed(stdout="{}")):
+        with patch("subprocess.run", return_value=result), pytest.raises(RuntimeError, match="blocked_by"):
+            wf.fetch_open_blockers("o/r", 5)
+    with (
+        patch("subprocess.run", side_effect=subprocess.TimeoutExpired(cmd="gh", timeout=1)),
+        pytest.raises(RuntimeError, match="blocked_by lookup failed"),
+    ):
+        wf.fetch_open_blockers("o/r", 5)
+
+
+def test_select_ready_issue_rejects_closed_explicit_issue() -> None:
+    closed = json.dumps({"number": 8, "title": "Done", "state": "CLOSED", "labels": []})
+    with patch("subprocess.run", return_value=_completed(stdout=closed)):
+        res = wf.select_ready_issue("o/r", issue_num=8)
+    assert res["issue"] is None
+
+
+def test_commit_push_and_open_pr_rejects_protected_branch_and_bad_session(tmp_path: Path) -> None:
+    common: dict[str, Any] = {
+        "repo_slug": "o/r",
+        "issue": {"number": 1, "title": "t"},
+        "base_branch": "main",
+        "validated_skills": [],
+        "summary_bullets": [],
+    }
+    good_sid = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee"
+    with patch("subprocess.run") as mocked:
+        with pytest.raises(RuntimeError, match="protected or base branch"):
+            wf.commit_push_and_open_pr(tmp_path, branch="main", session_id=good_sid, **common)
+        with pytest.raises(RuntimeError, match="Invalid session_id"):
+            wf.commit_push_and_open_pr(tmp_path, branch="feat/issue-1-t", session_id="not-a-uuid", **common)
+        mocked.assert_not_called()
+
+
+def test_snapshot_hashes_and_write_issue_audit_ledger(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    outside = tmp_path / "outside.txt"
+    outside.write_text("secret\n", encoding="utf-8")
+    src_file = repo / "mod.py"
+    src_file.write_text("def hello() -> str:\n    return 'ok'\n", encoding="utf-8")
+    hashes = wf.snapshot_file_hashes(repo, ["mod.py", "missing.py", "../outside.txt"])
+    assert "mod.py" in hashes
+    assert "missing.py" not in hashes
+    assert "../outside.txt" not in hashes
+
+    auditor_uuid = "11111111-2222-4333-8444-555555555555"
+    ledger_path = wf.write_issue_audit_ledger(
+        repo,
+        issue_num=55,
+        auditor_conversation_id=auditor_uuid,
+        acceptance_criteria=[
+            {
+                "id": "AC-1",
+                "description": "Adds hello()",
+                "status": "IMPLEMENTED",
+                "artifact": "mod.py",
+                "symbols": ["hello"],
+            }
+        ],
+        findings=[],
+    )
+    assert ledger_path == repo / ".infigraph" / "reviews" / "issue_55_audit.json"
+    saved = json.loads(ledger_path.read_text(encoding="utf-8"))
+    assert saved["audit_phase"] == "VERIFIED_COMPLETE"
+    assert saved["acceptance_criteria"][0]["artifact_sha256"] == hashes["mod.py"]
+
+    invalid_ledger = repo / ".infigraph" / "reviews" / "issue_56_audit.json"
+    with pytest.raises(RuntimeError, match="failed validation"):
+        wf.write_issue_audit_ledger(
+            repo,
+            issue_num=56,
+            auditor_conversation_id="not-a-uuid",
+            acceptance_criteria=[],
+            findings=[],
+        )
+    assert not invalid_ledger.exists()
+
+    # Missing or empty AC status must fail validation rather than defaulting to IMPLEMENTED,
+    # and must leave any prior valid ledger untouched.
+    prior_content = ledger_path.read_text(encoding="utf-8")
+    with pytest.raises(RuntimeError, match="is not IMPLEMENTED"):
+        wf.write_issue_audit_ledger(
+            repo,
+            issue_num=55,
+            auditor_conversation_id=auditor_uuid,
+            acceptance_criteria=[
+                {"id": "AC-1", "description": "Missing status", "artifact": "mod.py", "symbols": ["hello"]}
+            ],
+            findings=[],
+        )
+    assert ledger_path.read_text(encoding="utf-8") == prior_content
+    assert list((repo / ".infigraph" / "reviews").glob("*.tmp")) == []
+
+
+def test_commit_push_and_open_pr_and_formatter(tmp_path: Path) -> None:
+    recorded_cmds: list[list[str]] = []
+
+    def fake_run(cmd: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
+        recorded_cmds.append(cmd)
+        if "check-ignore" in cmd:
+            return _completed(returncode=1)
+        if "rev-parse" in cmd:
+            return _completed(stdout="abcdef1234567890\n")
+        if "pr" in cmd and "create" in cmd:
+            return _completed(stdout="https://github.com/o/r/pull/321\n")
+        return _completed(stdout="ok\n")
+
+    reviewer_sid = "bbbbbbbb-cccc-4ddd-8eee-ffffffffffff"
+    with (
+        patch("subprocess.run", side_effect=fake_run),
+        patch("shutil.which", return_value="/usr/local/bin/antigravity-guard"),
+    ):
+        res = wf.commit_push_and_open_pr(
+            tmp_path,
+            repo_slug="o/r",
+            issue={"number": 42, "title": "Add workflow"},
+            branch="feat/issue-42-add-workflow",
+            base_branch="main",
+            session_id="aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee",
+            validated_skills=["ce-code-review", "tdd"],
+            summary_bullets=["Added workflow"],
+            skill_sessions={"ce-code-review": reviewer_sid},
+            ledger_rel=".infigraph/reviews/issue_42_audit.json",
+            draft=True,
+            post_telemetry=True,
+        )
+
+    assert res["commit_sha"] == "abcdef1234567890"
+    assert res["pr_number"] == 321
+    assert res["pr_url"] == "https://github.com/o/r/pull/321"
+    assert res["telemetry_posted"] is True
+    commit_cmd = next(c for c in recorded_cmds if "commit" in c)
+    commit_msg = commit_cmd[commit_cmd.index("-m") + 1]
+    assert "Closes #42" in commit_msg
+    assert "Antigravity-Session-ID: aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee" in commit_msg
+    validated_lines = [line for line in commit_msg.splitlines() if line.startswith("validated-by:")]
+    assert len(validated_lines) == 2
+    parsed = {}
+    for line in validated_lines:
+        m = skill_receipts._VALIDATED_BY_RE.match(line)
+        assert m is not None, f"Non-canonical validated-by trailer: {line}"
+        assert m.group("rtype") == "run_workflow"
+        parsed[m.group("skill")] = m.group("sid")
+    assert parsed == {
+        "ce-code-review": reviewer_sid,
+        "tdd": "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee",
+    }
+    pr_cmd = next(c for c in recorded_cmds if "pr" in c and "create" in c)
+    assert "--draft" in pr_cmd
+    pr_body = pr_cmd[pr_cmd.index("--body") + 1]
+    assert "**Issue audit ledger:** `.infigraph/reviews/issue_42_audit.json`" in pr_body
+
+    md = wf.format_issue_implement_markdown(
+        {
+            "issue_number": 42,
+            "title": "Add workflow",
+            "status": "pr_opened",
+            "branch": "feat/issue-42-add-workflow",
+            "base_branch": "main",
+            "pr_url": "https://github.com/o/r/pull/321",
+            "commit_sha": "abcdef1234567890",
+            "ledger_path": ".infigraph/reviews/issue_42_audit.json",
+            "worktree_cleaned": True,
+        }
+    )
+    assert "Issue Implementation Report (#42)" in md
+    assert "https://github.com/o/r/pull/321" in md
+    assert "`abcdef123456`" in md
+
+
+def test_commit_push_and_open_pr_skips_gitignored_ledger_in_real_repo(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    _git(repo, "init", "-b", "main")
+    _git(repo, "config", "user.email", "test@example.com")
+    _git(repo, "config", "user.name", "Test")
+    (repo / ".gitignore").write_text(".infigraph/\n", encoding="utf-8")
+    (repo / "app.py").write_text("def run() -> int:\n    return 1\n", encoding="utf-8")
+    _git(repo, "add", ".gitignore", "app.py")
+    _git(repo, "commit", "-m", "init")
+
+    (repo / "app.py").write_text("def run() -> int:\n    return 2\n", encoding="utf-8")
+    _git(repo, "add", "app.py")
+    ledger_path = wf.write_issue_audit_ledger(
+        repo,
+        issue_num=77,
+        auditor_conversation_id="11111111-2222-4333-8444-555555555555",
+        acceptance_criteria=[
+            {
+                "id": "AC-1",
+                "description": "Updates run()",
+                "status": "IMPLEMENTED",
+                "artifact": "app.py",
+                "symbols": ["run"],
+            }
+        ],
+        findings=[],
+    )
+    ledger_rel = str(ledger_path.relative_to(repo))
+
+    real_run = subprocess.run
+    pr_bodies: list[str] = []
+
+    def intercept_run(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        if cmd[:1] == ["git"] and "push" in cmd:
+            return _completed(stdout="pushed\n")
+        if cmd[:3] == ["gh", "pr", "create"]:
+            pr_bodies.append(cmd[cmd.index("--body") + 1])
+            return _completed(stdout="https://github.com/o/r/pull/777\n")
+        return real_run(cmd, **kwargs)
+
+    with (
+        patch("subprocess.run", side_effect=intercept_run),
+        patch("shutil.which", return_value=None),
+    ):
+        res = wf.commit_push_and_open_pr(
+            repo,
+            repo_slug="o/r",
+            issue={"number": 77, "title": "Update run"},
+            branch="feat/issue-77-update-run",
+            base_branch="main",
+            session_id="aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee",
+            validated_skills=["ce-code-review"],
+            summary_bullets=["Updated run()"],
+            ledger_rel=ledger_rel,
+            post_telemetry=True,
+        )
+
+    assert res["pr_number"] == 777
+    assert res["telemetry_posted"] is False
+    assert len(res["commit_sha"]) == 40
+    assert ledger_path.is_file()
+    assert pr_bodies and "**Issue audit ledger:**" not in pr_bodies[0]
+
+
+@pytest.mark.parametrize(
+    ("failing_subcmd", "expected_msg"),
+    [
+        ("add", "git add .infigraph/reviews/issue_42_audit.json failed"),
+        ("commit", "git commit failed"),
+        ("push", "git push failed"),
+        ("create", "gh pr create failed"),
+    ],
+)
+def test_commit_push_and_open_pr_fail_closed_and_telemetry_fallback(
+    tmp_path: Path, failing_subcmd: str, expected_msg: str
+) -> None:
+    def fake_run(cmd: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
+        if "check-ignore" in cmd:
+            return _completed(returncode=1)
+        if failing_subcmd in cmd:
+            return _completed(returncode=1, stderr=f"{failing_subcmd} boom")
+        if "rev-parse" in cmd:
+            return _completed(stdout="abcdef1234567890\n")
+        if "pr" in cmd and "create" in cmd:
+            return _completed(stdout="https://github.com/o/r/pull/99\n")
+        return _completed(stdout="ok\n")
+
+    with (
+        patch("subprocess.run", side_effect=fake_run),
+        pytest.raises(RuntimeError, match=expected_msg),
+    ):
+        wf.commit_push_and_open_pr(
+            tmp_path,
+            repo_slug="o/r",
+            issue={"number": 42, "title": "Test"},
+            branch="feat/issue-42-test",
+            base_branch="main",
+            session_id="aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee",
+            validated_skills=["tdd"],
+            summary_bullets=["Changed"],
+            ledger_rel=".infigraph/reviews/issue_42_audit.json",
+        )
+
+
+def test_commit_push_and_open_pr_telemetry_fallback_on_failure(tmp_path: Path) -> None:
+    def fake_run(cmd: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
+        if "check-ignore" in cmd:
+            return _completed(returncode=1)
+        if "rev-parse" in cmd:
+            return _completed(stdout="abcdef1234567890\n")
+        if "pr" in cmd and "create" in cmd:
+            return _completed(stdout="https://github.com/o/r/pull/99\n")
+        if "post" in cmd:
+            return _completed(returncode=1, stderr="telemetry failed")
+        return _completed(stdout="ok\n")
+
+    with (
+        patch("subprocess.run", side_effect=fake_run),
+        patch("shutil.which", return_value="/usr/local/bin/antigravity-guard"),
+    ):
+        res = wf.commit_push_and_open_pr(
+            tmp_path,
+            repo_slug="o/r",
+            issue={"number": 42, "title": "Test"},
+            branch="feat/issue-42-test",
+            base_branch="main",
+            session_id="aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee",
+            validated_skills=["tdd"],
+            summary_bullets=["Changed"],
+            post_telemetry=True,
+        )
+    assert res["pr_number"] == 99
+    assert res["telemetry_posted"] is False
+
+
+def test_issue_audit_corroborates_run_workflow_child_ids(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from antigravity_guard import issue_audit
+
+    fake_home = tmp_path / "home"
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    src_file = repo / "mod.py"
+    src_file.write_text("def hello() -> str:\n    return 'ok'\n", encoding="utf-8")
+    monkeypatch.setenv("HOME", str(fake_home))
+
+    wf_child = "22222222-3333-4444-8555-666666666666"
+    stranger_child = "99999999-9999-4999-8999-999999999999"
+    for cid in (wf_child, stranger_child):
+        sub_log = (
+            fake_home / ".gemini" / "antigravity" / "brain" / cid / ".system_generated" / "logs" / "transcript.jsonl"
+        )
+        sub_log.parent.mkdir(parents=True, exist_ok=True)
+        sub_log.write_text('{"type":"GENERIC","content":"done"}\n', encoding="utf-8")
+
+    parent_log = tmp_path / "transcript.jsonl"
+    full_log = tmp_path / "transcript_full.jsonl"
+    parent_log.write_text(
+        json.dumps(
+            {"type": "GENERIC", "status": "DONE", "content": "[agent: Audit]...", "truncated_fields": ["content"]}
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    full_log.write_text(
+        json.dumps(
+            {
+                "type": "GENERIC",
+                "status": "DONE",
+                "content": f"- [agent: Audit AC #42] done, turn 2 ({wf_child})",
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    valid_ledger = wf.write_issue_audit_ledger(
+        repo,
+        issue_num=42,
+        auditor_conversation_id=wf_child,
+        acceptance_criteria=[
+            {
+                "id": "AC-1",
+                "description": "Adds hello()",
+                "status": "IMPLEMENTED",
+                "artifact": "mod.py",
+                "symbols": ["hello"],
+            }
+        ],
+        findings=[],
+    )
+    assert (
+        issue_audit.validate_audit_ledger(
+            valid_ledger,
+            repo,
+            allow_seeded=False,
+            verify_transcripts=True,
+            parent_transcript=parent_log,
+        )
+        == []
+    )
+
+    uncorroborated_ledger = wf.write_issue_audit_ledger(
+        repo,
+        issue_num=43,
+        auditor_conversation_id=stranger_child,
+        acceptance_criteria=[
+            {
+                "id": "AC-1",
+                "description": "Adds hello()",
+                "status": "IMPLEMENTED",
+                "artifact": "mod.py",
+                "symbols": ["hello"],
+            }
+        ],
+        findings=[],
+    )
+    errors = issue_audit.validate_audit_ledger(
+        uncorroborated_ledger,
+        repo,
+        allow_seeded=False,
+        verify_transcripts=True,
+        parent_transcript=parent_log,
+    )
+    assert any("was not invoked by active parent transcript" in err for err in errors)
