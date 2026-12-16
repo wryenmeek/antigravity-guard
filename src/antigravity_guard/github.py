@@ -11,7 +11,7 @@ import subprocess
 from pathlib import Path
 from typing import Any
 
-from antigravity_guard.git_worktree import _GIT_HOOK_ENV_VARS, resolve_trusted_cwd
+from antigravity_guard.git_worktree import clean_hook_env, resolve_trusted_cwd
 from antigravity_guard.telemetry import DEFAULT_TIMEOUT_SEC
 
 _REMOTE_SLUG_RE = re.compile(r"[:/]([^/]+/[^/]+?)(?:\.git)?$")
@@ -353,15 +353,7 @@ def post_commit_status(
     return True, "Commit status posted successfully."
 
 
-def _clean_gh_env() -> dict[str, str]:
-    """Returns a copy of `os.environ` with git hook variables stripped."""
-    env = os.environ.copy()
-    for var in _GIT_HOOK_ENV_VARS:
-        env.pop(var, None)
-    return env
-
-
-def _run_gh_json(cmd: list[str], *, cwd: Path | None = None, timeout: int = DEFAULT_TIMEOUT_SEC) -> Any:
+def _run_gh_json(cmd: list[str], *, cwd: Path | None = None, timeout: int = 15) -> Any:
     """Runs a `gh` CLI command with hook-env stripping and fail-closed JSON parsing."""
     try:
         res = subprocess.run(
@@ -371,7 +363,7 @@ def _run_gh_json(cmd: list[str], *, cwd: Path | None = None, timeout: int = DEFA
             text=True,
             timeout=timeout,
             check=False,
-            env=_clean_gh_env(),
+            env=clean_hook_env(),
         )
     except (OSError, subprocess.TimeoutExpired) as exc:
         raise RuntimeError(f"{' '.join(cmd[:3])} failed: {exc}") from exc
@@ -388,7 +380,7 @@ def fetch_issue_via_gh(
     repo_root: Path,
     repo: str | None = None,
     *,
-    timeout: int = DEFAULT_TIMEOUT_SEC,
+    timeout: int = 15,
 ) -> dict[str, Any]:
     """Fetches issue title, body, and labels via `gh issue view`."""
     cmd = ["gh", "issue", "view", str(issue_num), "--json", "title,body,labels"]
@@ -405,7 +397,7 @@ def fetch_blocked_by_via_gh(
     repo_root: Path,
     repo_slug: str | None,
     *,
-    timeout: int = DEFAULT_TIMEOUT_SEC,
+    timeout: int = 15,
 ) -> set[int] | None:
     """Fetches native GitHub `blocked_by` issue numbers via `gh api`, returning None if unavailable."""
     if not repo_slug:
@@ -427,7 +419,7 @@ def fetch_all_ready_issue_numbers(
     repo_root: Path,
     repo: str | None = None,
     *,
-    timeout: int = DEFAULT_TIMEOUT_SEC,
+    timeout: int = 15,
 ) -> list[int]:
     """Lists open issues labeled `ready-for-agent` or `ready-for-human`."""
     cmd = ["gh", "issue", "list", "--state", "open", "--json", "number,labels", "--limit", "200"]

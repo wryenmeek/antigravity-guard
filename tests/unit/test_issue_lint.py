@@ -6,7 +6,10 @@ import json
 import subprocess
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
+
+import pytest
 
 from antigravity_guard import github, issue_lint
 from tests.conftest import _clean_git_env
@@ -385,3 +388,42 @@ def test_github_issue_adapter_fails_closed(tmp_path: Path) -> None:
             with pytest.raises(RuntimeError):
                 github.fetch_all_ready_issue_numbers(tmp_path, "o/r")
             assert github.fetch_blocked_by_via_gh(1, tmp_path, "o/r") is None
+
+
+def test_lint_issues_batch_all_ready_non_empty_uses_github_adapter(tmp_path: Path) -> None:
+    """Positive test: lint_issues_batch(all_ready=True) lints issues returned by github.fetch_all_ready_issue_numbers."""
+    valid_body = "## Acceptance criteria\n- [ ] done\n## Blocked by\nNone\n"
+    with (
+        patch.object(issue_lint, "fetch_all_ready_issue_numbers", return_value=[20]),
+        patch.object(
+            issue_lint, "fetch_issue_via_gh", return_value={"title": "Ready", "body": valid_body, "labels": []}
+        ),
+        patch.object(issue_lint, "fetch_blocked_by_via_gh", return_value=set()),
+    ):
+        ok, results = issue_lint.lint_issues_batch(tmp_path, all_ready=True)
+    assert ok
+    assert results["results"][0]["issue"] == 20
+
+
+def test_github_gh_adapter_enforces_timeout_15_and_strips_git_hook_env(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Positive test: github._run_gh_json passes timeout=15 and strips _GIT_HOOK_ENV_VARS."""
+    monkeypatch.setenv("GIT_DIR", "/tmp/fake-git-dir")
+    monkeypatch.setenv("GIT_WORK_TREE", "/tmp/fake-work-tree")
+    captured: dict[str, object] = {}
+
+    def fake_run(cmd: list[str], **kwargs: object) -> SimpleNamespace:
+        captured["timeout"] = kwargs.get("timeout")
+        captured["env"] = kwargs.get("env")
+        return SimpleNamespace(returncode=0, stdout='{"title": "T", "body": "", "labels": []}', stderr="")
+
+    with patch.object(github.subprocess, "run", side_effect=fake_run):
+        data = github.fetch_issue_via_gh(1, tmp_path)
+
+    assert data["title"] == "T"
+    assert captured["timeout"] == 15
+    env = captured["env"]
+    assert isinstance(env, dict)
+    assert "GIT_DIR" not in env
+    assert "GIT_WORK_TREE" not in env

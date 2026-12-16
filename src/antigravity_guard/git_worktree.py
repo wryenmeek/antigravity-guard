@@ -43,9 +43,14 @@ def _sanitize_cli_dir(cwd: str | None) -> str:
 _GIT_HOOK_ENV_VARS = frozenset({"GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR", "GIT_OBJECT_DIRECTORY"})
 
 
+def clean_hook_env() -> dict[str, str]:
+    """Returns a copy of `os.environ` with git hook variables stripped."""
+    return {k: v for k, v in os.environ.items() if k not in _GIT_HOOK_ENV_VARS}
+
+
 def _run_git(repo_dir: str, *args: str, timeout: int = 10) -> subprocess.CompletedProcess[str] | None:
     """Executes a fixed-binary git subcommand inside `repo_dir` without changing process CWD."""
-    clean_env = {k: v for k, v in os.environ.items() if k not in _GIT_HOOK_ENV_VARS}
+    clean_env = clean_hook_env()
     try:
         return subprocess.run(
             ["git", "-C", repo_dir, *args],
