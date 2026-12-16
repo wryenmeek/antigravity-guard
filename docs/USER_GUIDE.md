@@ -82,7 +82,7 @@ Antigravity Guard is designed to work out of the box with minimal setup, but it 
 
 ### 2. Local Antigravity State & Skill Roots
 - **Conversation DBs & Transcripts:** `post` reads token/cache telemetry from `~/.gemini/antigravity/conversations/*.db` (while `verify` validates the posted PR receipt against commit trailers, so CI needs no local DBs). `verify-issue` checks `~/.gemini/antigravity/brain/<session-id>/.system_generated/logs/transcript.jsonl` to corroborate subagent reviews (pass `--no-verify-transcripts` in CI).
-- **Plugin State:** `PostToolUse` writes receipts to `.github/hooks/state/skill-receipts.jsonl`, `$PLUGIN_DATA/skill-receipts.jsonl`, and `.git/SKILL_FOOTERS`.
+- **Plugin State:** `PostToolUse` writes receipts to `.github/hooks/state/skill-receipts.jsonl`, `$PLUGIN_DATA/skill-receipts.jsonl`, and `<git-dir>/SKILL_FOOTERS` (and in linked worktrees, `verify-skills` also reads **Skill Receipts** from the primary checkout and `PreToolUse` reads `SKILL_FOOTERS` from the common `.git` directory).
 - **Skill Discovery Roots (`discover-skills`):** Scans `~/.gemini/config/skills/`, `~/.gemini/config/plugins/*/skills/`, `~/.gemini/antigravity/builtin/skills/`, `~/.agents/skills/`, and repo-local `.github/skills/` / `skills/`.
 
 ### 3. Repository & Git Workflow Conventions

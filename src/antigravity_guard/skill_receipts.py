@@ -15,7 +15,12 @@ from fnmatch import fnmatch
 from pathlib import Path, PurePosixPath
 from typing import Any
 
-from antigravity_guard.git_worktree import _GIT_HOOK_ENV_VARS, resolve_trusted_cwd, resolve_worktree_root
+from antigravity_guard.git_worktree import (
+    _GIT_HOOK_ENV_VARS,
+    _resolve_common_repo_root,
+    resolve_trusted_cwd,
+    resolve_worktree_root,
+)
 
 _SKILL_PATH_RE = re.compile(r"(?:^|/)(?:(?:\.github|\.agent|\.agents)/skills|skills)/([^/]+)/SKILL\.md$")
 _ROOT_SKILL_RE = re.compile(r"(?:^|/)SKILL\.md$")
@@ -64,13 +69,33 @@ def _run_git(repo_root: Path, *args: str, timeout: int = 5) -> str | None:
     return res.stdout if res.returncode == 0 else None
 
 
-def _resolve_git_dir(repo_root: Path) -> Path:
-    """Returns canonical .git directory (or linked worktree gitdir) for storing SKILL_FOOTERS."""
-    out = _run_git(repo_root, "rev-parse", "--git-dir", timeout=5)
+def _resolve_git_path(repo_root: Path, flag: str) -> Path | None:
+    """Resolves a git directory path via `git rev-parse <flag>`, returning None on failure."""
+    out = _run_git(repo_root, "rev-parse", flag, timeout=5)
     if out and out.strip():
         raw = Path(out.strip())
         return raw.resolve() if raw.is_absolute() else (repo_root / raw).resolve()
-    return (repo_root / ".git").resolve()
+    return None
+
+
+def _resolve_git_dir(repo_root: Path) -> Path:
+    """Returns canonical .git directory (or linked worktree gitdir) for storing SKILL_FOOTERS."""
+    return _resolve_git_path(repo_root, "--git-dir") or (repo_root / ".git").resolve()
+
+
+def _resolve_common_git_dir(repo_root: Path, *, fallback: Path | None = None) -> Path:
+    """Returns canonical common .git directory shared across linked worktrees."""
+    resolved = _resolve_git_path(repo_root, "--git-common-dir")
+    if resolved is not None:
+        return resolved
+    return fallback if fallback is not None else _resolve_git_dir(repo_root)
+
+
+def _receipt_repo_roots(repo_root: Path) -> tuple[Path, ...]:
+    """Returns deduplicated canonical `(active_worktree_root, common_repo_root)` roots."""
+    active = repo_root.resolve()
+    common = Path(_resolve_common_repo_root(str(active))).resolve()
+    return (active,) if common == active else (active, common)
 
 
 def _parse_frontmatter_skill_name(skill_file: Path, fallback: str) -> str:
@@ -355,16 +380,24 @@ def _allowed_session_ids(
     return {session_id.strip().lower()} | children, bool(children)
 
 
-def _read_plugin_data_rows(repo_root: Path) -> list[dict[str, Any]]:
-    """Reads `$PLUGIN_DATA/skill-receipts.jsonl` entries matching `repo_root`."""
+def _read_local_repo_rows(roots: tuple[Path, ...]) -> list[dict[str, Any]]:
+    """Reads local `.github/hooks/state/skill-receipts.jsonl` rows across worktree and common roots."""
+    rows: list[dict[str, Any]] = []
+    for root in roots:
+        rows.extend(_read_receipt_jsonl(root / ".github" / "hooks" / "state" / "skill-receipts.jsonl"))
+    return rows
+
+
+def _read_plugin_data_rows(repo_root: Path, *, roots: tuple[Path, ...] | None = None) -> list[dict[str, Any]]:
+    """Reads `$PLUGIN_DATA/skill-receipts.jsonl` entries matching `repo_root` or its common git root."""
     plugin_data = os.getenv("PLUGIN_DATA", "").strip()
     if not plugin_data:
         return []
-    resolved_repo = repo_root.resolve()
+    allowed_roots = set(roots if roots is not None else _receipt_repo_roots(repo_root))
     rows: list[dict[str, Any]] = []
     for row in _read_receipt_jsonl(Path(plugin_data).resolve() / "skill-receipts.jsonl"):
         row_repo = str(row.get("repoRoot") or "")
-        if row_repo and Path(row_repo).resolve() != resolved_repo:
+        if row_repo and Path(row_repo).resolve() not in allowed_roots:
             continue
         rows.append(row)
     return rows
@@ -383,11 +416,12 @@ def _earliest_subagent_epoch_from_rows(rows: list[dict[str, Any]], session_id: s
 
 
 def _earliest_subagent_epoch(repo_root: Path, session_id: str | None) -> float | None:
-    """Finds earliest `invoke_subagent` receipt epoch recorded by `session_id` in `repo_root`."""
+    """Finds earliest `invoke_subagent` receipt epoch recorded by `session_id` in `repo_root` or common root."""
     if not session_id:
         return None
-    repo_rows = _read_receipt_jsonl(repo_root.resolve() / ".github" / "hooks" / "state" / "skill-receipts.jsonl")
-    return _earliest_subagent_epoch_from_rows([*repo_rows, *_read_plugin_data_rows(repo_root)], session_id)
+    roots = _receipt_repo_roots(repo_root)
+    repo_rows = _read_local_repo_rows(roots)
+    return _earliest_subagent_epoch_from_rows([*repo_rows, *_read_plugin_data_rows(repo_root, roots=roots)], session_id)
 
 
 def load_skill_receipts(
@@ -398,9 +432,9 @@ def load_skill_receipts(
     use_time_fallback: bool = True,
 ) -> list[dict[str, Any]]:
     """Loads repo skill receipts first, falling back to `$PLUGIN_DATA` filtered by repo and session/subagents."""
-    resolved_repo = repo_root.resolve()
-    repo_rows = _read_receipt_jsonl(resolved_repo / ".github" / "hooks" / "state" / "skill-receipts.jsonl")
-    raw_plugin_rows = _read_plugin_data_rows(resolved_repo)
+    roots = _receipt_repo_roots(repo_root)
+    repo_rows = _read_local_repo_rows(roots)
+    raw_plugin_rows = _read_plugin_data_rows(repo_root, roots=roots)
     raw_sids = allowed_sessions if allowed_sessions is not None else ({session_id} if session_id else None)
     sids = {s.strip().lower() for s in raw_sids if s.strip()} if raw_sids else None
     subagent_since = (
@@ -435,22 +469,35 @@ def _footer_matches_session(
     return ts_epoch is not None and ts_epoch >= subagent_since - 5.0
 
 
+def _read_footer_lines(repo_root: Path) -> list[str]:
+    """Reads `SKILL_FOOTERS` lines from active worktree gitdir and shared common gitdir."""
+    wt_git_dir = _resolve_git_dir(repo_root)
+    common_git_dir = _resolve_common_git_dir(repo_root, fallback=wt_git_dir)
+    git_dirs = (wt_git_dir,) if common_git_dir == wt_git_dir else (wt_git_dir, common_git_dir)
+    lines: list[str] = []
+    for git_dir in git_dirs:
+        footer_file = git_dir / "SKILL_FOOTERS"
+        if footer_file.is_file():
+            lines.extend(footer_file.read_text(encoding="utf-8", errors="ignore").splitlines())
+    return lines
+
+
 def collect_pending_footers(
     repo_root: Path,
     session_id: str | None = None,
     *,
     transcript_path: str | Path | None = None,
 ) -> list[str]:
-    """Reads validated-by footers from `<git-dir>/SKILL_FOOTERS` for commit injection (including subagents)."""
-    footer_file = _resolve_git_dir(repo_root) / "SKILL_FOOTERS"
-    if not footer_file.is_file():
+    """Reads validated-by footers from worktree and common `<git-dir>/SKILL_FOOTERS` for commit injection."""
+    footer_lines = _read_footer_lines(repo_root)
+    if not footer_lines:
         return []
     allowed_sids, has_explicit_children = _allowed_session_ids(session_id, transcript_path)
     subagent_since = (
         _earliest_subagent_epoch(repo_root, session_id) if session_id and not has_explicit_children else None
     )
     newest_by_skill: dict[str, tuple[float, str]] = {}
-    for raw_line in footer_file.read_text(encoding="utf-8", errors="ignore").splitlines():
+    for raw_line in footer_lines:
         line = raw_line.strip()
         match = _VALIDATED_BY_RE.match(line)
         if not match or not _footer_matches_session(match, allowed_sids, subagent_since):

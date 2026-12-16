@@ -335,3 +335,71 @@ def test_subagent_skill_receipts_flow_from_post_tool_through_commit_and_post_com
     ):
         cli.main()
     assert exc_info.value.code == 0
+
+
+def test_pre_tool_injects_primary_workspace_subagent_footers_in_linked_worktree(
+    git_worktree_env: GitWorktreeFixture,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """PreToolUse in a linked worktree honors primary-checkout subagent receipts and injects validated-by trailers."""
+    repo = git_worktree_env.repo_dir
+    wt = git_worktree_env.worktree_dir
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("PLUGIN_DATA", str(tmp_path / "pdata"))
+
+    parent_cid = "66666666-6666-4666-8666-666666666666"
+    child_cid = "77777777-7777-4777-8777-777777777777"
+
+    (wt / ".github").mkdir(parents=True, exist_ok=True)
+    (wt / ".github" / "required-skills.json").write_text(
+        json.dumps({"rules": [{"pattern": "*.py", "required_skills": ["ce-code-review"], "enforcement": "gate"}]}),
+        encoding="utf-8",
+    )
+    (wt / "wt_service.py").write_text("def wt_run() -> int:\n    return 2\n", encoding="utf-8")
+    subprocess.run(
+        ["git", "-C", str(wt), "add", "wt_service.py", ".github/required-skills.json"],
+        check=True,
+        capture_output=True,
+        timeout=15,
+        env=_clean_git_env(),
+    )
+
+    commit_payload = {
+        "conversationId": parent_cid,
+        "cwd": str(wt),
+        "toolCall": {"name": "run_command", "args": {"CommandLine": 'git commit -m "feat: worktree service"'}},
+    }
+    denied_out = io.StringIO()
+    with patch("sys.stdin", io.StringIO(json.dumps(commit_payload))), patch("sys.stdout", denied_out):
+        cli.handle_pre_tool_hook()
+    assert json.loads(denied_out.getvalue())["decision"] == "deny"
+
+    # Primary-workspace subagent invocation + SKILL.md read
+    skill_md = repo / ".github" / "skills" / "ce-code-review" / "SKILL.md"
+    skill_md.parent.mkdir(parents=True, exist_ok=True)
+    skill_md.write_text("---\nname: ce-code-review\n---\n", encoding="utf-8")
+
+    spawn_ev = {
+        "conversationId": parent_cid,
+        "cwd": str(repo),
+        "toolCall": {"name": "invoke_subagent", "args": {"TypeName": "self", "Role": "Worktree Reviewer"}},
+    }
+    read_ev = {
+        "conversationId": child_cid,
+        "cwd": str(repo),
+        "toolCall": {"name": "read_file", "args": {"Path": str(skill_md)}},
+    }
+    for ev in (spawn_ev, read_ev):
+        with patch("sys.stdin", io.StringIO(json.dumps(ev))), patch("sys.stdout", io.StringIO()):
+            cli.handle_post_tool_hook()
+
+    allow_out = io.StringIO()
+    with patch("sys.stdin", io.StringIO(json.dumps(commit_payload))), patch("sys.stdout", allow_out):
+        cli.handle_pre_tool_hook()
+    allowed = json.loads(allow_out.getvalue())
+    assert allowed["decision"] == "allow", allowed
+    rewritten = allowed["overwrite"]["CommandLine"]
+    assert f"Antigravity-Session-ID: {parent_cid}" in rewritten
+    assert "validated-by: ce-code-review at " in rewritten
+    assert child_cid in rewritten
