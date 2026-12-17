@@ -45,8 +45,8 @@ jobs:
             --jq '.[] | select(.head.repo.full_name == .base.repo.full_name)
                       | select(.user.login != "dependabot[bot]")
                       | select([.labels[].name] | index("no-auto-update") | not)
-                      | [.number, .head.sha, .head.ref] | @tsv' |
-          while IFS=$'\t' read -r number sha ref; do
+                      | [.number, .head.sha] | @tsv' |
+          while IFS=$'\t' read -r number sha; do
             behind=$(gh api "repos/$REPO/compare/$sha...$BASE" --jq '.ahead_by')
             if [ "$behind" = "0" ]; then
               continue
