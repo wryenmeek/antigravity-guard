@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import re
 from pathlib import Path
+from typing import cast
 
 import pytest
 
@@ -29,7 +30,7 @@ def subcommands(parser: argparse.ArgumentParser) -> argparse._SubParsersAction[a
     """Returns the parser's subcommand action."""
     for action in parser._actions:
         if isinstance(action, argparse._SubParsersAction):
-            return action
+            return cast("argparse._SubParsersAction[argparse.ArgumentParser]", action)
     raise AssertionError("build_parser() defines no subcommands")
 
 
