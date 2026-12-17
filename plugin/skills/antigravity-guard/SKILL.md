@@ -41,6 +41,7 @@ antigravity-guard lint-issue [--cwd PATH] (--issue N | --issues SPEC | --all-rea
 antigravity-guard prune [--cwd <PATH>] [--quiet]
 antigravity-guard validate-plugin [--repo-root PATH] [--strict] [--skip-agy]
 antigravity-guard sync-plugin [--repo-root PATH] [--clean-legacy]
+antigravity-guard version
 ```
 
 ### 5. Skill Governance, Promotion & Glob Sizing Rubric

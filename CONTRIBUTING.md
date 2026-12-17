@@ -53,6 +53,8 @@ uv run --locked pytest -q --cov=antigravity_guard --cov-fail-under=90
 uv run --locked antigravity-guard validate-plugin --strict   # add --skip-agy if the agy CLI is not installed
 ```
 
+`pytest` also runs `tests/unit/test_cli_doc_parity.py`, which compares every public `build_parser()` subcommand and option with the usage lines in README.md's `## CLI Reference` and in `plugin/skills/antigravity-guard/SKILL.md`. When you add, rename, or remove a command or option, update both usage blocks in the same change; the failure lists each undocumented or stale entry by surface. Only the harness hook handlers (`hook-pre-tool`, `hook-post-tool`, `hook-stop`) are exempt.
+
 The repository's `.githooks/commit-msg` accepts a native `Antigravity-Session-ID:` Commit Receipt or an explicit `Claude-Session-ID: <id>` / `External-Session-ID: <id> (Tool)` External Session Attestation. External IDs contain 4–128 ASCII letters, digits, dots, underscores, or hyphens; the parenthesized tool label is optional. Put the actual authoring session ID in the final Git trailer block. External attestations are preserved as written, without injecting a native ID, even when `ANTIGRAVITY_SESSION_ID` is set; that variable still supplies native provenance when no accepted trailer is present. Conventional Commits validation remains required.
 
 External Session Attestations declare provenance; the hook does not independently authenticate the session or account for external token spend. They do not waive Skill Receipt freshness, issue audits, or the [PR telemetry `post` / `verify` workflow](README.md#mixed-tool-telemetry--operational-gotchas).
