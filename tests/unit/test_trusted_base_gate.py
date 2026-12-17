@@ -6,6 +6,7 @@ import json
 import subprocess
 import sys
 from pathlib import Path
+from typing import Any
 from unittest.mock import patch
 
 import pytest
@@ -15,8 +16,8 @@ from antigravity_guard import skill_receipts
 from antigravity_guard.skill_receipts import verify_skills, weakened_gate_rules
 from tests.conftest import _clean_git_env
 
-GATE = {"pattern": "src/**/*.py", "required_skills": ["ce-code-review"], "enforcement": "gate"}
-ADVISORY = {**GATE, "enforcement": "advisory"}
+GATE: dict[str, Any] = {"pattern": "src/**/*.py", "required_skills": ["ce-code-review"], "enforcement": "gate"}
+ADVISORY: dict[str, Any] = {**GATE, "enforcement": "advisory"}
 BASE_DATE = "2026-06-01T10:00:00Z"
 HEAD_DATE = "2026-06-01T12:00:00Z"
 
@@ -31,7 +32,7 @@ def _git(repo: Path, *args: str, date: str | None = None) -> str:
     return res.stdout.strip()
 
 
-def _write_config(repo: Path, rules: list[dict[str, object]] | None) -> None:
+def _write_config(repo: Path, rules: list[dict[str, Any]] | None) -> None:
     cfg = repo / ".github" / "required-skills.json"
     if rules is None:
         cfg.unlink(missing_ok=True)
@@ -77,7 +78,7 @@ def base_repo(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     return repo
 
 
-def _change_feature(repo: Path, rules: list[dict[str, object]] | None, *, touch: str = "src/app.py") -> None:
+def _change_feature(repo: Path, rules: list[dict[str, Any]] | None, *, touch: str = "src/app.py") -> None:
     _write_config(repo, rules)
     target = repo / touch
     target.parent.mkdir(parents=True, exist_ok=True)
@@ -98,7 +99,7 @@ def _change_feature(repo: Path, rules: list[dict[str, object]] | None, *, touch:
     ],
 )
 def test_weakened_base_gate_fails_closed_on_matched_changes(
-    base_repo: Path, head_rules: list[dict[str, object]] | None
+    base_repo: Path, head_rules: list[dict[str, Any]] | None
 ) -> None:
     """Weakening or removing a base gate while changing governed files fails without a fresh receipt."""
     _change_feature(base_repo, head_rules)
