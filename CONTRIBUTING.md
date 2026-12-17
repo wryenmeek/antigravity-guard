@@ -15,7 +15,9 @@ Quality, coding, and harness hook standards, architectural contracts, and releas
 | **Hook Manifests** | `plugin/hooks.json` (Antigravity), `hooks/hooks.json` (Claude Code) | `PreToolUse` and `PostToolUse` subscriptions in both; `Stop` is declared in the Claude manifest. `validate-plugin` checks version parity across `.claude-plugin/` and `plugin/` but only that `hooks/hooks.json` exists, so keep its matchers and timeouts in step with `plugin/hooks.json` by hand |
 | **Local Config & State** | `~/.gemini/config/plugins/antigravity-guard/` | Installed plugin bundle synced via `antigravity-guard sync-plugin` |
 
-> **Single Source of Truth Rule**: Never author directly inside `~/.gemini/config/plugins/antigravity-guard/`. Commit changes in `wryenmeek/antigravity-guard`, merge to `main`, and run `antigravity-guard sync-plugin --clean-legacy`.
+> **Single Source of Truth Rule**: Commit changes in `wryenmeek/antigravity-guard`, merge to `main`, and run `antigravity-guard sync-plugin --clean-legacy` to install them. Treat `~/.gemini/config/plugins/antigravity-guard/` as generated output and do not edit it directly.
+
+> **Documentation Rule**: A PR that adds a CLI command or option, an opt-in convention, or a new assumption about an external tool or skill also updates `README.md` and `docs/USER_GUIDE.md`, including [Assumptions, Prerequisites & What's Optional](docs/USER_GUIDE.md#assumptions-prerequisites--whats-optional).
 
 ---
 
@@ -23,10 +25,10 @@ Quality, coding, and harness hook standards, architectural contracts, and releas
 
 1. **Validated Working Directory (`resolve_trusted_cwd`)**:
    - Resolve CWD hierarchically from `payload["cwd"]`, `payload["workspacePaths"][0]`, or `toolCall.args["Cwd"]`.
-   - Never call `os.chdir()` inside hooks; always pass `-C <cwd>` or `cwd=<cwd>` to `subprocess.run`.
+   - Pass `-C <cwd>` or `cwd=<cwd>` to `subprocess.run`; hooks do not call `os.chdir()`.
    - Reject empty, relative, newline/null-containing, and leading-`-` paths before passing to `git -C`.
 2. **Commit Message Path-Traversal Protection**:
-   - Resolve `git commit -F <path>` relative to the hook's validated working directory and enforce `is_relative_to` on it (a path outside that directory, even one inside the repository, is denied). Deny escapes loudly rather than swallowing `OSError`.
+   - Resolve `git commit -F <path>` relative to the hook's validated working directory and enforce `is_relative_to` on it (a path outside that directory, even one inside the repository, is denied). Return an explicit deny for each escape and for each `OSError` raised while reading or writing the message file.
 3. **Complexity & Security Budget**:
    - Every function in `src/` MUST keep McCabe AST complexity `<= 10` (enforced automatically by `uv run --locked ruff check .` via `[tool.ruff.lint.mccabe]` in `pyproject.toml`, with `0` violations `>= 15` under `infigraph`).
    - `infigraph check` / `infigraph taint` must report `0` new security or taint findings in `src/antigravity_guard/`.
@@ -40,10 +42,10 @@ Quality, coding, and harness hook standards, architectural contracts, and releas
 
 ## 3. Local Development & Release Workflow
 
-Configure local hooks and run the full quality gate before pushing:
+Configure local hooks and run the full quality gate before pushing ([Husky v9 repositories](README.md#husky-v9-repositories) wire the hook through `.husky/commit-msg` instead):
 
 ```bash
-git config core.hooksPath .githooks   # For Husky v9 repos, integrate Commit Receipt checks in .husky/commit-msg instead
+git config core.hooksPath .githooks
 uv sync --locked --dev
 uv run --locked ruff check .
 uv run --locked ruff format --check .

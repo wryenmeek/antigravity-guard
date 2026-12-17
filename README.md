@@ -37,7 +37,7 @@ flowchart LR
 
 1. **Before `ready-for-agent`:** Run `infigraph` blast-radius checks and `antigravity-guard lint-issue` (single or batch `--issues` / `--all-ready`) so every issue carries `blocked_by` parity, AFK/HITL clarity, and explicit skill/doc ACs.
 2. **During implementation:** Formatters and code edits finish *before* the final multi-skill `invoke_subagent` (or Claude `Agent`/`Task`) review, which records fresh Skill Receipts and corroborates `.infigraph/reviews/issue_<N>_audit.json`.
-3. **At commit & push:** `PreToolUse` / `.githooks` (or `.husky/commit-msg` in Husky v9 repos) require `Antigravity-Session-ID:` (or `Claude-Session-ID:` / `External-Session-ID:`) and fresh Skill Receipts for `.github/required-skills.json` Enforcement Gates.
+3. **At commit & push:** `PreToolUse` / `.githooks` (or `.husky/commit-msg` in [Husky v9 repos](#husky-v9-repositories)) require `Antigravity-Session-ID:` (or `Claude-Session-ID:` / `External-Session-ID:`) and fresh Skill Receipts for `.github/required-skills.json` Enforcement Gates.
 4. **On PRs & merge:** `antigravity-guard post` publishes token spend + External Session Attestations; `antigravity-guard verify --verify-skill-receipts --verify-issue-audits` gates merge until review threads, Skill Receipts, and Issue Audit Ledgers pass. Clean historical `VERIFIED_COMPLETE` ledgers from prior closed issues are skipped automatically.
 
 ---
@@ -60,10 +60,14 @@ For local development with `uv`:
 ```bash
 git clone https://github.com/wryenmeek/antigravity-guard.git
 cd antigravity-guard
-git config core.hooksPath .githooks   # Or integrate into .husky/commit-msg for Husky v9 repos
+git config core.hooksPath .githooks   # Husky v9 repos: see "Husky v9 Repositories" below
 uv sync --locked --dev
 uv run --locked antigravity-guard sync-plugin --clean-legacy
 ```
+
+### Husky v9 Repositories
+
+In a Husky v9 repository, keep `core.hooksPath` pointing at `.husky/` and add the Commit Receipt check to `.husky/commit-msg`: reject a commit message that has no `Antigravity-Session-ID:`, `Claude-Session-ID:`, or `External-Session-ID:` trailer, as this repository's `.githooks/commit-msg` does. Do not run `git config core.hooksPath .githooks` there, because `npm install` resets `core.hooksPath` to `.husky/` and the hook would silently stop running.
 
 ---
 
@@ -158,7 +162,7 @@ What `lint-issue` enforces beyond raw file-glob matching:
 ## Mixed-Tool Telemetry & Operational Gotchas
 
 - **Mixed-Tool PRs:** Commits authored by external tools carrying `Claude-Session-ID: <id>` or `External-Session-ID: <id>` are counted toward 100% PR session provenance and summarized in an External Session Attestation table alongside Antigravity's SQLite token breakdown.
-- **Husky v9 Repositories:** Because `npm install` resets `core.hooksPath` to `.husky/`, add the `Antigravity-Session-ID:` UUIDv4 check inside `.husky/commit-msg` instead of overwriting `core.hooksPath`.
+- **Husky v9 Repositories:** See [Husky v9 Repositories](#husky-v9-repositories).
 - **CI vs. Local Skill Verification:** In staged mode (`--staged-only`), `verify-skills` requires fresh JSONL **Skill Receipts** in `.github/hooks/state/skill-receipts.jsonl` or `$PLUGIN_DATA` newer than staged file `st_mtime` (honoring JSONL **Skill Receipts** across both the active linked worktree and its primary common repository root in both staged and non-staged JSONL checks, while `PreToolUse` reads `<common-git-dir>/SKILL_FOOTERS` alongside `<worktree-git-dir>/SKILL_FOOTERS` when injecting `validated-by:` **Commit Receipt** trailers). In non-staged / CI mode (`verify --verify-skill-receipts`), `verify-skills` honors `validated-by:` **Commit Receipt** trailers on the newest commit touching matched files first, falling back to pre-commit `(prev_ts, newest_ts]` or post-commit JSONL **Skill Receipts** (failing closed on root commits or shallow clones without trailers or post-commit receipts).
 
 ---
