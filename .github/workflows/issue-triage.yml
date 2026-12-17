@@ -1,0 +1,142 @@
+# Sorts issues with fixed rules. It adds and removes labels and leaves at most
+# one comment per issue. It never closes, assigns or edits an issue.
+#
+# 1. needs-priority: added to an open issue with no label that matches
+#    PRIORITY_PATTERN, and removed once it has one. Leave PRIORITY_PATTERN empty
+#    to turn this rule off.
+# 2. possible-duplicate: added when an open issue's title shares 90 percent or
+#    more of its words with another open issue's title. This catches copied
+#    issues, not reworded ones. One comment names the other issues. Remove the
+#    label to dismiss it; the comment is not posted again.
+#
+# Runs when an issue is opened, reopened, edited or relabeled, and weekly over
+# all open issues.
+name: Issue triage
+
+on:
+  issues:
+    types: [opened, reopened, edited, labeled, unlabeled]
+  schedule:
+    - cron: "0 14 * * 1"
+  workflow_dispatch:
+
+permissions:
+  issues: write
+
+concurrency:
+  group: issue-triage-${{ github.event.issue.number || 'sweep' }}
+  cancel-in-progress: false
+
+jobs:
+  triage:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      PRIORITY_PATTERN: "priority:[1-5]"
+      DUPLICATE_THRESHOLD: "0.9"
+      GITHUB_TOKEN: ${{ github.token }}
+    steps:
+      - name: Apply triage rules
+        shell: python
+        run: |
+          import json, os, re, urllib.error, urllib.parse, urllib.request
+
+          API = os.environ["GITHUB_API_URL"]
+          REPO = os.environ["GITHUB_REPOSITORY"]
+          TOKEN = os.environ["GITHUB_TOKEN"]
+          EVENT = os.environ["GITHUB_EVENT_NAME"]
+          PATTERN = os.environ.get("PRIORITY_PATTERN", "").strip()
+          THRESHOLD = float(os.environ.get("DUPLICATE_THRESHOLD", "0.9"))
+          MARKER = "<!-- issue-triage:possible-duplicate -->"
+          LABELS = {
+              "needs-priority": ("fbca04", "No priority label yet"),
+              "possible-duplicate": ("cfd3d7", "Title closely matches another open issue"),
+          }
+          STOP = {"a", "an", "and", "the", "to", "of", "for", "in", "on", "with", "by", "add", "fix", "chore", "feat", "docs", "use"}
+
+          def call(method, path, body=None):
+              url = path if path.startswith("http") else f"{API}/repos/{REPO}/{path}"
+              data = json.dumps(body).encode() if body is not None else None
+              req = urllib.request.Request(url, data=data, method=method)
+              req.add_header("Authorization", f"Bearer {TOKEN}")
+              req.add_header("Accept", "application/vnd.github+json")
+              with urllib.request.urlopen(req) as resp:
+                  text = resp.read().decode()
+                  return json.loads(text) if text else None
+
+          def open_issues():
+              items, page = [], 1
+              while True:
+                  batch = call("GET", f"issues?state=open&per_page=100&page={page}")
+                  items += [i for i in batch if "pull_request" not in i]
+                  if len(batch) < 100:
+                      return items
+                  page += 1
+
+          def ensure_label(name):
+              color, desc = LABELS[name]
+              try:
+                  call("POST", "labels", {"name": name, "color": color, "description": desc})
+              except urllib.error.HTTPError as err:
+                  if err.code != 422:  # 422 means it already exists
+                      raise
+
+          def names(issue):
+              return {label["name"] for label in issue["labels"]}
+
+          def add_label(issue, name):
+              if name not in names(issue):
+                  ensure_label(name)
+                  call("POST", f"issues/{issue['number']}/labels", {"labels": [name]})
+
+          def remove_label(issue, name):
+              if name in names(issue):
+                  call("DELETE", f"issues/{issue['number']}/labels/{urllib.parse.quote(name)}")
+
+          def words(title):
+              title = re.sub(r"^\s*\[[^\]]*\]\s*|^\s*\w+(\([^)]*\))?!?:\s*", "", title.lower())
+              return {w for w in re.findall(r"[a-z0-9]+", title) if w not in STOP and len(w) > 1}
+
+          def similar(a, b):
+              wa, wb = words(a["title"]), words(b["title"])
+              if len(wa) < 3 or len(wb) < 3:
+                  return False
+              return len(wa & wb) / len(wa | wb) >= THRESHOLD
+
+          def check_priority(issue):
+              if not PATTERN:
+                  return
+              rx = re.compile(PATTERN)
+              if any(rx.fullmatch(n) for n in names(issue)):
+                  remove_label(issue, "needs-priority")
+              else:
+                  add_label(issue, "needs-priority")
+
+          def already_commented(issue):
+              comments = call("GET", f"issues/{issue['number']}/comments?per_page=100")
+              return any(MARKER in (c.get("body") or "") for c in comments)
+
+          def check_duplicates(issue, others):
+              matches = [o for o in others if o["number"] != issue["number"] and similar(issue, o)]
+              if not matches or already_commented(issue):
+                  return
+              add_label(issue, "possible-duplicate")
+              refs = ", ".join(f"#{o['number']}" for o in matches[:5])
+              call("POST", f"issues/{issue['number']}/comments",
+                   {"body": f"{MARKER}\nThis title closely matches {refs}. Remove the `possible-duplicate` label if it is not a duplicate."})
+
+          issues = open_issues()
+          if EVENT == "issues":
+              with open(os.environ["GITHUB_EVENT_PATH"]) as fh:
+                  event = json.load(fh)
+              number = event["issue"]["number"]
+              targets = [i for i in issues if i["number"] == number]
+              dup_check = event["action"] in ("opened", "reopened", "edited")
+          else:
+              targets, dup_check = issues, True
+
+          for issue in targets:
+              check_priority(issue)
+              if dup_check:
+                  check_duplicates(issue, issues)
+          print(f"Checked {len(targets)} issue(s).")
