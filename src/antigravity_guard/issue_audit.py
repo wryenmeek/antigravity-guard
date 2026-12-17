@@ -3,23 +3,29 @@
 from __future__ import annotations
 
 import ast
+import contextlib
 import hashlib
 import json
 import os
 import re
 import subprocess
 import sys
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
 from antigravity_guard.skill_receipts import (
+    SESSION_ID_SAFE_RE,
+    SESSION_TRAILER_ALTERNATION,
     _clean_env,
     _extract_child_subagent_ids,
     _git_files,
     _resolve_repo_root,
+    payload_is_claude,
 )
 
 _UUID4_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$")
+_CLAUDE_AGENT_ID_RE = re.compile(r"^[0-9a-f]{17}$")
 _CLOSE_ISSUE_RE = re.compile(r"(?i)\b(?:closes|fixes|resolves)\s+#(\d+)\b")
 _BOOTSTRAP_PREFIXES = ("tests/", ".infigraph/", "docs/", "references/")
 _BOOTSTRAP_FILES = frozenset(
@@ -55,11 +61,85 @@ def _parent_has_subagent_invocation(parent_log: Path, subagent_uuid: str) -> boo
     return subagent_uuid.strip().lower() in _extract_child_subagent_ids(parent_log)
 
 
+def _is_valid_subagent_id(subagent_id: Any) -> bool:
+    """`subagent_conversation_id` is strictly an Antigravity conversation UUIDv4."""
+    return isinstance(subagent_id, str) and bool(_UUID4_RE.match(subagent_id.strip().lower()))
+
+
+def _entry_is_error(entry: dict[str, Any]) -> bool:
+    """True when a Claude transcript line is an errored tool result (`is_error` on any content block)."""
+    message = entry.get("message")
+    content = message.get("content") if isinstance(message, dict) else None
+    blocks = content if isinstance(content, list) else []
+    return any(isinstance(b, dict) and b.get("is_error") is True for b in blocks) or entry.get("is_error") is True
+
+
+def _claude_parent_reports_agent(parent_log: Path, agent_id: str) -> bool:
+    """Confirms a non-error tool-result line in the parent Claude transcript carries `toolUseResult.agentId`."""
+    try:
+        with parent_log.open(encoding="utf-8", errors="ignore") as fh:
+            for raw_line in fh:
+                if agent_id not in raw_line.lower():
+                    continue
+                with contextlib.suppress(json.JSONDecodeError):
+                    entry = json.loads(raw_line)
+                    result = entry.get("toolUseResult") if isinstance(entry, dict) else None
+                    if (
+                        isinstance(result, dict)
+                        and str(result.get("agentId", "")).lower() == agent_id
+                        and not _entry_is_error(entry)
+                    ):
+                        return True
+    except OSError:
+        return False
+    return False
+
+
+def _verify_claude_subagent(agent_id: str, parent_transcript: Path | None) -> list[str]:
+    """Validates a Claude agent ID: `<session>/subagents/agent-<id>.jsonl` exists and the parent reports it."""
+    if parent_transcript is None:
+        return [f"Cannot verify Claude subagent {agent_id}: no parent transcript path was provided"]
+    sub_dir = (parent_transcript.parent / parent_transcript.stem / "subagents").resolve()
+    sub_log = (sub_dir / f"agent-{agent_id}.jsonl").resolve()
+    if not sub_log.is_relative_to(sub_dir) or not sub_log.is_file():
+        return [f"Missing Claude subagent transcript log for {agent_id} at {sub_log}"]
+    if not _claude_parent_reports_agent(parent_transcript, agent_id):
+        return [f"Subagent {agent_id} was not reported by active parent transcript {parent_transcript}"]
+    return []
+
+
+def _corroborate_claude(evidence: dict[str, Any], parent_transcript: Path | None) -> list[str]:
+    """Corroborator for `harness: "claude"`: `agent_id` is a 17-hex Claude agent ID."""
+    agent_id = evidence.get("agent_id")
+    clean = agent_id.strip().lower() if isinstance(agent_id, str) else ""
+    if not _CLAUDE_AGENT_ID_RE.match(clean):
+        return [f"review_evidence (claude) needs a 17-hex agent_id: {agent_id!r}"]
+    return _verify_claude_subagent(clean, parent_transcript)
+
+
+# harness tag -> corroborator over one `review_evidence` object; other harnesses register here.
+CORROBORATORS: dict[str, Callable[[dict[str, Any], Path | None], list[str]]] = {"claude": _corroborate_claude}
+
+
+def _validate_review_evidence(evidence: Any, verify_transcripts: bool, parent_transcript: Path | None) -> list[str]:
+    if not isinstance(evidence, dict):
+        return [f"review_evidence must be an object, got {type(evidence).__name__}"]
+    harness = str(evidence.get("harness") or "")
+    corroborate = CORROBORATORS.get(harness)
+    if corroborate is None:
+        return [f"review_evidence has unknown harness {harness!r} (known: {sorted(CORROBORATORS)})"]
+    if not verify_transcripts:
+        # Shape only; corroboration against transcripts is deferred like the UUID path.
+        agent_id = evidence.get("agent_id")
+        return [] if isinstance(agent_id, str) and agent_id.strip() else ["review_evidence needs a non-empty agent_id"]
+    return corroborate(evidence, parent_transcript)
+
+
 def _verify_subagent_transcript(subagent_id: Any, parent_transcript: Path | None) -> list[str]:
-    """Validates strict UUIDv4 subagent ID, local transcript file, and parent invocation link (S2)."""
-    if not isinstance(subagent_id, str) or not _UUID4_RE.match(subagent_id.strip().lower()):
-        return [f"Invalid or non-UUIDv4 subagent_conversation_id: {subagent_id!r}"]
-    clean_id = subagent_id.strip().lower()
+    """Validates the Antigravity subagent UUIDv4, its local transcript file, and the parent invocation link (S2)."""
+    if not _is_valid_subagent_id(subagent_id):
+        return [f"Invalid subagent_conversation_id (need Antigravity UUIDv4): {subagent_id!r}"]
+    clean_id = str(subagent_id).strip().lower()
     brain_root = Path(os.path.expanduser("~/.gemini/antigravity/brain")).resolve()
     sub_log = (brain_root / clean_id / ".system_generated" / "logs" / "transcript.jsonl").resolve()
     if not sub_log.is_relative_to(brain_root) or not sub_log.is_file():
@@ -163,15 +243,23 @@ def _verify_acceptance_criterion(ac: dict[str, Any], repo_root: Path) -> list[st
 
 def _validate_subagent_field(
     ledger_name: str,
-    sub_id: Any,
+    data: dict[str, Any],
     verify_transcripts: bool,
     parent_transcript: Path | None,
 ) -> list[str]:
+    """A ledger needs a strict Antigravity UUIDv4 and/or harness-tagged `review_evidence`."""
+    sub_id = data.get("subagent_conversation_id")
+    evidence = data.get("review_evidence")
+    errors: list[str] = []
+    if evidence is not None:
+        errors.extend(_validate_review_evidence(evidence, verify_transcripts, parent_transcript))
+        if not sub_id:
+            return errors
     if verify_transcripts:
-        return _verify_subagent_transcript(sub_id, parent_transcript)
-    if not isinstance(sub_id, str) or not _UUID4_RE.match(sub_id.strip().lower()):
-        return [f"{ledger_name} has invalid UUIDv4 subagent_conversation_id: {sub_id!r}"]
-    return []
+        return [*errors, *_verify_subagent_transcript(sub_id, parent_transcript)]
+    if not _is_valid_subagent_id(sub_id):
+        errors.append(f"{ledger_name} has invalid subagent_conversation_id (need Antigravity UUIDv4): {sub_id!r}")
+    return errors
 
 
 def _validate_ledger_entries(ledger_name: str, data: dict[str, Any], repo_root: Path) -> list[str]:
@@ -217,9 +305,7 @@ def validate_audit_ledger(
         return [f"{ledger_path.name} has unknown audit_phase: {phase!r}"]
 
     return [
-        *_validate_subagent_field(
-            ledger_path.name, data.get("subagent_conversation_id"), verify_transcripts, parent_transcript
-        ),
+        *_validate_subagent_field(ledger_path.name, data, verify_transcripts, parent_transcript),
         *_validate_ledger_entries(ledger_path.name, data, repo_root),
     ]
 
@@ -321,9 +407,12 @@ def verify_issue_audits(
     if mode != "strict" and issue_num is None and not existing_ledgers and not closed_ids:
         return True, f"Repository {repo_root.name} is not opted in to issue audits."
 
-    staged = (
-        sorted(set(_git_files(repo_root, staged_only=True)) | set(extra_staged_paths or [])) if mode == "commit" else []
-    )
+    staged: list[str] = []
+    if mode == "commit":
+        git_staged = _git_files(repo_root, staged_only=True)
+        if git_staged is None:
+            return False, "Could not list staged files (git failed); refusing to treat unknown state as passing."
+        staged = sorted(set(git_staged) | set(extra_staged_paths or []))
     if mode == "commit" and not closed_ids and ("Gate-3-Red: true" in commit_msg or is_bootstrap_only_paths(staged)):
         return True, "Bootstrap / Gate-3-Red commit allowed without closing issue audits."
 
@@ -353,8 +442,8 @@ def verify_issue_audits(
 
 
 def _session_commit_files(repo_root: Path, conv_id: str) -> list[str]:
-    """Lists non-bootstrap files touched in recent commits carrying `Antigravity-Session-ID: <conv_id>`."""
-    if not conv_id:
+    """Lists non-bootstrap files touched in recent commits carrying an Antigravity/Claude/External session trailer."""
+    if not conv_id or not SESSION_ID_SAFE_RE.fullmatch(conv_id):
         return []
     merge_base = _find_default_merge_base(repo_root)
     commit_range = f"{merge_base}..HEAD" if merge_base and merge_base != "HEAD" else "HEAD"
@@ -366,7 +455,8 @@ def _session_commit_files(repo_root: Path, conv_id: str) -> list[str]:
             "log",
             "-n",
             "20",
-            f"--grep=Antigravity-Session-ID: {conv_id}",
+            "--extended-regexp",
+            f"--grep=({SESSION_TRAILER_ALTERNATION})-Session-ID: {conv_id}",
             "--name-only",
             "--format=",
             commit_range,
@@ -382,17 +472,22 @@ def _session_commit_files(repo_root: Path, conv_id: str) -> list[str]:
     return [line.strip() for line in res.stdout.splitlines() if line.strip()]
 
 
-def handle_stop_hook(stdin_text: str | None = None) -> dict[str, Any]:
-    """Antigravity Stop hook reminding once if session commits leave SEEDED_OPEN/failing audits."""
+def handle_stop_hook(stdin_text: str | None = None, harness: str | None = None) -> dict[str, Any]:
+    """Stop hook reminding once if session commits leave SEEDED_OPEN/failing audits.
+
+    Accepts Antigravity payloads (`conversationId`, `continuationActive`, `transcriptPath`, replies `continue`) and
+    Claude Code payloads (`session_id`, `stop_hook_active`, `transcript_path`, replies `block`).
+    """
     raw = stdin_text if stdin_text is not None else sys.stdin.read()
     try:
         payload = json.loads(raw)
     except json.JSONDecodeError:
         return {}
-    if not isinstance(payload, dict) or payload.get("continuationActive"):
+    if not isinstance(payload, dict) or payload.get("continuationActive") or payload.get("stop_hook_active"):
         return {}
 
-    conv_id = str(payload.get("conversationId") or "").strip()
+    is_claude = payload_is_claude(payload, harness)
+    conv_id = str(payload.get("conversationId") or payload.get("session_id") or "").strip()
     raw_cwd = payload.get("cwd") or (payload.get("workspacePaths") or [None])[0]
     if not raw_cwd:
         return {}
@@ -404,7 +499,7 @@ def handle_stop_hook(stdin_text: str | None = None) -> dict[str, Any]:
     ledgers = sorted((repo_root / ".infigraph" / "reviews").glob("issue_*_audit.json"))
     if not ledgers:
         return {}
-    transcript = payload.get("transcriptPath")
+    transcript = payload.get("transcriptPath") or payload.get("transcript_path")
     passed, detail = verify_issue_audits(
         repo_root,
         mode="strict",
@@ -414,6 +509,6 @@ def handle_stop_hook(stdin_text: str | None = None) -> dict[str, Any]:
     if passed:
         return {}
     return {
-        "decision": "continue",
+        "decision": "block" if is_claude else "continue",
         "reason": f"[ANTIGRAVITY STOP GUARD]\nSession {conv_id} made production commits while issue audits remain incomplete:\n{detail}",
     }

@@ -2,41 +2,22 @@
 
 The transcript JSONL schema is undocumented, so parsing is defensive: assistant lines are split per content
 block (dedupe by message id + request id), cache fields default to zero, and unknown models stay unpriced.
-Anthropic publishes no price API, so list prices are scraped from the pricing docs markdown, validated,
-cached for 24 hours, and replaced by an embedded dated table on any failure.
+`post` stays offline-capable (ADR-0001): `read_claude_usage` is the transcript adapter returning normalized
+`HarnessUsage`, and `estimate_spend` is a pure function over an injected static price table.
 """
 
 from __future__ import annotations
 
 import json
-import os
 import re
-import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-SESSION_ID_SAFE_RE = re.compile(r"[A-Za-z0-9._-]{4,128}")
+from antigravity_guard.skill_receipts import SESSION_ID_SAFE_RE
 
-
-PRICING_URL = "https://platform.claude.com/docs/en/about-claude/pricing"
-CACHE_TTL_SEC = 24 * 3600
-FETCH_TIMEOUT_SEC = 5
 EMBEDDED_DATE = "2026-12-10"
 _DATE_SUFFIX_RE = re.compile(r"-\d{8}$")
-_PRICE_RE = re.compile(r"\$\s*([0-9]+(?:\.[0-9]+)?)\s*/\s*MTok", re.IGNORECASE)
-_TIER_RE = re.compile(r"for prompts (up to|over) ([0-9,]+) tokens", re.IGNORECASE)
-_SUP_RE = re.compile(r"<sup>.*?</sup>", re.IGNORECASE | re.DOTALL)
-_PAREN_RE = re.compile(r"\s*\((?:[^()]|\([^()]*\))*\)")
-_MODEL_COL = "model"
-_COLUMNS = {
-    "input": "base input tokens",
-    "write_5m": "5m cache writes",
-    "write_1h": "1h cache writes",
-    "read": "cache hits and refreshes",
-    "output": "output tokens",
-}
-_MAX_PRICE = 1000.0
 
 
 @dataclass(frozen=True)
@@ -83,137 +64,13 @@ EMBEDDED_PRICES: PriceTable = {
 }
 
 
-def model_key(display_name: str) -> str:
-    """`Claude Opus 5.5 (note)` -> `claude-opus-5-5`."""
-    name = _PAREN_RE.sub("", _SUP_RE.sub("", display_name)).strip().lower()
-    return re.sub(r"[^a-z0-9]+", "-", name).strip("-")
-
-
 def normalize_model_id(model: str) -> str:
     """`claude-haiku-4-5-20251001[1m]` -> `claude-haiku-4-5`."""
     return _DATE_SUFFIX_RE.sub("", model.split("[", 1)[0].strip().lower())
 
 
-def _row_prices(cells: list[str], index: dict[str, int]) -> Price | None:
-    """Cells must cover max(index.values()); `_parse_row` guarantees this."""
-    vals: dict[str, float] = {}
-    for field, col in _COLUMNS.items():
-        match = _PRICE_RE.search(_SUP_RE.sub("", cells[index[col]]))
-        if match is None:
-            return None
-        vals[field] = float(match.group(1))
-    return Price(**vals)
-
-
-def _price_is_sane(p: Price) -> bool:
-    values = (p.input, p.write_5m, p.write_1h, p.read, p.output)
-    return (
-        all(0 < v <= _MAX_PRICE for v in values)
-        and p.output >= p.input
-        and p.read <= p.input
-        and p.input <= p.write_5m <= p.write_1h
-    )
-
-
-def _parse_row(raw: list[str], index: dict[str, int]) -> tuple[str, int | None, Price] | None:
-    """One table row -> `(model_key, tier_limit, Price)`; None if malformed or implausible."""
-    if len(raw) <= max(index.values()):
-        return None
-    price = _row_prices(raw, index)
-    if price is None or not _price_is_sane(price):
-        return None
-    tier = _TIER_RE.search(raw[0])
-    if tier is None:
-        return model_key(raw[0]), None, price
-    limit = int(tier.group(2).replace(",", ""))
-    return model_key(_TIER_RE.sub("", raw[0])), (limit if tier.group(1).lower() == "up to" else None), price
-
-
-def _find_header(lines: list[str]) -> tuple[int, dict[str, int]] | None:
-    for i, line in enumerate(lines):
-        cells = [c.strip().lower() for c in line.strip().strip("|").split("|")]
-        if line.lstrip().startswith("|") and cells[:1] == [_MODEL_COL] and all(c in cells for c in _COLUMNS.values()):
-            return i, {**{col: cells.index(col) for col in _COLUMNS.values()}}
-    return None
-
-
-def parse_pricing_markdown(text: str) -> PriceTable | None:
-    """Parses the first table whose header has the five price columns, by header name. None when invalid."""
-    lines = text.splitlines()
-    header = _find_header(lines)
-    if header is None:
-        return None
-    start, index = header
-    table: PriceTable = {}
-    for row in lines[start + 2 :]:
-        if not row.lstrip().startswith("|"):
-            break
-        parsed = _parse_row([c.strip() for c in row.strip().strip("|").split("|")], index)
-        if parsed is None:
-            return None
-        key, limit, price = parsed
-        table.setdefault(key, []).append((limit, price))
-    return table if len(table) >= 3 else None
-
-
-def _cache_path() -> Path:
-    base = os.getenv("ANTIGRAVITY_GUARD_CACHE_DIR") or os.path.join(
-        os.path.expanduser("~"), ".cache", "antigravity-guard"
-    )
-    return Path(base) / "claude-prices.json"
-
-
-def _fetch_pricing_markdown() -> str | None:
-    import urllib.request  # deferred: costs ~20ms and sits on the hook import path
-
-    req = urllib.request.Request(PRICING_URL, headers={"Accept": "text/markdown", "User-Agent": "antigravity-guard"})  # noqa: S310
-    try:
-        with urllib.request.urlopen(req, timeout=FETCH_TIMEOUT_SEC) as resp:  # noqa: S310
-            return resp.read().decode("utf-8", errors="replace")
-    except Exception:
-        return None
-
-
-def _serialize(table: PriceTable) -> dict[str, Any]:
-    return {k: [[limit, vars(p)] for limit, p in tiers] for k, tiers in table.items()}
-
-
-def _deserialize(raw: Any) -> PriceTable | None:
-    try:
-        return {k: [(lim, Price(**p)) for lim, p in tiers] for k, tiers in raw.items()}
-    except Exception:
-        return None
-
-
-def _read_cache(now: float) -> tuple[PriceTable, str] | None:
-    try:
-        data = json.loads(_cache_path().read_text(encoding="utf-8"))
-        if now - float(data["fetched_at"]) > CACHE_TTL_SEC:
-            return None
-        table = _deserialize(data["prices"])
-    except Exception:
-        return None
-    if not table:
-        return None
-    return table, f"cached list prices fetched {time.strftime('%Y-%m-%d', time.gmtime(float(data['fetched_at'])))}"
-
-
-def load_prices(now: float | None = None) -> tuple[PriceTable, str]:
-    """Returns `(table, source_label)`: fresh cache, else live scrape, else the embedded table."""
-    ts = time.time() if now is None else now
-    cached = _read_cache(ts)
-    if cached is not None:
-        return cached
-    text = _fetch_pricing_markdown()
-    table = parse_pricing_markdown(text) if text else None
-    if table is not None:
-        try:
-            path = _cache_path()
-            path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_text(json.dumps({"fetched_at": ts, "prices": _serialize(table)}), encoding="utf-8")
-        except OSError:
-            pass
-        return table, f"live list prices fetched {time.strftime('%Y-%m-%d', time.gmtime(ts))}"
+def load_prices() -> tuple[PriceTable, str]:
+    """Returns the static price table and its source label; never touches the network."""
     return EMBEDDED_PRICES, f"embedded list prices dated {EMBEDDED_DATE}"
 
 
@@ -296,8 +153,16 @@ def find_transcript(session_id: str, home: Path | None = None) -> Path | None:
     return None
 
 
-def session_estimated_spend(session_id: str, table: PriceTable, home: Path | None = None) -> dict[str, Any] | None:
-    """Estimated Spend for a Claude session including its subagent logs; None if no transcript is found."""
+@dataclass(frozen=True)
+class HarnessUsage:
+    """Normalized per-request usage for one session: `{(message id, request id): (model, token_counters)}`."""
+
+    session_id: str
+    requests: dict[tuple[str, str], tuple[str, dict[str, int]]]
+
+
+def read_claude_usage(session_id: str, home: Path | None = None) -> HarnessUsage | None:
+    """UsageSource adapter: Claude transcript plus subagent logs; None if no transcript is found."""
     main = find_transcript(session_id, home)
     if main is None:
         return None
@@ -305,25 +170,36 @@ def session_estimated_spend(session_id: str, table: PriceTable, home: Path | Non
     requests: dict[tuple[str, str], tuple[str, dict[str, int]]] = {}
     for f in files:
         requests.update(parse_transcript(f))
+    return HarnessUsage(session_id, requests)
+
+
+def estimate_spend(usage: HarnessUsage, table: PriceTable) -> dict[str, Any]:
+    """Pure: Estimated Spend from normalized usage and an injected price table."""
     totals = {"input": 0, "write_5m": 0, "write_1h": 0, "read": 0, "output": 0}
     cost = 0.0
     unpriced: set[str] = set()
     models: set[str] = set()
-    for model, usage in requests.values():
-        for k, v in usage.items():
+    for model, counters in usage.requests.values():
+        for k, v in counters.items():
             totals[k] += v
         models.add(normalize_model_id(model))
-        prompt = usage["input"] + usage["write_5m"] + usage["write_1h"] + usage["read"]
+        prompt = counters["input"] + counters["write_5m"] + counters["write_1h"] + counters["read"]
         price = price_for(table, model, prompt)
         if price is None:
             unpriced.add(normalize_model_id(model))
         else:
-            cost += request_cost(price, usage)
+            cost += request_cost(price, counters)
     return {
-        "session_id": session_id,
-        "requests": len(requests),
+        "session_id": usage.session_id,
+        "requests": len(usage.requests),
         "models": sorted(models),
         "unpriced_models": sorted(unpriced),
         "tokens": totals,
         "estimated_cost_usd": round(cost, 4),
     }
+
+
+def session_estimated_spend(session_id: str, table: PriceTable, home: Path | None = None) -> dict[str, Any] | None:
+    """Convenience composition of the adapter and the pure estimator."""
+    usage = read_claude_usage(session_id, home)
+    return None if usage is None else estimate_spend(usage, table)
