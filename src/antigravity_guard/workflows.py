@@ -744,9 +744,14 @@ def detect_default_branch(repo_path: Path, *, timeout_sec: int = 10) -> str:
 
 
 def _run_git_cmd(repo_path: Path, *git_args: str, timeout_sec: int = 30) -> subprocess.CompletedProcess[str]:
-    return _git.run_git(repo_path, *git_args, timeout=timeout_sec) or subprocess.CompletedProcess(
-        ["git", *git_args], 1, "", "git command failed"
-    )
+    """Runs git via `_git.run_git`, raising instead of masking a timeout/OSError as a non-zero exit."""
+    proc = _git.run_git(repo_path, *git_args, timeout=timeout_sec)
+    if proc is None:
+        subcommand = " ".join(git_args[:2])
+        raise RuntimeError(
+            f"git {subcommand} could not run in {repo_path} (timed out after {timeout_sec}s or git unavailable)"
+        )
+    return proc
 
 
 def prepare_issue_worktree(

@@ -322,16 +322,20 @@ def _find_default_merge_base(repo_root: Path) -> str | None:
 
 
 def _is_ledger_dirty_or_branch_changed(repo_root: Path, ledger: Path) -> bool:
-    """Returns True if ledger is untracked/modified in working tree or changed on current branch."""
+    """Returns True if ledger is untracked/modified in working tree or changed on current branch.
+
+    Fails closed: if git cannot run, times out, or exits non-zero, the ledger is treated as changed so it is
+    re-verified rather than skipped as a clean historical ledger.
+    """
     rel = str(ledger.relative_to(repo_root))
     status = _git.run_git(repo_root, "status", "--porcelain", "--", rel, timeout=5)
-    if status is not None and status.returncode == 0 and status.stdout.strip():
+    if status is None or status.returncode != 0 or status.stdout.strip():
         return True
     merge_base = _find_default_merge_base(repo_root)
     if not merge_base:
         return False
     diff = _git.run_git(repo_root, "diff", "--name-only", f"{merge_base}..HEAD", "--", rel, timeout=5)
-    return diff is not None and diff.returncode == 0 and bool(diff.stdout.strip())
+    return diff is None or diff.returncode != 0 or bool(diff.stdout.strip())
 
 
 def _read_ledger_phase(ledger: Path) -> str:
@@ -412,8 +416,11 @@ def verify_issue_audits(
     return True, f"Verified {len(targets)} issue audit ledger(s) cleanly."
 
 
-def _session_commit_files(repo_root: Path, conv_id: str) -> list[str]:
-    """Lists non-bootstrap files touched in recent commits carrying an Antigravity/Claude/External session trailer."""
+def _session_commit_files(repo_root: Path, conv_id: str) -> list[str] | None:
+    """Lists files touched in recent commits carrying an Antigravity/Claude/External session trailer.
+
+    Returns None when git cannot run, times out, or exits non-zero, so callers can fail closed on unknown state.
+    """
     if not conv_id or not SESSION_ID_SAFE_RE.fullmatch(conv_id):
         return []
     merge_base = _find_default_merge_base(repo_root)
@@ -431,7 +438,7 @@ def _session_commit_files(repo_root: Path, conv_id: str) -> list[str]:
         timeout=10,
     )
     if res is None or res.returncode != 0:
-        return []
+        return None
     return [line.strip() for line in res.stdout.splitlines() if line.strip()]
 
 
@@ -456,7 +463,8 @@ def handle_stop_hook(stdin_text: str | None = None, harness: str | None = None) 
         return {}
     repo_root = _resolve_repo_root(str(raw_cwd))
     committed_files = _session_commit_files(repo_root, conv_id)
-    if not committed_files or is_bootstrap_only_paths(committed_files):
+    # None means git failed: fail closed and fall through to the audit check instead of assuming no commits.
+    if committed_files is not None and (not committed_files or is_bootstrap_only_paths(committed_files)):
         return {}
 
     ledgers = sorted((repo_root / ".infigraph" / "reviews").glob("issue_*_audit.json"))

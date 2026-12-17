@@ -99,3 +99,42 @@ def test_run_git_returns_none_on_timeout_or_oserror(
 
     assert res is None
     assert not any(var in captured_env for var in _git.GIT_HOOK_ENV_VARS)
+
+
+def test_ledger_dirty_check_fails_closed_when_git_unavailable(tmp_path: Path) -> None:
+    """A git timeout/OSError (`run_git` -> None) treats the ledger as changed instead of clean."""
+    from antigravity_guard import issue_audit
+
+    ledger = tmp_path / ".infigraph" / "reviews" / "issue_1_audit.json"
+    ledger.parent.mkdir(parents=True)
+    ledger.write_text("{}", encoding="utf-8")
+    with patch.object(_git, "run_git", return_value=None):
+        assert issue_audit._is_ledger_dirty_or_branch_changed(tmp_path, ledger) is True
+
+
+def test_ledger_dirty_check_fails_closed_on_nonzero_git_status(tmp_path: Path) -> None:
+    """A non-zero `git status` exit treats the ledger as changed instead of clean."""
+    from antigravity_guard import issue_audit
+
+    ledger = tmp_path / ".infigraph" / "reviews" / "issue_1_audit.json"
+    ledger.parent.mkdir(parents=True)
+    ledger.write_text("{}", encoding="utf-8")
+    failed = subprocess.CompletedProcess(["git"], 128, "", "fatal: not a git repository")
+    with patch.object(_git, "run_git", return_value=failed):
+        assert issue_audit._is_ledger_dirty_or_branch_changed(tmp_path, ledger) is True
+
+
+def test_session_commit_files_returns_none_when_git_unavailable(tmp_path: Path) -> None:
+    """`_session_commit_files` reports unknown state (None) rather than "no commits" when git fails."""
+    from antigravity_guard import issue_audit
+
+    with patch.object(_git, "run_git", return_value=None):
+        assert issue_audit._session_commit_files(tmp_path, "00000000-0000-4000-8000-000000000000") is None
+
+
+def test_workflows_run_git_cmd_raises_on_timeout_or_oserror(tmp_path: Path) -> None:
+    """`workflows._run_git_cmd` surfaces a git timeout/OSError instead of faking a non-zero exit."""
+    from antigravity_guard import workflows
+
+    with patch.object(_git, "run_git", return_value=None), pytest.raises(RuntimeError, match="could not run"):
+        workflows._run_git_cmd(tmp_path, "worktree", "add", timeout_sec=5)
