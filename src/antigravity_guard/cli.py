@@ -105,6 +105,13 @@ def _add_pr_commands(subparsers: argparse._SubParsersAction[argparse.ArgumentPar
         action="store_true",
         help="Validate .github/required-skills.json skill receipts",
     )
+    p_ver.add_argument(
+        "--trusted-base-ref",
+        type=str,
+        default=None,
+        metavar="REF",
+        help="With --verify-skill-receipts, also enforce REF's Enforcement Gates that this change weakens or removes",
+    )
     p_ver.add_argument("--timeout", type=int, default=DEFAULT_TIMEOUT_SEC, help="Subprocess timeout in seconds")
 
 
@@ -113,6 +120,13 @@ def _add_gate_commands(subparsers: argparse._SubParsersAction[argparse.ArgumentP
     p_skills.add_argument("--cwd", type=Path, default=None, help="Target repository directory")
     p_skills.add_argument("--staged-only", action="store_true", help="Inspect only git-staged files")
     p_skills.add_argument("--session-id", type=str, default=None, help="Filter fallback receipts by session ID")
+    p_skills.add_argument(
+        "--trusted-base-ref",
+        type=str,
+        default=None,
+        metavar="REF",
+        help="Also enforce REF's Enforcement Gates that this change weakens or removes (e.g. origin/main)",
+    )
 
     p_issue = subparsers.add_parser("verify-issue", help="Verify adversarial issue audit ledgers")
     p_issue.add_argument("--cwd", type=Path, default=None, help="Target repository directory")
@@ -225,6 +239,9 @@ def _post_pr_status(
 
 
 def _run_verify(args: argparse.Namespace) -> int:
+    if args.trusted_base_ref is not None and not args.verify_skill_receipts:
+        sys.stderr.write("--trusted-base-ref requires --verify-skill-receipts.\n")
+        return 2
     passed, msg, receipt_data, head_sha = verify_pr_telemetry(
         args.pr,
         args.repo,
@@ -233,7 +250,7 @@ def _run_verify(args: argparse.Namespace) -> int:
     )
     extra_msgs: list[str] = []
     if args.verify_skill_receipts:
-        ok_sk, sk_msg = verify_skills(Path.cwd(), staged_only=False)
+        ok_sk, sk_msg = verify_skills(Path.cwd(), staged_only=False, trusted_base_ref=args.trusted_base_ref)
         extra_msgs.append(sk_msg)
         passed = passed and ok_sk
     if args.verify_issue_audits:
@@ -249,7 +266,12 @@ def _run_verify(args: argparse.Namespace) -> int:
 
 
 def _run_verify_skills(args: argparse.Namespace) -> int:
-    ok, msg = verify_skills(args.cwd, staged_only=args.staged_only, session_id=args.session_id)
+    ok, msg = verify_skills(
+        args.cwd,
+        staged_only=args.staged_only,
+        session_id=args.session_id,
+        trusted_base_ref=args.trusted_base_ref,
+    )
     (sys.stdout if ok else sys.stderr).write(msg + "\n")
     return 0 if ok else 1
 
