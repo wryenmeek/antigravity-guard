@@ -49,6 +49,8 @@ pip install git+https://github.com/wryenmeek/antigravity-guard.git
 antigravity-guard sync-plugin --clean-legacy
 ```
 
+Re-run `sync-plugin --clean-legacy` after every CLI upgrade. `validate-plugin`, `sync-plugin`, and the `PreToolUse`/`PostToolUse` hooks print a non-blocking stderr warning when the installed plugin's `plugin.json` version differs from the running CLI, naming the fix: `sync-plugin --clean-legacy` when the plugin is older, `uv tool install --force .` when the CLI is older. The check reads one local file, makes no network call, and stays silent when the versions match or no plugin is installed.
+
 ### Claude Code
 
 The Claude Code harness reads `.claude-plugin/plugin.json` and `hooks/hooks.json`. Its hooks run the bare `antigravity-guard` command, so the CLI **must be on `PATH` for the shell Claude Code launches** (`pip install` into a venv that is not active, or an unexported `~/.local/bin`, is not enough). Verify with `command -v antigravity-guard`. If the binary is missing the hook command fails with exit 127, which Claude Code treats as a non-blocking error, so the guards silently do not run.

@@ -35,6 +35,7 @@ Quality, coding, and harness hook standards, architectural contracts, and releas
 5. **Issue Closure & Plugin Sync Discipline**:
    - PRs closing issues (`Closes #<N>`) must include an Issue Audit Ledger (`.infigraph/reviews/issue_<N>_audit.json`) in Verified Complete (`VERIFIED_COMPLETE`) Audit Phase corroborated by an `invoke_subagent` review, plus fresh Skill Receipts and Commit Receipt `validated-by:` trailers for all rules in `.github/required-skills.json`.
    - After merging to `main`, run `uv run antigravity-guard sync-plugin` and `uv tool install --force .` so local Antigravity and global CLI binaries stay in sync.
+   - Version parity is checked at runtime: `validate-plugin`, `sync-plugin`, and the `PreToolUse`/`PostToolUse` hooks warn on stderr (never blocking) when `~/.gemini/config/plugins/antigravity-guard/plugin.json` and the running CLI report different versions. Keep that check local-file-only and non-blocking (ADR-0001, ADR-0005).
 
 ---
 

@@ -28,7 +28,12 @@ from antigravity_guard.hooks import (
 )
 from antigravity_guard.issue_audit import handle_stop_hook, verify_issue_audits
 from antigravity_guard.issue_lint import lint_issue, lint_issues_batch, parse_issue_spec
-from antigravity_guard.plugin_sync import find_agy, sync_plugin_local, validate_plugin_bundle
+from antigravity_guard.plugin_sync import (
+    find_agy,
+    installed_plugin_version_drift,
+    sync_plugin_local,
+    validate_plugin_bundle,
+)
 from antigravity_guard.skill_audit import audit_skills, format_audit_report, init_required_skills
 from antigravity_guard.skill_discovery import discover_skills, format_discovery_report
 from antigravity_guard.skill_receipts import verify_skills
@@ -363,6 +368,7 @@ def _run_validate_plugin(args: argparse.Namespace) -> int:
         if args.strict and args.skip_agy and find_agy() is None:
             sys.stderr.write("NOTE: agy CLI not found; skipped `agy plugin validate --strict` (--skip-agy).\n")
         print(f"antigravity-guard plugin v{__version__} validated cleanly.")
+        _warn_installed_plugin_drift()
         return 0
     for err in errors:
         sys.stderr.write(f"ERROR: {err}\n")
@@ -372,6 +378,24 @@ def _run_validate_plugin(args: argparse.Namespace) -> int:
 def _run_sync_plugin(args: argparse.Namespace) -> int:
     res = sync_plugin_local(repo_root=args.repo_root, clean_legacy=args.clean_legacy)
     print(f"Synced antigravity-guard v{res['version']} -> {res['installed_dir']}")
+    _warn_installed_plugin_drift(Path(res["installed_dir"]))
+    return 0
+
+
+def _warn_installed_plugin_drift(install_dir: Path | None = None) -> None:
+    """Writes a non-blocking stderr warning when the installed plugin version differs from this CLI."""
+    try:
+        drift = installed_plugin_version_drift(install_dir)
+    except Exception:  # noqa: BLE001 - a diagnostic must never break the command or hook it runs in
+        return
+    if drift:
+        sys.stderr.write(drift + "\n")
+
+
+def _run_hook(handler: Callable[[str | None], None], harness: str | None) -> int:
+    """Runs a harness hook after the installed-plugin drift check; the check writes to stderr only."""
+    _warn_installed_plugin_drift()
+    handler(harness)
     return 0
 
 
@@ -389,8 +413,8 @@ def main() -> None:
         "audit-skills": lambda: _run_audit_skills(args),
         "init-skills": lambda: _run_init_skills(args),
         "discover-skills": lambda: _run_discover_skills(args),
-        "hook-pre-tool": lambda: (handle_pre_tool_hook(args.harness), 0)[1],
-        "hook-post-tool": lambda: (handle_post_tool_hook(args.harness), 0)[1],
+        "hook-pre-tool": lambda: _run_hook(handle_pre_tool_hook, args.harness),
+        "hook-post-tool": lambda: _run_hook(handle_post_tool_hook, args.harness),
         "hook-stop": lambda: (handle_stop_hook_cli(args.harness), 0)[1],
         "validate-plugin": lambda: _run_validate_plugin(args),
         "sync-plugin": lambda: _run_sync_plugin(args),
