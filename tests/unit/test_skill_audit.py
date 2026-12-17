@@ -158,3 +158,44 @@ def test_init_skills_creates_and_protects_config(tmp_path: Path) -> None:
     assert skill_receipts.validate_required_skills_config(tmp_path) == []
     assert cli._run_init_skills(argparse.Namespace(cwd=tmp_path, force=False)) == 1
     assert cli._run_init_skills(argparse.Namespace(cwd=tmp_path, force=True)) == 0
+
+
+def test_parse_recent_commits_counts_claude_and_external_session_trailers(
+    git_worktree_env: GitWorktreeFixture,
+) -> None:
+    """Claude- and External-Session-ID trailers count as session provenance, like Antigravity's."""
+    repo = git_worktree_env.repo_dir
+    bodies = {
+        "antigravity": "Antigravity-Session-ID: aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee",
+        "claude": "Claude-Session-ID: 899eca35-811d-4b5d-925b-63f76a8db31b",
+        "external": "External-Session-ID: ext-1234 (other-tool)",
+        "none": "no trailer here",
+    }
+    for name, trailer in bodies.items():
+        (repo / f"{name}.txt").write_text(name, encoding="utf-8")
+        _git(repo, "add", f"{name}.txt")
+        _git(repo, "commit", "-m", f"chore: {name}", "-m", trailer)
+
+    by_file = {c["files"][0]: c["has_session"] for c in skill_audit._parse_recent_commits(repo, 10) if c["files"]}
+    assert {f"{n}.txt": by_file[f"{n}.txt"] for n in bodies} == {
+        "antigravity.txt": True,
+        "claude.txt": True,
+        "external.txt": True,
+        "none.txt": False,
+    }
+
+
+def test_required_skills_cover_every_plugin_manifest_and_hook_file() -> None:
+    """Both the Antigravity and Claude Code plugin bundles must be matched by a rule in required-skills.json."""
+    from antigravity_guard.skill_receipts import _pattern_matches
+
+    repo_root = Path(__file__).resolve().parents[2]
+    rules = json.loads((repo_root / ".github" / "required-skills.json").read_text(encoding="utf-8"))["rules"]
+    plugin_files = [
+        "plugin/plugin.json",
+        "plugin/hooks.json",
+        ".claude-plugin/plugin.json",
+        "hooks/hooks.json",
+    ]
+    uncovered = [f for f in plugin_files if not any(_pattern_matches(f, r["pattern"]) for r in rules)]
+    assert uncovered == []

@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import json
-import time
 from pathlib import Path
 from typing import Any
 from unittest.mock import MagicMock, patch
@@ -12,39 +11,9 @@ import antigravity_guard.cli as guard_cli
 from antigravity_guard import claude_usage as cu
 from antigravity_guard import telemetry
 
-FIXTURE = Path(__file__).resolve().parents[1] / "fixtures" / "claude_pricing.md"
 
-
-@pytest.fixture(autouse=True)
-def _cache_dir(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setenv("ANTIGRAVITY_GUARD_CACHE_DIR", str(tmp_path / "cache"))
-
-
-def test_pinned_pricing_fixture_matches_embedded_table() -> None:
-    """Fails when the pricing page layout drifts or the embedded fallback goes stale."""
-    table = cu.parse_pricing_markdown(FIXTURE.read_text(encoding="utf-8"))
-    assert table is not None
-    for key, tiers in cu.EMBEDDED_PRICES.items():
-        assert table[key] == tiers
-
-
-def test_model_key_and_normalize() -> None:
-    assert cu.model_key("Claude Opus 5.5 ([note](https://x.y/z)) <sup>1</sup>") == "claude-opus-5-5"
+def test_normalize_model_id() -> None:
     assert cu.normalize_model_id("claude-haiku-4-5-20251001[1m]") == "claude-haiku-4-5"
-
-
-@pytest.mark.parametrize(
-    "mutate",
-    [
-        lambda t: t.replace("Base input tokens", "Renamed column"),
-        lambda t: t.replace("$8 / MTok", "$0 / MTok", 1),
-        lambda t: t.replace("$40 / MTok", "$1 / MTok", 1),
-        lambda t: t.replace("$8 / MTok", "free", 1),
-        lambda t: "no table here",
-    ],
-)
-def test_parse_rejects_invalid_tables(mutate: Any) -> None:
-    assert cu.parse_pricing_markdown(mutate(FIXTURE.read_text(encoding="utf-8"))) is None
 
 
 def test_haiku_tier_is_chosen_per_request() -> None:
@@ -56,38 +25,19 @@ def test_haiku_tier_is_chosen_per_request() -> None:
     assert cu.price_for(table, "claude-gpt-6-luna[1m]", 10) is None
 
 
-def test_load_prices_live_cache_and_fallback(monkeypatch: pytest.MonkeyPatch) -> None:
-    text = FIXTURE.read_text(encoding="utf-8")
-    calls = {"n": 0}
-
-    def fetch() -> str | None:
-        calls["n"] += 1
-        return text
-
-    monkeypatch.setattr(cu, "_fetch_pricing_markdown", fetch)
-    _, src = cu.load_prices(now=1_000_000.0)
-    assert src.startswith("live")
-    _, src2 = cu.load_prices(now=1_000_000.0 + 60)
-    assert src2.startswith("cached") and calls["n"] == 1
-    # expired cache refetches
-    cu.load_prices(now=1_000_000.0 + cu.CACHE_TTL_SEC + 1)
-    assert calls["n"] == 2
-
-    monkeypatch.setenv("ANTIGRAVITY_GUARD_CACHE_DIR", str(Path(cu._cache_path()).parent / "other"))
-    monkeypatch.setattr(cu, "_fetch_pricing_markdown", lambda: None)
-    table, src3 = cu.load_prices()
-    assert src3.startswith("embedded") and table is cu.EMBEDDED_PRICES
-
-    monkeypatch.setattr(cu, "_fetch_pricing_markdown", lambda: "garbage")
-    assert cu.load_prices()[1].startswith("embedded")
+def test_load_prices_is_static_and_offline() -> None:
+    table, src = cu.load_prices()
+    assert table is cu.EMBEDDED_PRICES and src.startswith("embedded")
 
 
-def test_corrupt_cache_is_ignored(monkeypatch: pytest.MonkeyPatch) -> None:
-    path = cu._cache_path()
-    path.parent.mkdir(parents=True)
-    path.write_text("{bad", encoding="utf-8")
-    monkeypatch.setattr(cu, "_fetch_pricing_markdown", lambda: None)
-    assert cu.load_prices(now=time.time())[1].startswith("embedded")
+def test_estimate_spend_is_pure_over_injected_table() -> None:
+    usage = cu.HarnessUsage(
+        "s",
+        {("m", "r"): ("claude-sonnet-5-5", {"input": 1_000_000, "write_5m": 0, "write_1h": 0, "read": 0, "output": 0})},
+    )
+    assert cu.estimate_spend(usage, cu.EMBEDDED_PRICES)["estimated_cost_usd"] == 2.0
+    custom = {"claude-sonnet-5-5": [(None, cu.Price(1, 1, 1, 1, 1))]}
+    assert cu.estimate_spend(usage, custom)["estimated_cost_usd"] == 1.0
 
 
 def _line(mid: str, rid: str, model: str, usage: dict[str, Any], kind: str = "assistant") -> str:

@@ -4,11 +4,13 @@ from __future__ import annotations
 
 import json
 import re
+import subprocess
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
 
+from antigravity_guard import _git
 from antigravity_guard.github import (
     fetch_all_ready_issue_numbers,
     fetch_blocked_by_via_gh,
@@ -165,6 +167,52 @@ def _check_strict_structure(body: str, matched_skills: list[str]) -> list[str]:
 def _skill_mentioned_in_body(skill: str, body_lower: str) -> bool:
     norm = _normalize_skill(skill)
     return skill.lower() in body_lower or norm in body_lower.replace("-", "_")
+
+
+def _fetch_issue_via_gh(issue_num: int, repo_root: Path, repo: str | None) -> dict[str, Any]:
+    """Fetches issue title, body, and labels via `gh issue view`."""
+    cmd = ["gh", "issue", "view", str(issue_num), "--json", "title,body,labels"]
+    if repo:
+        cmd.extend(["-R", repo])
+    res = subprocess.run(
+        cmd,
+        cwd=str(repo_root),
+        capture_output=True,
+        text=True,
+        timeout=15,
+        check=False,
+        env=_git.clean_env(),
+    )
+    if res.returncode != 0:
+        raise RuntimeError(res.stderr.strip() or f"gh issue view #{issue_num} failed with exit {res.returncode}")
+    data = json.loads(res.stdout)
+    if not isinstance(data, dict):
+        raise RuntimeError(f"Unexpected gh issue view payload for #{issue_num}")
+    return data
+
+
+def _fetch_blocked_by_via_gh(issue_num: int, repo_root: Path, repo_slug: str | None) -> set[int] | None:
+    """Fetches native GitHub `blocked_by` issue numbers via `gh api`, returning None if unavailable."""
+    if not repo_slug:
+        return None
+    res = subprocess.run(
+        ["gh", "api", f"repos/{repo_slug}/issues/{issue_num}/dependencies/blocked_by?per_page=100"],
+        cwd=str(repo_root),
+        capture_output=True,
+        text=True,
+        timeout=15,
+        check=False,
+        env=_git.clean_env(),
+    )
+    if res.returncode != 0:
+        return None
+    try:
+        items = json.loads(res.stdout)
+    except json.JSONDecodeError:
+        return None
+    if not isinstance(items, list):
+        return None
+    return {int(item["number"]) for item in items if isinstance(item, dict) and "number" in item}
 
 
 def _detect_single_cycle(start_num: int, direct_blockers: set[int], repo_root: Path, repo_slug: str | None) -> bool:

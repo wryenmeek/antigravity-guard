@@ -34,7 +34,7 @@ def test_cli_entrypoints_version_and_strict_plugin_validation() -> None:
         assert "antigravity-guard v2.1.0" in proc.stdout
 
     val_proc = subprocess.run(
-        [_cli_exe("antigravity-guard"), "validate-plugin", "--repo-root", str(REPO_ROOT), "--strict"],
+        [_cli_exe("antigravity-guard"), "validate-plugin", "--repo-root", str(REPO_ROOT), "--strict", "--skip-agy"],
         capture_output=True,
         text=True,
         check=False,

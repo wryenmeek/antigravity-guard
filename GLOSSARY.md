@@ -36,8 +36,12 @@ _Avoid_: bare receipt, skill log, review claim
 A verifiable summary attached to a pull request reporting billed token spend, prompt-cache efficiency, and complete commit-session coverage.
 _Avoid_: bare receipt, cost comment, spend log
 
+**Harness**:
+A coding-agent runtime that Antigravity Guard integrates with natively. Antigravity and Claude Code are the Harnesses.
+_Avoid_: tool, agent, platform, IDE
+
 **External Session Attestation**:
-Provenance credit given to commits authored by non-Antigravity coding tools so mixed-tool pull requests still achieve full session accountability.
+Provenance credit given to commits authored by coding tools that are not a Harness so mixed-tool pull requests still achieve full session accountability.
 _Avoid_: foreign commit, third-party receipt, manual override
 
 **Billed Tokens**:

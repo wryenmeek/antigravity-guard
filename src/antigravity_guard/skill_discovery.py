@@ -30,6 +30,7 @@ def _skill_roots(repo_root: Path | None, home: Path | None = None) -> list[tuple
         ("config", base_home / ".gemini" / "config" / "skills"),
         ("builtin", base_home / ".gemini" / "antigravity" / "builtin" / "skills"),
         ("agents", base_home / ".agents" / "skills"),
+        ("claude", base_home / ".claude" / "skills"),
     ]
     plugins_dir = base_home / ".gemini" / "config" / "plugins"
     if plugins_dir.is_dir():
@@ -37,8 +38,13 @@ def _skill_roots(repo_root: Path | None, home: Path | None = None) -> list[tuple
             skills_sub = plugin_dir / "skills"
             if skills_sub.is_dir():
                 roots.append(("plugin", skills_sub))
+    claude_cache = base_home / ".claude" / "plugins" / "cache"
+    if claude_cache.is_dir():
+        # Layout: cache/<marketplace>/<plugin>/<version>/skills
+        roots.extend(("claude-plugin", p) for p in sorted(claude_cache.glob("*/*/*/skills")) if p.is_dir())
     if repo_root is not None:
         roots.append(("repo", repo_root / ".github" / "skills"))
+        roots.append(("repo", repo_root / ".claude" / "skills"))
         roots.append(("repo", repo_root / "skills"))
     return roots
 

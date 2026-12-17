@@ -2,12 +2,12 @@
   "antigravity-guard-hook": {
     "PreToolUse": [
       {
-        "matcher": "run_command",
+        "matcher": "run_command|.*merge_pull_request",
         "hooks": [
           {
             "type": "command",
             "command": "antigravity-guard hook-pre-tool",
-            "timeout": 30
+            "timeout": 60
           }
         ]
       }

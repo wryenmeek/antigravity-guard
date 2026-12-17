@@ -18,6 +18,7 @@ from antigravity_guard.github import (
     get_repo_owner_and_name,
     get_unresolved_review_threads,
     post_commit_status,
+    resolve_pr_number,
 )
 from antigravity_guard.hooks import (
     handle_post_tool_hook,
@@ -27,7 +28,7 @@ from antigravity_guard.hooks import (
 )
 from antigravity_guard.issue_audit import handle_stop_hook, verify_issue_audits
 from antigravity_guard.issue_lint import lint_issue, lint_issues_batch, parse_issue_spec
-from antigravity_guard.plugin_sync import sync_plugin_local, validate_plugin_bundle
+from antigravity_guard.plugin_sync import find_agy, sync_plugin_local, validate_plugin_bundle
 from antigravity_guard.skill_audit import audit_skills, format_audit_report, init_required_skills
 from antigravity_guard.skill_discovery import discover_skills, format_discovery_report
 from antigravity_guard.skill_receipts import verify_skills
@@ -69,6 +70,7 @@ __all__ = [
     "parse_varints",
     "post_commit_status",
     "prune_merged_branches_and_worktrees",
+    "resolve_pr_number",
     "resolve_trusted_cwd",
     "sync_plugin_local",
     "validate_plugin_bundle",
@@ -159,13 +161,27 @@ def _add_maintenance_commands(subparsers: argparse._SubParsersAction[argparse.Ar
     p_prune.add_argument("--cwd", type=str, default=None, help="Target repository directory")
     p_prune.add_argument("--quiet", action="store_true", help="Suppress verbose output")
 
-    subparsers.add_parser("hook-pre-tool", help="Antigravity PreToolUse hook handler")
-    subparsers.add_parser("hook-post-tool", help="Antigravity PostToolUse hook handler")
-    subparsers.add_parser("hook-stop", help="Antigravity Stop hook handler")
+    for hook_cmd, hook_help in (
+        ("hook-pre-tool", "PreToolUse hook handler"),
+        ("hook-post-tool", "PostToolUse hook handler"),
+        ("hook-stop", "Stop hook handler"),
+    ):
+        p_hook = subparsers.add_parser(hook_cmd, help=hook_help)
+        p_hook.add_argument(
+            "--harness",
+            choices=("antigravity", "claude"),
+            default="antigravity",
+            help="Payload dialect of the calling harness (default: antigravity)",
+        )
 
     p_val = subparsers.add_parser("validate-plugin", help="Validate plugin manifest and assets")
     p_val.add_argument("--repo-root", type=Path, default=None, help="Repository root containing plugin/")
     p_val.add_argument("--strict", action="store_true", help="Enforce strict Marketplace/agy checks")
+    p_val.add_argument(
+        "--skip-agy",
+        action="store_true",
+        help="With --strict, skip `agy plugin validate` instead of failing when the agy CLI is not installed",
+    )
 
     p_sync = subparsers.add_parser("sync-plugin", help="Sync plugin/ locally and remove legacy plugin copy")
     p_sync.add_argument("--repo-root", type=Path, default=None, help="Repository root containing plugin/")
@@ -342,8 +358,10 @@ def _run_discover_skills(args: argparse.Namespace) -> int:
 
 
 def _run_validate_plugin(args: argparse.Namespace) -> int:
-    ok, errors = validate_plugin_bundle(repo_root=args.repo_root, strict=args.strict)
+    ok, errors = validate_plugin_bundle(repo_root=args.repo_root, strict=args.strict, require_agy=not args.skip_agy)
     if ok:
+        if args.strict and args.skip_agy and find_agy() is None:
+            sys.stderr.write("NOTE: agy CLI not found; skipped `agy plugin validate --strict` (--skip-agy).\n")
         print(f"antigravity-guard plugin v{__version__} validated cleanly.")
         return 0
     for err in errors:
@@ -371,9 +389,9 @@ def main() -> None:
         "audit-skills": lambda: _run_audit_skills(args),
         "init-skills": lambda: _run_init_skills(args),
         "discover-skills": lambda: _run_discover_skills(args),
-        "hook-pre-tool": lambda: (handle_pre_tool_hook(), 0)[1],
-        "hook-post-tool": lambda: (handle_post_tool_hook(), 0)[1],
-        "hook-stop": lambda: (handle_stop_hook_cli(), 0)[1],
+        "hook-pre-tool": lambda: (handle_pre_tool_hook(args.harness), 0)[1],
+        "hook-post-tool": lambda: (handle_post_tool_hook(args.harness), 0)[1],
+        "hook-stop": lambda: (handle_stop_hook_cli(args.harness), 0)[1],
         "validate-plugin": lambda: _run_validate_plugin(args),
         "sync-plugin": lambda: _run_sync_plugin(args),
     }

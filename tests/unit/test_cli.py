@@ -7,6 +7,7 @@ import io
 import json
 import os
 import subprocess
+import tempfile
 import unittest
 from unittest.mock import MagicMock, patch
 
@@ -14,6 +15,12 @@ import antigravity_telemetry.cli as cli
 
 
 class TestAntigravityTelemetryCli(unittest.TestCase):
+    def setUp(self):
+        # An unreadable review-thread query now fails closed, so tests that are not about threads stub it out.
+        patcher = patch.object(cli, "get_unresolved_review_threads", return_value=[])
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
     def test_extract_session_ids_from_text(self):
         text = (
             "feat: add feature\n\n"
@@ -166,6 +173,7 @@ class TestAntigravityTelemetryCli(unittest.TestCase):
             json.dumps(
                 {
                     "conversationId": "53ab9a5b-7ca6-4d25-9e39-21463c3bcd6b",
+                    "cwd": tempfile.gettempdir(),
                     "toolCall": {"name": "run_command", "args": {"CommandLine": "git " + 'commit -m "feat: initial"'}},
                 }
             )
@@ -318,7 +326,7 @@ class TestAntigravityTelemetryCli(unittest.TestCase):
         with patch("sys.stdin", io.StringIO(json.dumps(payload))):
             cli.handle_pre_tool_hook()
 
-        mock_verify.assert_called_once_with(20, repo="wryenmeek/discovered-repo")
+        mock_verify.assert_called_once_with(20, repo="wryenmeek/discovered-repo", timeout=8)
         output = json.loads(mock_stdout.getvalue())
         self.assertEqual(output["decision"], "allow")
 

@@ -130,6 +130,35 @@ def get_repo_owner_and_name(
     return _gh_repo_slug(trusted_cwd, timeout)
 
 
+def resolve_pr_number(
+    selector: str | None = None,
+    repo: str | None = None,
+    cwd: str | None = None,
+    timeout: int = DEFAULT_TIMEOUT_SEC,
+) -> int | None:
+    """Resolves the PR number `gh pr merge [<selector>]` would act on via `gh pr view`; None if unresolvable."""
+    cmd = ["gh", "pr", "view"]
+    if selector:
+        cmd.append(selector)
+    if repo:
+        cmd += ["--repo", repo]
+    cmd += ["--json", "number"]
+    kwargs: dict[str, Any] = {"timeout": timeout, "capture_output": True, "text": True, "check": False}
+    if cwd and os.path.isdir(cwd):
+        kwargs["cwd"] = cwd
+    try:
+        res = subprocess.run(cmd, **kwargs)
+    except Exception:
+        return None
+    if res.returncode != 0:
+        return None
+    with contextlib.suppress(json.JSONDecodeError, TypeError, ValueError):
+        number = json.loads(res.stdout).get("number")
+        if isinstance(number, int) and not isinstance(number, bool):
+            return number
+    return None
+
+
 def _decode_graphql_json(
     res: subprocess.CompletedProcess[str],
     pr_num: int,
@@ -204,20 +233,24 @@ def get_unresolved_review_threads(
     repo: str | None = None,
     timeout: int = DEFAULT_TIMEOUT_SEC,
 ) -> list[dict[str, Any]]:
-    """Fetches all PR review threads via GraphQL pagination and returns unresolved threads."""
+    """Fetches all PR review threads via GraphQL pagination and returns unresolved threads.
+
+    Fails closed: an unresolvable repository, a failed or malformed page, or a missing `pullRequest` raises
+    `RuntimeError`, because an empty list means "no unresolved threads" to the merge gate.
+    """
     owner, repo_name = get_repo_owner_and_name(repo, timeout=timeout)
     if not owner or not repo_name:
-        return []
+        raise RuntimeError(f"Could not resolve the repository to inspect PR #{pr_num} review threads")
 
     unresolved: list[dict[str, Any]] = []
     cursor: str | None = None
     while True:
         data = _run_graphql_page(owner, repo_name, pr_num, _REVIEW_THREADS_QUERY, cursor, timeout, "review threads")
         if data is None:
-            return unresolved if cursor is not None else []
-        pr_obj = data.get("data", {}).get("repository", {}).get("pullRequest")
+            raise RuntimeError(f"GitHub returned no usable response for PR #{pr_num} review threads")
+        pr_obj = (data.get("data") or {}).get("repository", {}).get("pullRequest")
         if not pr_obj:
-            break
+            raise RuntimeError(f"Missing pullRequest data in GraphQL response for PR #{pr_num} review threads")
         threads_obj = pr_obj.get("reviewThreads", {})
         unresolved.extend(_extract_unresolved_from_nodes(threads_obj.get("nodes", [])))
         page_info = threads_obj.get("pageInfo", {})

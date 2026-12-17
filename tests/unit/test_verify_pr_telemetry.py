@@ -10,9 +10,16 @@ import unittest
 from unittest.mock import MagicMock, patch
 
 import antigravity_telemetry.cli as vpr
+from antigravity_guard import github
 
 
 class TestVerifyPrTelemetry(unittest.TestCase):
+    def setUp(self):
+        # An unreadable review-thread query now fails closed, so tests that are not about threads stub it out.
+        patcher = patch.object(vpr, "get_unresolved_review_threads", return_value=[])
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
     def test_extract_session_ids_from_text(self):
         # Single session ID
         text1 = "feat: add feature\n\nAntigravity-Session-ID: 53ab9a5b-7ca6-4d25-9e39-21463c3bcd6b"
@@ -441,7 +448,7 @@ class TestVerifyPrTelemetry(unittest.TestCase):
             }
         }
         mock_run.return_value = MagicMock(returncode=0, stdout=json.dumps(graphql_resp))
-        unresolved = vpr.get_unresolved_review_threads(11, repo="wryenmeek/pp-docker")
+        unresolved = github.get_unresolved_review_threads(11, repo="wryenmeek/pp-docker")
         self.assertEqual(len(unresolved), 1)
         self.assertEqual(unresolved[0]["id"], "PRRT_open")
         self.assertEqual(unresolved[0]["author"], "user2")
@@ -550,6 +557,28 @@ class TestVerifyPrTelemetry(unittest.TestCase):
         passed_ok, msg_ok, _, _ = vpr.verify_pr_telemetry(32)
         self.assertTrue(passed_ok)
         self.assertIn("ANTIGRAVITY MERGE GUARD PASSED", msg_ok)
+        self.assertIn("2 committed session IDs verified", msg_ok)
+
+    @patch.object(vpr, "get_unresolved_review_threads", return_value=[])
+    @patch.object(vpr, "get_all_pr_commits_and_head")
+    @patch.object(vpr, "get_pr_comments")
+    def test_pass_message_counts_external_only_sessions(self, mock_comments, mock_commits, _mock_threads):
+        """A PR with only Claude/external sessions must not report '0 committed session IDs verified'."""
+        sid = "0ba7b819-f031-4b58-affb-e5bae59ff052"
+        mock_commits.return_value = (
+            [{"oid": "11111111aaaa", "messageHeadline": "feat", "messageBody": f"Claude-Session-ID: {sid}"}],
+            "headsha123",
+        )
+        receipt = {"covered_session_ids": [], "external_session_ids": [sid], "total_billed_tokens": 0}
+        mock_comments.return_value = [
+            {
+                "body": f"{vpr.RECEIPT_START}\n{json.dumps(receipt)}\n{vpr.RECEIPT_END}",
+                "authorAssociation": "OWNER",
+            }
+        ]
+        passed, msg, _, _ = vpr.verify_pr_telemetry(33)
+        self.assertTrue(passed)
+        self.assertIn("1 committed session IDs verified", msg)
 
     @patch("subprocess.run")
     @patch.object(vpr, "get_session_telemetry")
