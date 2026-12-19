@@ -10,6 +10,7 @@ from unittest.mock import patch
 
 import pytest
 
+from antigravity_guard import _git as git_mod
 from antigravity_guard import skill_receipts
 from antigravity_guard import workflows as wf
 
@@ -25,7 +26,7 @@ def _git(repo: Path, *args: str) -> None:
         ["git", "-C", str(repo), *args],
         check=True,
         capture_output=True,
-        env=skill_receipts._clean_env(),
+        env=git_mod.clean_env(),
     )
 
 
@@ -184,7 +185,7 @@ def test_fetch_pr_details_and_open_prs_error_fallbacks() -> None:
 
 
 def test_match_staged_skills_canonical(tmp_path: Path) -> None:
-    env = skill_receipts._clean_env()
+    env = git_mod.clean_env()
     subprocess.run(
         ["git", "-C", str(tmp_path), "init", "--initial-branch=main"],
         check=True,

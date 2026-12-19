@@ -10,6 +10,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 import antigravity_guard.cli as cli
+from antigravity_guard import _git as git_mod
 from antigravity_guard import git_worktree, hooks, issue_audit
 from tests.conftest import GitWorktreeFixture, _clean_git_env
 
@@ -276,7 +277,7 @@ def test_prune_skips_when_worktree_status_or_list_unreadable(tmp_path: Path) -> 
             return subprocess.CompletedProcess(["git"], 128, "", "fatal: unreadable")
         return subprocess.CompletedProcess(["git"], 0, "", "")
 
-    with patch.object(git_worktree, "_run_git", side_effect=_fake_status_fail):
+    with patch.object(git_mod, "run_git", side_effect=_fake_status_fail):
         res = git_worktree.prune_merged_branches_and_worktrees(str(repo_dir), quiet=True)
     assert res["pruned_branches"] == []
     assert res["pruned_worktrees"] == []
@@ -295,7 +296,7 @@ def test_prune_skips_when_worktree_status_or_list_unreadable(tmp_path: Path) -> 
             return None
         return subprocess.CompletedProcess(["git"], 0, "", "")
 
-    with patch.object(git_worktree, "_run_git", side_effect=_fake_list_fail):
+    with patch.object(git_mod, "run_git", side_effect=_fake_list_fail):
         res_list = git_worktree.prune_merged_branches_and_worktrees(str(repo_dir), quiet=True)
     assert res_list == {"pruned_branches": [], "pruned_worktrees": [], "pruned_ledgers": []}
     assert all(call[:2] not in {("worktree", "remove"), ("branch", "-D")} for call in list_calls)
@@ -330,7 +331,7 @@ def test_prune_single_candidate_fails_closed_on_worktree_remove_error(tmp_path: 
             return subprocess.CompletedProcess(["git"], 1, "", "error: cannot remove")
         return subprocess.CompletedProcess(["git"], 0, "", "")
 
-    with patch.object(git_worktree, "_run_git", side_effect=_fake_git):
+    with patch.object(git_mod, "run_git", side_effect=_fake_git):
         res = git_worktree.prune_merged_branches_and_worktrees(str(repo_dir), quiet=True)
 
     assert res["pruned_branches"] == []
@@ -361,7 +362,7 @@ def test_prune_single_candidate_fails_closed_on_worktree_remove_error(tmp_path: 
             return subprocess.CompletedProcess(["git"], 1, "", "error: cannot prune")
         return subprocess.CompletedProcess(["git"], 0, "", "")
 
-    with patch.object(git_worktree, "_run_git", side_effect=_fake_prune_fail):
+    with patch.object(git_mod, "run_git", side_effect=_fake_prune_fail):
         res_stale = git_worktree.prune_merged_branches_and_worktrees(str(repo_dir), quiet=True)
 
     assert res_stale["pruned_branches"] == []

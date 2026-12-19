@@ -4,14 +4,13 @@ from __future__ import annotations
 
 import json
 import re
-import subprocess
 from pathlib import Path
 from typing import Any
 
+from antigravity_guard import _git
 from antigravity_guard.skill_discovery import discover_skills
 from antigravity_guard.skill_receipts import (
     SESSION_TRAILER_ALTERNATION,
-    _clean_env,
     _normalize_skill_name,
     _pattern_matches,
     _resolve_repo_root,
@@ -25,15 +24,10 @@ _UNBOUNDED_GLOBS = frozenset({"*", "**", "**/*", "./**/*"})
 
 def _parse_recent_commits(repo_root: Path, limit: int) -> list[dict[str, Any]]:
     """Collects recent commit SHAs, bodies, and modified file lists in one git call."""
-    res = subprocess.run(
-        ["git", "-C", str(repo_root), "log", f"-n{limit}", "--name-only", "--format=__AGY_COMMIT__%n%H%x1f%B%x1f"],
-        capture_output=True,
-        text=True,
-        timeout=15,
-        check=False,
-        env=_clean_env(),
+    res = _git.run_git(
+        repo_root, "log", f"-n{limit}", "--name-only", "--format=__AGY_COMMIT__%n%H%x1f%B%x1f", timeout=15
     )
-    if res.returncode != 0:
+    if res is None or res.returncode != 0:
         return []
 
     commits: list[dict[str, Any]] = []
@@ -111,15 +105,8 @@ def format_audit_report(report: dict[str, Any]) -> str:
 
 def _git_tracked_files(repo_root: Path) -> list[str]:
     """Returns repository-relative tracked file paths via `git ls-files`."""
-    res = subprocess.run(
-        ["git", "-C", str(repo_root), "ls-files"],
-        capture_output=True,
-        text=True,
-        timeout=15,
-        check=False,
-        env=_clean_env(),
-    )
-    if res.returncode != 0:
+    res = _git.run_git(repo_root, "ls-files", timeout=15)
+    if res is None or res.returncode != 0:
         return []
     return [line.strip() for line in res.stdout.splitlines() if line.strip()]
 

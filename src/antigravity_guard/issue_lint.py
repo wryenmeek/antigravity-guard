@@ -10,6 +10,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
 
+from antigravity_guard import _git
 from antigravity_guard.github import (
     fetch_all_ready_issue_numbers,
     fetch_blocked_by_via_gh,
@@ -17,7 +18,6 @@ from antigravity_guard.github import (
     get_repo_owner_and_name,
 )
 from antigravity_guard.skill_receipts import (
-    _clean_env,
     _pattern_matches,
     _resolve_repo_root,
     validate_required_skills_config,
@@ -181,7 +181,7 @@ def _fetch_issue_via_gh(issue_num: int, repo_root: Path, repo: str | None) -> di
         text=True,
         timeout=15,
         check=False,
-        env=_clean_env(),
+        env=_git.clean_env(),
     )
     if res.returncode != 0:
         raise RuntimeError(res.stderr.strip() or f"gh issue view #{issue_num} failed with exit {res.returncode}")
@@ -202,7 +202,7 @@ def _fetch_blocked_by_via_gh(issue_num: int, repo_root: Path, repo_slug: str | N
         text=True,
         timeout=15,
         check=False,
-        env=_clean_env(),
+        env=_git.clean_env(),
     )
     if res.returncode != 0:
         return None
