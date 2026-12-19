@@ -84,6 +84,7 @@ Antigravity Guard is designed to work out of the box with minimal setup, but it 
 ### 2. Local Antigravity State & Skill Roots
 - **Conversation DBs & Transcripts:** `post` reads token/cache telemetry from `~/.gemini/antigravity/conversations/*.db` and the matching `antigravity-ide` and `antigravity-cli` directories (while `verify` validates the posted PR receipt against commit trailers, so CI needs no local DBs). `verify-issue` checks `~/.gemini/antigravity/brain/<session-id>/.system_generated/logs/transcript.jsonl` to corroborate subagent reviews (pass `--no-verify-transcripts` in CI).
 - **Plugin State:** `PostToolUse` writes receipts to `.github/hooks/state/skill-receipts.jsonl`, `$PLUGIN_DATA/skill-receipts.jsonl` (Claude Code: `$CLAUDE_PLUGIN_DATA`), and `SKILL_FOOTERS` inside the repository's git directory. In linked worktrees, receipts are checked across both the active worktree and primary checkout, and `SKILL_FOOTERS` are read from both the worktree and common git directories.
+- **Installed Plugin Version Parity:** `validate-plugin`, `sync-plugin`, and the `PreToolUse`/`PostToolUse` hooks compare the `version` in `~/.gemini/config/plugins/antigravity-guard/plugin.json` with the running CLI. On a mismatch they print one stderr warning that names the fix (`antigravity-guard sync-plugin --clean-legacy` when the plugin is older, `uv tool install --force .` when the CLI is older) and carry on: the check reads one local file, makes no network call, never changes a hook decision, and stays silent when the versions match or no plugin is installed.
 - **Skill Discovery Roots (`discover-skills`):** Scans `~/.gemini/config/skills/`, `~/.gemini/config/plugins/*/skills/`, `~/.gemini/antigravity/builtin/skills/`, `~/.agents/skills/`, `~/.claude/skills/`, `~/.claude/plugins/cache/*/*/*/skills/`, and repo-local `.github/skills/`, `.claude/skills/`, and `skills/`.
 
 ### 3. Repository & Git Workflow Conventions
@@ -107,5 +108,7 @@ Antigravity Guard is designed to work out of the box with minimal setup, but it 
   Repos without `.github/required-skills.json` or `.infigraph/` pass through `verify-skills` and `lint-issue` cleanly—you still get git safety and PR telemetry with zero friction.
 - **What if our team uses Claude Code or other tools alongside Antigravity?**  
   Commits carrying `Claude-Session-ID:` or `External-Session-ID:` trailers are recognized toward 100% PR provenance and listed in a separate external-session table on the PR report.
+- **Why do my hooks print an "installed plugin ... is older than the running CLI" warning?**  
+  The Antigravity plugin bundle in `~/.gemini/config/plugins/antigravity-guard/` and the `antigravity-guard` CLI on your `PATH` come from different releases. Run `antigravity-guard sync-plugin --clean-legacy` to reinstall the plugin, or `uv tool install --force .` from an up-to-date checkout if the CLI is the stale side. The warning never blocks a tool call.
 - **Where do I go next?**  
   See the [README](../README.md) for CLI commands, `.github/required-skills.json` schema, and GitHub Actions setup, or [CONTRIBUTING.md](../CONTRIBUTING.md) for contributor standards.

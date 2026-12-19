@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
 import subprocess
 import tomllib
@@ -158,6 +159,51 @@ def _ensure_symlink(target: Path, link_path: Path) -> None:
     link_path.symlink_to(target)
 
 
+_VERSION_RE = re.compile(r"^(\d+)\.(\d+)\.(\d+)")
+
+
+def default_install_dir() -> Path:
+    """Installed Antigravity plugin bundle location under the current user's home directory."""
+    return Path(os.path.expanduser("~/.gemini/config/plugins")) / "antigravity-guard"
+
+
+def _version_key(version: str) -> tuple[int, int, int] | None:
+    match = _VERSION_RE.match(version)
+    return (int(match[1]), int(match[2]), int(match[3])) if match else None
+
+
+def _drift_remediation(installed: str) -> tuple[str, str]:
+    """Names the fix for an installed plugin that lags, leads, or otherwise differs from this CLI."""
+    installed_key, cli_key = _version_key(installed), _version_key(__version__)
+    if installed_key is not None and cli_key is not None and installed_key < cli_key:
+        return "older than", "Run `antigravity-guard sync-plugin --clean-legacy` to reinstall the plugin."
+    if installed_key is not None and cli_key is not None and installed_key > cli_key:
+        return "newer than", "Upgrade the CLI, e.g. `uv tool install --force .` from an up-to-date checkout."
+    return "different from", (
+        "Run `antigravity-guard sync-plugin --clean-legacy`, or `uv tool install --force .` if the CLI is the stale side."
+    )
+
+
+def installed_plugin_version_drift(install_dir: Path | None = None) -> str | None:
+    """Returns a remediation warning when the installed plugin manifest version differs from this CLI.
+
+    Reads one local `plugin.json` and never touches the network. Matching versions and absent,
+    unreadable, or malformed installs return None so hook callers never block or change output.
+    """
+    manifest = (install_dir or default_install_dir()) / "plugin.json"
+    try:
+        installed = json.loads(manifest.read_text(encoding="utf-8")).get("version")
+    except (OSError, ValueError, AttributeError):
+        return None
+    if not isinstance(installed, str) or not installed.strip() or installed.strip() == __version__:
+        return None
+    relation, fix = _drift_remediation(installed.strip())
+    return (
+        f"[antigravity-guard] WARNING: installed plugin v{installed.strip()} ({manifest.parent}) is {relation} "
+        f"the running CLI v{__version__}. {fix}"
+    )
+
+
 def sync_plugin_local(
     repo_root: Path | None = None,
     target_config_dir: Path | None = None,
@@ -169,11 +215,7 @@ def sync_plugin_local(
     if not ok:
         raise RuntimeError("Plugin validation failed:\n" + "\n".join(f"  - {e}" for e in errors))
 
-    plugins_root = (
-        target_config_dir.parent
-        if target_config_dir is not None
-        else Path(os.path.expanduser("~/.gemini/config/plugins"))
-    )
+    plugins_root = target_config_dir.parent if target_config_dir is not None else default_install_dir().parent
     dest_dir = target_config_dir or (plugins_root / "antigravity-guard")
     dest_dir.parent.mkdir(parents=True, exist_ok=True)
     if dest_dir.exists():
