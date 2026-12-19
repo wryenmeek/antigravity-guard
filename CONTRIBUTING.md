@@ -10,7 +10,7 @@ Quality, coding, and harness hook standards, architectural contracts, and releas
 | :--- | :--- | :--- |
 | **Plugin Core & Engine** | `wryenmeek/antigravity-guard` | `src/antigravity_guard/*.py`, `pyproject.toml`, `action.yml` |
 | **Legacy Compatibility Shims** | `src/antigravity_telemetry/` | Module alias + `antigravity-telemetry` console entrypoint |
-| **Global Agent Rules** | `plugin/rules/AGENTS.md` | Commit receipts, merge guards, worktree & push discipline |
+| **Global Agent Rules** | `plugin/rules/AGENTS.md` | Commit receipts, skill receipts & issue audit gate, merge guards, worktree & push discipline, `ready-for-agent` governance, session cache & token efficiency |
 | **Skill Definitions** | `plugin/skills/antigravity-guard/SKILL.md` | CLI subcommands and workflow usage |
 | **Hook Manifests** | `plugin/hooks.json` (Antigravity), `hooks/hooks.json` (Claude Code) | `PreToolUse` and `PostToolUse` subscriptions in both; `Stop` is declared in the Claude manifest. `validate-plugin` checks version parity across `.claude-plugin/` and `plugin/` but only that `hooks/hooks.json` exists, so keep its matchers and timeouts in step with `plugin/hooks.json` by hand |
 | **Local Config & State** | `~/.gemini/config/plugins/antigravity-guard/` | Installed plugin bundle synced via `antigravity-guard sync-plugin` |

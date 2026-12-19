@@ -24,3 +24,12 @@
 - **Blast-Radius & Assumption Verification (`infigraph`):** Before transitioning an issue to `ready-for-agent` or publishing specs/tickets, run `infigraph` (`index`, `file-deps`, `search-code`, `impact`) on implicated files and symbols to validate assumptions, detect already-landed fixes, and document ripple effects.
 - **Skill Best-Practice Review:** Map implicated file patterns against `.github/required-skills.json`, read each matching `SKILL.md`, and remediate alignment gaps before marking `ready-for-agent`.
 - **Explicit Skill & Documentation Acceptance Criteria:** Every `ready-for-agent` issue/ticket must include acceptance criteria covering all matching required skills from `.github/required-skills.json`, any `### Skill Review Criteria`, and impacted documentation updates (e.g., `CODING_STANDARDS.md`, `GLOSSARY.md`, `docs/`, `README.md`, or explicit `N/A — no doc/standard/glossary changes`). Use `antigravity-guard lint-issue --issue <N>` (or `--issues` / `--all-ready --strict`) to validate before labeling, and annotate intentional HITL mentions only with `<!-- lint-issue: allow-hitl -->`.
+
+## 5. Session Cache & Token Efficiency
+
+- **Compact or Restart Long Threads:** Run `/compact` or start a fresh session pinned to one model once context nears ~150k tokens, between PRs, or after more than 30 minutes idle on a 200k+ thread. Cached re-reads of long threads dominate billed spend, and cache misses climb past 50% after 30 idle minutes (ADR 0011).
+- **One Model per Warm Thread:** To change models, start a fresh session; a mid-session switch re-sends the whole context uncached.
+- **Batch Subagent Calls:** Issue independent `invoke_subagent` calls (Claude Code: `Agent`/`Task`) together in a single turn so the parent wakes once for all results.
+- **Prefer Bundled Workflows for Fan-Outs:** Use `run_workflow` with a Bundled Workflow (`pr-triage`, `pre-commit-review`, `issue-readiness-audit`, `issue-implement`) for multi-item work; it runs deterministic I/O in Python before any model turn.
+- **Flash for Read-Only Triage:** Default read-only triage and log-scan subagents to `Model="flash"`; keep heavier models for edits and substantive reviews.
+- **Targeted Reads on Large Files:** For files over ~400 lines, locate symbols with `infigraph` (`search-code`, `file-deps`) or `grep`, then read only the needed line ranges.
