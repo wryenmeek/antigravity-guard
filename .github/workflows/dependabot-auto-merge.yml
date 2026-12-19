@@ -1,0 +1,102 @@
+# Merges Dependabot patch updates, but only after every other CI check on the
+# PR has finished and passed.
+#
+# - Only PRs opened by Dependabot from this repository.
+# - Only patch updates (version-update:semver-patch). A grouped PR that holds
+#   a minor or major update is left for a person.
+# - Waits for all other check runs and commit statuses on the PR's head commit.
+#   If any fails, or the PR has no checks at all, it does not merge.
+# - If the merge is blocked (for example a required review), it stops and runs
+#   again when someone submits a review.
+#
+# It uses the default GITHUB_TOKEN, so the merge commit does not start other
+# workflows on the default branch. Delete this file to turn it off.
+name: Dependabot auto-merge
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened]
+  pull_request_review:
+    types: [submitted]
+
+permissions:
+  contents: write
+  pull-requests: write
+  checks: read
+  statuses: read
+
+concurrency:
+  group: dependabot-auto-merge-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  automerge:
+    name: dependabot-auto-merge
+    if: >-
+      github.event.pull_request.user.login == 'dependabot[bot]' &&
+      github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - name: Read Dependabot metadata
+        id: meta
+        uses: dependabot/fetch-metadata@v2
+        with:
+          github-token: ${{ github.token }}
+
+      - name: Wait for CI, then merge
+        if: steps.meta.outputs.update-type == 'version-update:semver-patch'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          PR: ${{ github.event.pull_request.number }}
+          SHA: ${{ github.event.pull_request.head.sha }}
+          SELF: dependabot-auto-merge
+        run: |
+          set -euo pipefail
+          summary() { echo "$1" | tee -a "$GITHUB_STEP_SUMMARY"; }
+
+          # Give the other workflows time to register their checks.
+          sleep 60
+          waited=60
+          while true; do
+            runs=$(gh api "repos/$REPO/commits/$SHA/check-runs?per_page=100" \
+              --jq "[.check_runs[] | select(.name != \"$SELF\")]")
+            total=$(jq 'length' <<<"$runs")
+            pending=$(jq '[.[] | select(.status != "completed")] | length' <<<"$runs")
+            failed=$(jq '[.[] | select(.status == "completed") | select(.conclusion as $c | ["success","skipped","neutral"] | index($c) | not)] | length' <<<"$runs")
+            status=$(gh api "repos/$REPO/commits/$SHA/status" --jq '{n: .total_count, s: .state}')
+            status_n=$(jq '.n' <<<"$status")
+            status_s=$(jq -r '.s' <<<"$status")
+            total=$((total + status_n))
+
+            if [ "$failed" -gt 0 ] || { [ "$status_n" -gt 0 ] && [ "$status_s" != "success" ] && [ "$status_s" != "pending" ]; }; then
+              summary "Not merged: a CI check on $SHA did not pass."
+              exit 0
+            fi
+            if [ "$total" -gt 0 ] && [ "$pending" -eq 0 ] && { [ "$status_n" -eq 0 ] || [ "$status_s" = "success" ]; }; then
+              break
+            fi
+            if [ "$total" -eq 0 ] && [ "$waited" -ge 600 ]; then
+              summary "Not merged: no CI checks ran on $SHA, so nothing shows that the update is safe."
+              exit 0
+            fi
+            if [ "$waited" -ge 3000 ]; then
+              summary "Not merged: CI checks were still running after 50 minutes."
+              exit 0
+            fi
+            sleep 30
+            waited=$((waited + 30))
+          done
+
+          head=$(gh api "repos/$REPO/pulls/$PR" --jq '.head.sha')
+          if [ "$head" != "$SHA" ]; then
+            summary "Not merged: the PR changed while CI ran. A new run checks the new commit."
+            exit 0
+          fi
+
+          if gh api -X PUT "repos/$REPO/pulls/$PR/merge" -f merge_method=squash -f sha="$SHA" >/dev/null; then
+            summary "Merged #$PR after all CI checks passed."
+          else
+            summary "All CI checks passed, but GitHub did not allow the merge (for example, a required review is missing). This runs again when a review is submitted."
+          fi
