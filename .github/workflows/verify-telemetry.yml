@@ -35,4 +35,5 @@ jobs:
         with:
           pr-number: ${{ github.event.pull_request.number || github.event.issue.number || inputs.pr_number }}
           post-status: 'true'
+          pending-when-missing-report: 'true'
           github-token: ${{ secrets.GITHUB_TOKEN }}

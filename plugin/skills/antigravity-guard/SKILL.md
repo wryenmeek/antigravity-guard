@@ -16,7 +16,7 @@ antigravity-guard post --pr <PR_NUMBER> [--repo owner/repo] [--timeout 60]
 
 ### 2. Verify PR Pre-Merge Guard & CI Audits
 ```bash
-antigravity-guard verify --pr <PR_NUMBER> [--post-status] [--ignore-unresolved-comments] [--verify-issue-audits] [--verify-skill-receipts [--trusted-base-ref REF]] [--repo owner/repo] [--timeout 60]
+antigravity-guard verify --pr <PR_NUMBER> [--post-status] [--pending-when-missing-report] [--ignore-unresolved-comments] [--verify-issue-audits] [--verify-skill-receipts [--trusted-base-ref REF]] [--repo owner/repo] [--timeout 60]
 ```
 
 ### 3. Verify Local Skill Receipts, Issue Completion Ledgers & Triage Readiness
