@@ -155,7 +155,12 @@ Schema:
 
 - `enforcement: "gate"` (`Enforcement Gate`) blocks `git commit` / CI if any matched file lacks a fresh Skill Receipt.
 - `enforcement: "advisory"` (`Advisory Obligation`) records a mandatory review obligation without blocking commits; promote to `"gate"` once `antigravity-guard audit-skills --check-promotion` reports `PROMOTION_READY` ($\ge 80\%$ adoption across $\ge 3$ commits, `0` overrides, tight globs).
-- **Drift & Availability (`audit-skills`):** Fails closed on `missing_skills` or malformed rules (and on unhealthy `"gate"` rules—including unbounded globs or `< 80%` adoption—when `--check-promotion` is passed), and warns on `unlinked_skills`, `missing_transitive_deps`, `dead_globs`, and `uncovered_groups` (or fails closed on `unlinked_skills`, `missing_transitive_deps`, and `dead_globs` when `--strict` is passed; `uncovered_groups` remains informational).
+- **Drift & Availability (`audit-skills`):** Always fails on malformed rules and `missing_skills`. `--check-promotion` also fails on unhealthy `"gate"` rules (unbounded globs or `< 80%` adoption). Every other drift key is a warning by default, and `--strict` fails on all of them except `uncovered_groups`, which stays informational:
+  - `unlinked_skills`, `missing_transitive_deps`: configured skills that are not linked locally or are missing dependencies.
+  - `dead_globs`: patterns that match no tracked file.
+  - `broad_wildcards`: root-level catch-alls (`*`, `**`, `**/*`, `**/*.*`), or a pattern matching `>= 80%` of tracked files in a repository with `>= 10` tracked files.
+  - `overlapping_rules`: two rules that require the same skill on an identical pattern or on at least one common tracked file. Separate `"gate"` and `"advisory"` rules on one glob with disjoint skill lists are fine.
+  - `uncovered_groups`: file types that no rule covers.
 
 ---
 

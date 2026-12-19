@@ -20,6 +20,16 @@ from antigravity_guard.skill_receipts import (
 _VALIDATED_LINE_RE = re.compile(r"^validated-by:\s*(?P<skill>\S+)", re.IGNORECASE | re.MULTILINE)
 _SESSION_TRAILER_RE = re.compile(rf"^(?:{SESSION_TRAILER_ALTERNATION})-Session-ID:\s*\S+", re.IGNORECASE | re.MULTILINE)
 _UNBOUNDED_GLOBS = frozenset({"*", "**", "**/*", "./**/*"})
+_ROOT_CATCH_ALLS = _UNBOUNDED_GLOBS | {"**/*.*"}
+_BROAD_MIN_TRACKED_FILES = 10
+_BROAD_COVERAGE_RATIO = 0.8
+_STRICT_DRIFT_KEYS = (
+    "unlinked_skills",
+    "missing_transitive_deps",
+    "dead_globs",
+    "broad_wildcards",
+    "overlapping_rules",
+)
 
 
 def _parse_recent_commits(repo_root: Path, limit: int) -> list[dict[str, Any]]:
@@ -96,6 +106,8 @@ def format_audit_report(report: dict[str, Any]) -> str:
         ("missing_transitive_deps", "Missing transitive deps"),
         ("dead_globs", "Dead globs (0 tracked files)"),
         ("uncovered_groups", "Uncovered file groups"),
+        ("broad_wildcards", "Overly broad wildcards"),
+        ("overlapping_rules", "Overlapping same-skill rules"),
     ):
         vals = drift.get(key) or []
         if vals:
@@ -133,7 +145,60 @@ def _compute_drift(
         "missing_transitive_deps": sorted(missing_deps),
         "dead_globs": sorted(dead_globs),
         "uncovered_groups": sorted(uncovered),
+        "broad_wildcards": _find_broad_wildcards(rules, tracked_files),
+        "overlapping_rules": _find_overlapping_rules(rules, tracked_files),
     }
+
+
+def _find_broad_wildcards(rules: list[dict[str, Any]], tracked_files: list[str]) -> list[str]:
+    """Flags root-level catch-alls, and patterns matching >= 80% of tracked files in repos with >= 10 files."""
+    flagged: dict[str, str] = {}
+    total = len(tracked_files)
+    for rule in rules:
+        pattern = str(rule.get("pattern") or "").strip()
+        if not pattern or pattern in flagged:
+            continue
+        if pattern in _ROOT_CATCH_ALLS:
+            flagged[pattern] = f"{pattern} (root-level catch-all)"
+            continue
+        if total < _BROAD_MIN_TRACKED_FILES:
+            continue
+        matched = sum(1 for f in tracked_files if _pattern_matches(f, pattern))
+        if matched / total >= _BROAD_COVERAGE_RATIO:
+            flagged[pattern] = f"{pattern} (matches {matched}/{total} tracked files, {matched / total:.0%})"
+    return sorted(flagged.values())
+
+
+def _rule_skills(rule: dict[str, Any]) -> dict[str, str]:
+    """Maps a rule's normalized required skill names to their declared spelling."""
+    skills: dict[str, str] = {}
+    for raw in rule.get("required_skills", []):
+        name = str(raw).strip()
+        if name:
+            skills.setdefault(_normalize_skill_name(name), name)
+    return skills
+
+
+def _rules_share_files(pattern_a: str, pattern_b: str, tracked_files: list[str]) -> bool:
+    """True when both patterns are identical or match at least one common tracked file."""
+    return pattern_a == pattern_b or any(
+        _pattern_matches(f, pattern_a) and _pattern_matches(f, pattern_b) for f in tracked_files
+    )
+
+
+def _find_overlapping_rules(rules: list[dict[str, Any]], tracked_files: list[str]) -> list[str]:
+    """Flags rule pairs that require the same skill on an identical pattern or on shared tracked files."""
+    overlaps: list[str] = []
+    for i, rule_a in enumerate(rules):
+        for j in range(i + 1, len(rules)):
+            rule_b = rules[j]
+            skills_a, skills_b = _rule_skills(rule_a), _rule_skills(rule_b)
+            shared = sorted(skills_a[k] for k in skills_a.keys() & skills_b.keys())
+            pattern_a = str(rule_a.get("pattern") or "").strip()
+            pattern_b = str(rule_b.get("pattern") or "").strip()
+            if shared and _rules_share_files(pattern_a, pattern_b, tracked_files):
+                overlaps.append(f"rule #{i + 1} {pattern_a} / rule #{j + 1} {pattern_b}: {', '.join(shared)}")
+    return overlaps
 
 
 def _check_skill_availability(
@@ -214,7 +279,7 @@ def audit_skills(
     if check_promotion:
         passed = passed and all(r["gate_healthy"] for r in results)
     if strict:
-        passed = passed and not any(drift[k] for k in ("unlinked_skills", "missing_transitive_deps", "dead_globs"))
+        passed = passed and not any(drift[k] for k in _STRICT_DRIFT_KEYS)
 
     return passed, {
         "opted_in": True,
