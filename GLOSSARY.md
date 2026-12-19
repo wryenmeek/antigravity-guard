@@ -40,6 +40,14 @@ _Avoid_: bare receipt, cost comment, spend log
 A coding-agent runtime that Antigravity Guard integrates with natively. Antigravity and Claude Code are the Harnesses.
 _Avoid_: tool, agent, platform, IDE
 
+**Review Evidence**:
+The additive ledger record, tagged with its Harness, that identifies the child agent that independently verified an issue when the Harness has no Antigravity subagent conversation UUID.
+_Avoid_: harness evidence, agent proof, alt-UUID
+
+**Corroborator**:
+The per-Harness verifier that confirms Review Evidence refers to a real, independent child agent session, registered by Harness tag.
+_Avoid_: validator, checker, attestor
+
 **External Session Attestation**:
 Provenance credit given to commits authored by coding tools that are not a Harness so mixed-tool pull requests still achieve full session accountability.
 _Avoid_: foreign commit, third-party receipt, manual override
