@@ -60,7 +60,7 @@ jobs:
               req = urllib.request.Request(url, data=data, method=method)
               req.add_header("Authorization", f"Bearer {TOKEN}")
               req.add_header("Accept", "application/vnd.github+json")
-              with urllib.request.urlopen(req) as resp:
+              with urllib.request.urlopen(req, timeout=30) as resp:
                   text = resp.read().decode()
                   return json.loads(text) if text else None
 
@@ -113,8 +113,14 @@ jobs:
                   add_label(issue, "needs-priority")
 
           def already_commented(issue):
-              comments = call("GET", f"issues/{issue['number']}/comments?per_page=100")
-              return any(MARKER in (c.get("body") or "") for c in comments)
+              page = 1
+              while True:
+                  comments = call("GET", f"issues/{issue['number']}/comments?per_page=100&page={page}")
+                  if any(MARKER in (c.get("body") or "") for c in comments):
+                      return True
+                  if len(comments) < 100:
+                      return False
+                  page += 1
 
           def check_duplicates(issue, others):
               matches = [o for o in others if o["number"] != issue["number"] and similar(issue, o)]

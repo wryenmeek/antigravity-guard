@@ -5,8 +5,8 @@
 # (the same action as the "Update branch" button). It never merges a PR.
 #
 # Skipped: PRs from forks, Dependabot PRs (Dependabot rebases its own), and PRs
-# labeled `no-auto-update`. A PR with conflicts is listed in the job summary and
-# left alone.
+# labeled `no-auto-update`. A PR that cannot be updated (for example, it has
+# conflicts) is listed in the job summary with GitHub's reason and left alone.
 #
 # Note: a push made with the default GITHUB_TOKEN does not start other
 # workflows, so CI does not rerun on the updated branch. To rerun CI, add a
@@ -47,14 +47,17 @@ jobs:
                       | select([.labels[].name] | index("no-auto-update") | not)
                       | [.number, .head.sha] | @tsv' |
           while IFS=$'\t' read -r number sha; do
-            behind=$(gh api "repos/$REPO/compare/$sha...$BASE" --jq '.ahead_by')
+            if ! behind=$(gh api "repos/$REPO/compare/$sha...$BASE" --jq '.ahead_by' 2>&1); then
+              echo "- #$number: skipped; could not compare with $BASE: ${behind//$'\n'/ }" >> "$summary"
+              continue
+            fi
             if [ "$behind" = "0" ]; then
               continue
             fi
-            if gh api -X PUT "repos/$REPO/pulls/$number/update-branch" \
-                 -f expected_head_sha="$sha" --silent 2>/dev/null; then
+            if out=$(gh api -X PUT "repos/$REPO/pulls/$number/update-branch" \
+                 -f expected_head_sha="$sha" --silent 2>&1); then
               echo "- #$number: updated ($behind commits behind)" >> "$summary"
             else
-              echo "- #$number: could not update; it may have conflicts" >> "$summary"
+              echo "- #$number: not updated: ${out//$'\n'/ }" >> "$summary"
             fi
           done

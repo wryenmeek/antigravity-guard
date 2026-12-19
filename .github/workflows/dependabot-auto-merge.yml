@@ -2,15 +2,19 @@
 # PR has finished and passed.
 #
 # - Only PRs opened by Dependabot from this repository.
-# - Only patch updates (version-update:semver-patch). A grouped PR that holds
-#   a minor or major update is left for a person.
+# - Only patch updates: every "update-type" line in Dependabot's commit message
+#   must be version-update:semver-patch. A grouped PR that holds a minor or
+#   major update is left for a person.
+# - Never PRs that change .github/workflows/ (GitHub Actions updates): the
+#   default token may not merge workflow changes, so those wait for a person.
 # - Waits for all other check runs and commit statuses on the PR's head commit.
 #   If any fails, or the PR has no checks at all, it does not merge.
 # - If the merge is blocked (for example a required review), it stops and runs
 #   again when someone submits a review.
 #
-# It uses the default GITHUB_TOKEN, so the merge commit does not start other
-# workflows on the default branch. Delete this file to turn it off.
+# It uses only the gh CLI, with no third-party actions. It uses the default
+# GITHUB_TOKEN, so the merge commit does not start other workflows on the
+# default branch. Delete this file to turn it off.
 name: Dependabot auto-merge
 
 on:
@@ -38,14 +42,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 60
     steps:
-      - name: Read Dependabot metadata
-        id: meta
-        uses: dependabot/fetch-metadata@v2
-        with:
-          github-token: ${{ github.token }}
-
-      - name: Wait for CI, then merge
-        if: steps.meta.outputs.update-type == 'version-update:semver-patch'
+      - name: Wait for CI, then merge patch updates
         env:
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
@@ -56,12 +53,27 @@ jobs:
           set -euo pipefail
           summary() { echo "$1" | tee -a "$GITHUB_STEP_SUMMARY"; }
 
+          # Patch updates only, read from Dependabot's commit metadata.
+          types=$(gh api --paginate "repos/$REPO/pulls/$PR/commits?per_page=100" \
+            --jq '.[].commit.message' | sed -n 's/^ *update-type: *//p' | sort -u)
+          if [ "$types" != "version-update:semver-patch" ]; then
+            summary "Not merged: not a patch-only update (${types:-no update type found})."
+            exit 0
+          fi
+
+          # Workflow changes need a person: the default token may not merge them.
+          if gh api --paginate "repos/$REPO/pulls/$PR/files?per_page=100" --jq '.[].filename' \
+               | grep -q '^\.github/workflows/'; then
+            summary "Not merged: this update changes .github/workflows/, so a person merges it."
+            exit 0
+          fi
+
           # Give the other workflows time to register their checks.
           sleep 60
           waited=60
           while true; do
-            runs=$(gh api "repos/$REPO/commits/$SHA/check-runs?per_page=100" \
-              --jq "[.check_runs[] | select(.name != \"$SELF\")]")
+            runs=$(gh api --paginate "repos/$REPO/commits/$SHA/check-runs?per_page=100" \
+              --jq ".check_runs[] | select(.name != \"$SELF\")" | jq -s '.')
             total=$(jq 'length' <<<"$runs")
             pending=$(jq '[.[] | select(.status != "completed")] | length' <<<"$runs")
             failed=$(jq '[.[] | select(.status == "completed") | select(.conclusion as $c | ["success","skipped","neutral"] | index($c) | not)] | length' <<<"$runs")
