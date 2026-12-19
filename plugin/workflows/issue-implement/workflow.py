@@ -407,7 +407,14 @@ else:
                     f"- For `.py` artifacts: exact top-level `def`/`async def`/`class` or `Class.method` names "
                     f"defined in that `artifact` file.\n"
                     f"- For non-`.py` artifacts (e.g. `.md`): exact literal substrings present in that "
-                    f"`artifact` file, or `[]`."
+                    f"`artifact` file, or `[]`.\n"
+                    f"Also check that numeric constants/defaults in the diff (e.g. timeouts, limits) "
+                    f"match the exact values specified in the issue, and flag any newly added private "
+                    f"helpers that duplicate existing helpers in sibling modules.\n"
+                    f"Finding severity: `high`/`medium` findings block and trigger a remediation round; "
+                    f"`low` is advisory only. Report a constant/default that contradicts a value the issue "
+                    f"states as `medium`; do not flag values the issue leaves unspecified. Report a duplicated "
+                    f"private helper as `low` unless an acceptance criterion requires reusing the existing helper."
                 )
                 auditor = agent(
                     auditor_standing,

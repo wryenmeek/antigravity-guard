@@ -51,7 +51,7 @@ antigravity-guard sync-plugin [--repo-root PATH] [--clean-legacy]
 
 ### 6. Bundled Workflows (`run_workflow`)
 Read the target workflow's `workflow.json` under `~/.gemini/config/plugins/antigravity-guard/workflows/<name>/` for the authoritative `Args` schema, then invoke `run_workflow(ScriptPath=..., Args=...)` to keep heavy fan-out work out of parent context:
-- **Multi-PR Triage** (`pr-triage/workflow.py`): Concurrently pre-fetches open PRs across repos, short-circuits clean drafts, and fans out 1-turn `flash` `research` agents.
+- **Multi-PR Triage** (`pr-triage/workflow.py`): Concurrently pre-fetches open PRs across repos, short-circuits clean drafts, and fans out 1-turn `flash` `research` agents. (Read-only discovery; to review an open PR's diff against standards and spec, use `/code-review <PR>` or `ce-code-review`.)
 - **Pre-Commit Multi-Skill Review** (`pre-commit-review/workflow.py`): Runs fail-fast pre-checks, matches staged files via `.github/required-skills.json`, pre-slices diffs, and fans out stateful model-tiered reviewers.
 - **Batch Issue Readiness Audit** (`issue-readiness-audit/workflow.py`): Runs in-process `lint-issue` + referenced-path checks, then fans out parallel `flash` `research` agents.
 - **Ready-for-Agent Issue Implementation** (`issue-implement/workflow.py`): Selects an explicit or top unblocked `ready-for-agent` issue, implements acceptance criteria in an isolated worktree via a stateful implementer, runs parallel model-tiered skill reviews + adversarial AC audit with warm-cache re-verification, writes a validated audit ledger, and opens a PR.
