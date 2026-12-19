@@ -26,6 +26,10 @@ inputs:
     description: 'Enforce .github/required-skills.json skill receipt verification'
     required: false
     default: 'false'
+  trusted-base-ref:
+    description: 'Opt-in: git ref (e.g. origin/main) whose Enforcement Gates still apply to changed files when the PR weakens or removes them. Requires verify-skill-receipts and a checkout with fetch-depth: 0'
+    required: false
+    default: ''
 
 runs:
   using: 'composite'
@@ -53,6 +57,7 @@ runs:
         INPUT_POST_STATUS: ${{ inputs.post-status }}
         INPUT_VERIFY_ISSUE_AUDITS: ${{ inputs.verify-issue-audits }}
         INPUT_VERIFY_SKILL_RECEIPTS: ${{ inputs.verify-skill-receipts }}
+        INPUT_TRUSTED_BASE_REF: ${{ inputs.trusted-base-ref }}
       run: |
         ARGS=(--pr "$INPUT_PR_NUMBER")
         if [ -n "$INPUT_REPO" ]; then
@@ -66,5 +71,8 @@ runs:
         fi
         if [ "$INPUT_VERIFY_SKILL_RECEIPTS" = "true" ]; then
           ARGS+=(--verify-skill-receipts)
+        fi
+        if [ -n "$INPUT_TRUSTED_BASE_REF" ]; then
+          ARGS+=(--trusted-base-ref "$INPUT_TRUSTED_BASE_REF")
         fi
         antigravity-guard verify "${ARGS[@]}"

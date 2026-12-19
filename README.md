@@ -49,6 +49,8 @@ pip install git+https://github.com/wryenmeek/antigravity-guard.git
 antigravity-guard sync-plugin --clean-legacy
 ```
 
+Re-run `sync-plugin --clean-legacy` after every CLI upgrade. `validate-plugin`, `sync-plugin`, and the `PreToolUse`/`PostToolUse` hooks print a non-blocking stderr warning when the installed plugin's `plugin.json` version differs from the running CLI, naming the fix: `sync-plugin --clean-legacy` when the plugin is older, `uv tool install --force .` when the CLI is older. The check reads one local file, makes no network call, and stays silent when the versions match or no plugin is installed.
+
 ### Claude Code
 
 The Claude Code harness reads `.claude-plugin/plugin.json` and `hooks/hooks.json`. Its hooks run the bare `antigravity-guard` command, so the CLI **must be on `PATH` for the shell Claude Code launches** (`pip install` into a venv that is not active, or an unexported `~/.local/bin`, is not enough). Verify with `command -v antigravity-guard`. If the binary is missing the hook command fails with exit 127, which Claude Code treats as a non-blocking error, so the guards silently do not run.
@@ -86,14 +88,36 @@ Both `@v2` and backwards-compatible `@v1` tags are maintained automatically:
     github-token: ${{ secrets.GITHUB_TOKEN }}
 ```
 
+### Trusted-Base Enforcement Gates (opt-in)
+
+By default `verify-skill-receipts` reads `.github/required-skills.json` from the checked-out PR, so a PR could downgrade a `"gate"` rule to `"advisory"` (or delete the rule or the whole file) and change the files it governs in the same PR. Set `trusted-base-ref` to also apply the base branch's Enforcement Gates:
+
+```yaml
+- uses: actions/checkout@v4
+  with:
+    fetch-depth: 0   # the base ref and the merge base must be present
+- name: Verify Antigravity Guard
+  uses: wryenmeek/antigravity-guard@v2
+  with:
+    pr-number: ${{ github.event.pull_request.number }}
+    verify-skill-receipts: 'true'
+    trusted-base-ref: origin/${{ github.base_ref }}
+```
+
+- **What it checks:** every `(pattern, skill)` pair from a base `"gate"` rule that the PR's config no longer gates with the same pattern (downgraded, removed, re-scoped, or the file deleted) still applies to files the PR adds, modifies, copies, or renames since its merge base with the ref. Kept and tightened rules, base `"advisory"` rules, and unchanged files add nothing.
+- **Evidence:** the same Skill Receipts and `validated-by:` Commit Receipt trailers as `verify-skill-receipts`, with the same freshness rules.
+- **Fails closed:** when the ref cannot be resolved, has no merge base with `HEAD` (for example a shallow clone), or holds an invalid `.github/required-skills.json`.
+- **Recovery:** record fresh Skill Receipts (or `validated-by:` trailers) for the listed skills, or keep the base rule unchanged. A rule change takes effect for later PRs once it is on the base branch.
+- Leaving `trusted-base-ref` empty keeps the existing `@v1`/`@v2` behavior.
+
 ---
 
 ## CLI Reference
 
 ```bash
 antigravity-guard post --pr <PR_NUMBER> [--repo owner/repo] [--timeout 60]
-antigravity-guard verify --pr <PR_NUMBER> [--post-status] [--ignore-unresolved-comments] [--verify-issue-audits] [--verify-skill-receipts] [--repo owner/repo] [--timeout 60]
-antigravity-guard verify-skills [--cwd PATH] [--staged-only] [--session-id UUID]
+antigravity-guard verify --pr <PR_NUMBER> [--post-status] [--ignore-unresolved-comments] [--verify-issue-audits] [--verify-skill-receipts [--trusted-base-ref REF]] [--repo owner/repo] [--timeout 60]
+antigravity-guard verify-skills [--cwd PATH] [--staged-only] [--session-id UUID] [--trusted-base-ref REF]
 antigravity-guard discover-skills [--cwd PATH] [--link-missing] [--json]
 antigravity-guard audit-skills [--cwd PATH] [--limit 30] [--check-promotion] [--strict] [--json]
 antigravity-guard init-skills [--cwd PATH] [--force] [--auto]
@@ -137,7 +161,12 @@ Schema:
 
 - `enforcement: "gate"` (`Enforcement Gate`) blocks `git commit` / CI if any matched file lacks a fresh Skill Receipt.
 - `enforcement: "advisory"` (`Advisory Obligation`) records a mandatory review obligation without blocking commits; promote to `"gate"` once `antigravity-guard audit-skills --check-promotion` reports `PROMOTION_READY` ($\ge 80\%$ adoption across $\ge 3$ commits, `0` overrides, tight globs).
-- **Drift & Availability (`audit-skills`):** Fails closed on `missing_skills` or malformed rules (and on unhealthy `"gate"` rules—including unbounded globs or `< 80%` adoption—when `--check-promotion` is passed), and warns on `unlinked_skills`, `missing_transitive_deps`, `dead_globs`, and `uncovered_groups` (or fails closed on `unlinked_skills`, `missing_transitive_deps`, and `dead_globs` when `--strict` is passed; `uncovered_groups` remains informational).
+- **Drift & Availability (`audit-skills`):** Always fails on malformed rules and `missing_skills`. `--check-promotion` also fails on unhealthy `"gate"` rules (unbounded globs or `< 80%` adoption). Every other drift key is a warning by default, and `--strict` fails on all of them except `uncovered_groups`, which stays informational:
+  - `unlinked_skills`, `missing_transitive_deps`: configured skills that are not linked locally or are missing dependencies.
+  - `dead_globs`: patterns that match no tracked file.
+  - `broad_wildcards`: root-level catch-alls (`*`, `**`, `**/*`, `**/*.*`), or a pattern matching `>= 80%` of tracked files in a repository with `>= 10` tracked files.
+  - `overlapping_rules`: two rules that require the same skill on an identical pattern or on at least one common tracked file. Separate `"gate"` and `"advisory"` rules on one glob with disjoint skill lists are fine.
+  - `uncovered_groups`: file types that no rule covers.
 
 ---
 

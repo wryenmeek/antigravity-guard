@@ -61,8 +61,21 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG_NAME: ${{ github.ref_name }}
+          REPO: ${{ github.repository }}
         run: |
-          gh release create "$TAG_NAME" dist/* --verify-tag --title "$TAG_NAME" --generate-notes
+          # Generated notes first, then a fixed Documentation & CLI Reference section pinned to this tag.
+          NOTES_FILE="${RUNNER_TEMP}/release-notes.md"
+          gh api "repos/${REPO}/releases/generate-notes" -f tag_name="$TAG_NAME" --jq .body > "$NOTES_FILE"
+          DOCS="https://github.com/${REPO}/blob/${TAG_NAME}"
+          {
+            printf '\n## Documentation & CLI Reference\n\n'
+            printf -- '- [User Guide](%s/docs/USER_GUIDE.md)\n' "$DOCS"
+            printf -- '- [CLI Reference](%s/README.md#cli-reference)\n' "$DOCS"
+            printf -- '- [Antigravity Guard skill](%s/plugin/skills/antigravity-guard/SKILL.md)\n' "$DOCS"
+            printf -- '- [Contributing guide](%s/CONTRIBUTING.md)\n' "$DOCS"
+            printf -- "- Run \`antigravity-guard --help\` (or \`antigravity-guard <command> --help\`) for every command and option.\n"
+          } >> "$NOTES_FILE"
+          gh release create "$TAG_NAME" dist/* --verify-tag --title "$TAG_NAME" --notes-file "$NOTES_FILE"
 
       - name: Update floating major compatibility tags (v1 & v2)
         run: |

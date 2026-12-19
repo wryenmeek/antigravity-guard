@@ -16,12 +16,12 @@ antigravity-guard post --pr <PR_NUMBER> [--repo owner/repo] [--timeout 60]
 
 ### 2. Verify PR Pre-Merge Guard & CI Audits
 ```bash
-antigravity-guard verify --pr <PR_NUMBER> [--post-status] [--ignore-unresolved-comments] [--verify-issue-audits] [--verify-skill-receipts] [--repo owner/repo] [--timeout 60]
+antigravity-guard verify --pr <PR_NUMBER> [--post-status] [--ignore-unresolved-comments] [--verify-issue-audits] [--verify-skill-receipts [--trusted-base-ref REF]] [--repo owner/repo] [--timeout 60]
 ```
 
 ### 3. Verify Local Skill Receipts, Issue Completion Ledgers & Triage Readiness
 ```bash
-antigravity-guard verify-skills [--cwd PATH] [--staged-only] [--session-id UUID]
+antigravity-guard verify-skills [--cwd PATH] [--staged-only] [--session-id UUID] [--trusted-base-ref REF]
 antigravity-guard discover-skills [--cwd PATH] [--link-missing] [--json]
 antigravity-guard audit-skills [--cwd PATH] [--limit 30] [--check-promotion] [--strict] [--json]
 antigravity-guard init-skills [--cwd PATH] [--force] [--auto]
@@ -41,17 +41,18 @@ antigravity-guard lint-issue [--cwd PATH] (--issue N | --issues SPEC | --all-rea
 antigravity-guard prune [--cwd <PATH>] [--quiet]
 antigravity-guard validate-plugin [--repo-root PATH] [--strict] [--skip-agy]
 antigravity-guard sync-plugin [--repo-root PATH] [--clean-legacy]
+antigravity-guard version
 ```
 
 ### 5. Skill Governance, Promotion & Glob Sizing Rubric
-- **Setup & Discovery (`.github/required-skills.json`):** Run `antigravity-guard discover-skills --link-missing` to inventory local roots and symlink `~/.agents/skills/` clusters, then `antigravity-guard init-skills --auto` to generate repo-tailored rules (`"gate"` or `"advisory"`). Run `audit-skills --strict` to catch dead globs, missing skills, or missing transitive deps.
+- **Setup & Discovery (`.github/required-skills.json`):** Run `antigravity-guard discover-skills --link-missing` to inventory local roots and symlink `~/.agents/skills/` clusters, then `antigravity-guard init-skills --auto` to generate repo-tailored rules (`"gate"` or `"advisory"`). Run `audit-skills --strict` to catch dead globs, missing skills, missing transitive deps, overly broad wildcards (root catch-alls or `>= 80%` of tracked files), and overlapping same-skill rules.
 - **Advisory → Gate Promotion (`audit-skills --check-promotion`):** Promote an `advisory` rule to `gate` only after $\ge 80\%$ adoption across $\ge 3$ commits/PRs, `0` manual overrides, clean CI runs, and tight globs.
 - **Glob Sizing:** Balance *co-change coupling* (avoid missing related files) against *relevance dilution* (avoid unbounded `**/*` wildcards that cause context thrashing). Prefer scoped brace globs like `src/**/*.{js,ts}`.
 - **Husky v9 Integration:** In Node/TS repos using Husky v9 (`npm install` resets `core.hooksPath` to `.husky/`), enforce `Antigravity-Session-ID:` UUIDv4 trailers inside `.husky/commit-msg` rather than `git config core.hooksPath .githooks`.
 
 ### 6. Bundled Workflows (`run_workflow`)
 Read the target workflow's `workflow.json` under `~/.gemini/config/plugins/antigravity-guard/workflows/<name>/` for the authoritative `Args` schema, then invoke `run_workflow(ScriptPath=..., Args=...)` to keep heavy fan-out work out of parent context:
-- **Multi-PR Triage** (`pr-triage/workflow.py`): Concurrently pre-fetches open PRs across repos, short-circuits clean drafts, and fans out 1-turn `flash` `research` agents.
+- **Multi-PR Triage** (`pr-triage/workflow.py`): Concurrently pre-fetches open PRs across repos, short-circuits clean drafts, and fans out 1-turn `flash` `research` agents. (Read-only discovery; to review an open PR's diff against standards and spec, use `/code-review <PR>` or `ce-code-review`.)
 - **Pre-Commit Multi-Skill Review** (`pre-commit-review/workflow.py`): Runs fail-fast pre-checks, matches staged files via `.github/required-skills.json`, pre-slices diffs, and fans out stateful model-tiered reviewers.
 - **Batch Issue Readiness Audit** (`issue-readiness-audit/workflow.py`): Runs in-process `lint-issue` + referenced-path checks, then fans out parallel `flash` `research` agents.
 - **Ready-for-Agent Issue Implementation** (`issue-implement/workflow.py`): Selects an explicit or top unblocked `ready-for-agent` issue, implements acceptance criteria in an isolated worktree via a stateful implementer, runs parallel model-tiered skill reviews + adversarial AC audit with warm-cache re-verification, writes a validated audit ledger, and opens a PR.

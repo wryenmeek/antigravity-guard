@@ -33,6 +33,7 @@ Instead of hoping an agent followed your team's standards, `.github/required-ski
 
 - **Tamper-resistant receipts:** Whenever an agent reads a `SKILL.md` or delegates a review to a subagent, a receipt is recorded automatically. If code is edited *after* a review, the old receipt becomes stale so the agent must re-verify the final diff.
 - **Zero-guesswork setup:** `discover-skills --link-missing` finds skills across all your local folders and symlinks missing dependencies; `init-skills --auto` inspects your repository's files and generates a tailored `.github/required-skills.json` for you.
+- **Rules a PR cannot quietly weaken (opt-in):** With `--trusted-base-ref origin/main` (Action input `trusted-base-ref`), a PR that downgrades, removes, or re-scopes a base-branch `"gate"` rule, or deletes `.github/required-skills.json`, still needs fresh receipts for that base rule on the files it changes. The ref and the merge base must be fetched (`fetch-depth: 0`); otherwise the check fails instead of passing. See the [README](../README.md#trusted-base-enforcement-gates-opt-in).
 - **Track drift over time:** `audit-skills` tells you which rules are actually being followed, flags dead globs or missing skills, and shows when an `advisory` rule is mature enough (`PROMOTION_READY`) to become a blocking `gate`.
 
 ### 3. Catch Bad Issues Before an Agent Wastes Tokens (`lint-issue`)
@@ -83,6 +84,7 @@ Antigravity Guard is designed to work out of the box with minimal setup, but it 
 ### 2. Local Antigravity State & Skill Roots
 - **Conversation DBs & Transcripts:** `post` reads token/cache telemetry from `~/.gemini/antigravity/conversations/*.db` and the matching `antigravity-ide` and `antigravity-cli` directories (while `verify` validates the posted PR receipt against commit trailers, so CI needs no local DBs). `verify-issue` checks `~/.gemini/antigravity/brain/<session-id>/.system_generated/logs/transcript.jsonl` to corroborate subagent reviews (pass `--no-verify-transcripts` in CI).
 - **Plugin State:** `PostToolUse` writes receipts to `.github/hooks/state/skill-receipts.jsonl`, `$PLUGIN_DATA/skill-receipts.jsonl` (Claude Code: `$CLAUDE_PLUGIN_DATA`), and `SKILL_FOOTERS` inside the repository's git directory. In linked worktrees, receipts are checked across both the active worktree and primary checkout, and `SKILL_FOOTERS` are read from both the worktree and common git directories.
+- **Installed Plugin Version Parity:** `validate-plugin`, `sync-plugin`, and the `PreToolUse`/`PostToolUse` hooks compare the `version` in `~/.gemini/config/plugins/antigravity-guard/plugin.json` with the running CLI. On a mismatch they print one stderr warning that names the fix (`antigravity-guard sync-plugin --clean-legacy` when the plugin is older, `uv tool install --force .` when the CLI is older) and carry on: the check reads one local file, makes no network call, never changes a hook decision, and stays silent when the versions match or no plugin is installed.
 - **Skill Discovery Roots (`discover-skills`):** Scans `~/.gemini/config/skills/`, `~/.gemini/config/plugins/*/skills/`, `~/.gemini/antigravity/builtin/skills/`, `~/.agents/skills/`, `~/.claude/skills/`, `~/.claude/plugins/cache/*/*/*/skills/`, and repo-local `.github/skills/`, `.claude/skills/`, and `skills/`.
 
 ### 3. Repository & Git Workflow Conventions
@@ -94,7 +96,7 @@ Antigravity Guard is designed to work out of the box with minimal setup, but it 
 ### 4. Always-On vs. Opt-In Boundaries
 - **Always-on (with plugin/action):** `--no-verify` block, `main`/`master` push block, linked-worktree merge block, session ID trailers, and PR telemetry.
 - **Opt-in per repository:**
-  - `verify-skills` & `audit-skills` activate only when `.github/required-skills.json` exists.
+  - `verify-skills` & `audit-skills` activate only when `.github/required-skills.json` exists. With `--trusted-base-ref`, `verify-skills` also activates when only the base ref has the file.
   - `lint-issue` activates only when `.github/required-skills.json` or `.infigraph/` exists.
   - `verify-issue` activates when a commit/PR closes an issue (`Closes #N`) or when an active `.infigraph/reviews/issue_<N>_audit.json` ledger is present.
 
@@ -106,5 +108,7 @@ Antigravity Guard is designed to work out of the box with minimal setup, but it 
   Repos without `.github/required-skills.json` or `.infigraph/` pass through `verify-skills` and `lint-issue` cleanly—you still get git safety and PR telemetry with zero friction.
 - **What if our team uses Claude Code or other tools alongside Antigravity?**  
   Commits carrying `Claude-Session-ID:` or `External-Session-ID:` trailers are recognized toward 100% PR provenance and listed in a separate external-session table on the PR report.
+- **Why do my hooks print an "installed plugin ... is older than the running CLI" warning?**  
+  The Antigravity plugin bundle in `~/.gemini/config/plugins/antigravity-guard/` and the `antigravity-guard` CLI on your `PATH` come from different releases. Run `antigravity-guard sync-plugin --clean-legacy` to reinstall the plugin, or `uv tool install --force .` from an up-to-date checkout if the CLI is the stale side. The warning never blocks a tool call.
 - **Where do I go next?**  
   See the [README](../README.md) for CLI commands, `.github/required-skills.json` schema, and GitHub Actions setup, or [CONTRIBUTING.md](../CONTRIBUTING.md) for contributor standards.

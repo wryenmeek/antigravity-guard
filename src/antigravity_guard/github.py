@@ -11,7 +11,9 @@ import subprocess
 from pathlib import Path
 from typing import Any
 
-from antigravity_guard.git_worktree import clean_hook_env, resolve_trusted_cwd
+from antigravity_guard import _git
+from antigravity_guard._git import clean_env as clean_hook_env
+from antigravity_guard.git_worktree import resolve_trusted_cwd
 from antigravity_guard.telemetry import DEFAULT_TIMEOUT_SEC
 
 _REMOTE_SLUG_RE = re.compile(r"[:/]([^/]+/[^/]+?)(?:\.git)?$")
@@ -84,17 +86,8 @@ def _parse_remote_slug(url_text: str) -> tuple[str | None, str | None]:
 
 
 def _git_origin_slug(target_dir: str) -> tuple[str | None, str | None]:
-    try:
-        res = subprocess.run(
-            ["git", "-C", target_dir, "config", "--get", "remote.origin.url"],
-            capture_output=True,
-            text=True,
-            timeout=5,
-            check=False,
-        )
-    except Exception:
-        return None, None
-    if res.returncode != 0:
+    res = _git.run_git(target_dir, "config", "--get", "remote.origin.url", timeout=5)
+    if res is None or res.returncode != 0:
         return None, None
     return _parse_remote_slug(res.stdout)
 

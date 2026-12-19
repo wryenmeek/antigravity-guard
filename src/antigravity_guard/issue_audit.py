@@ -8,16 +8,15 @@ import hashlib
 import json
 import os
 import re
-import subprocess
 import sys
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
+from antigravity_guard import _git
 from antigravity_guard.skill_receipts import (
     SESSION_ID_SAFE_RE,
     SESSION_TRAILER_ALTERNATION,
-    _clean_env,
     _extract_child_subagent_ids,
     _git_files,
     _resolve_repo_root,
@@ -312,55 +311,31 @@ def validate_audit_ledger(
 
 def _find_default_merge_base(repo_root: Path) -> str | None:
     """Finds merge-base commit between HEAD and the repository's default branch, if any."""
-    head_res = subprocess.run(
-        ["git", "-C", str(repo_root), "rev-parse", "--abbrev-ref", "HEAD"],
-        capture_output=True,
-        text=True,
-        timeout=5,
-        check=False,
-        env=_clean_env(),
-    )
-    if head_res.returncode == 0 and head_res.stdout.strip() in {"main", "master"}:
+    head_res = _git.run_git(repo_root, "rev-parse", "--abbrev-ref", "HEAD", timeout=5)
+    if head_res is not None and head_res.returncode == 0 and head_res.stdout.strip() in {"main", "master"}:
         return "HEAD"
     for ref in ("main", "master", "origin/main", "origin/master"):
-        res = subprocess.run(
-            ["git", "-C", str(repo_root), "merge-base", "HEAD", ref],
-            capture_output=True,
-            text=True,
-            timeout=5,
-            check=False,
-            env=_clean_env(),
-        )
-        if res.returncode == 0 and res.stdout.strip():
+        res = _git.run_git(repo_root, "merge-base", "HEAD", ref, timeout=5)
+        if res is not None and res.returncode == 0 and res.stdout.strip():
             return res.stdout.strip()
     return None
 
 
 def _is_ledger_dirty_or_branch_changed(repo_root: Path, ledger: Path) -> bool:
-    """Returns True if ledger is untracked/modified in working tree or changed on current branch."""
+    """Returns True if ledger is untracked/modified in working tree or changed on current branch.
+
+    Fails closed: if git cannot run, times out, or exits non-zero, the ledger is treated as changed so it is
+    re-verified rather than skipped as a clean historical ledger.
+    """
     rel = str(ledger.relative_to(repo_root))
-    status = subprocess.run(
-        ["git", "-C", str(repo_root), "status", "--porcelain", "--", rel],
-        capture_output=True,
-        text=True,
-        timeout=5,
-        check=False,
-        env=_clean_env(),
-    )
-    if status.returncode == 0 and status.stdout.strip():
+    status = _git.run_git(repo_root, "status", "--porcelain", "--", rel, timeout=5)
+    if status is None or status.returncode != 0 or status.stdout.strip():
         return True
     merge_base = _find_default_merge_base(repo_root)
     if not merge_base:
         return False
-    diff = subprocess.run(
-        ["git", "-C", str(repo_root), "diff", "--name-only", f"{merge_base}..HEAD", "--", rel],
-        capture_output=True,
-        text=True,
-        timeout=5,
-        check=False,
-        env=_clean_env(),
-    )
-    return diff.returncode == 0 and bool(diff.stdout.strip())
+    diff = _git.run_git(repo_root, "diff", "--name-only", f"{merge_base}..HEAD", "--", rel, timeout=5)
+    return diff is None or diff.returncode != 0 or bool(diff.stdout.strip())
 
 
 def _read_ledger_phase(ledger: Path) -> str:
@@ -441,34 +416,29 @@ def verify_issue_audits(
     return True, f"Verified {len(targets)} issue audit ledger(s) cleanly."
 
 
-def _session_commit_files(repo_root: Path, conv_id: str) -> list[str]:
-    """Lists non-bootstrap files touched in recent commits carrying an Antigravity/Claude/External session trailer."""
+def _session_commit_files(repo_root: Path, conv_id: str) -> list[str] | None:
+    """Lists files touched in recent commits carrying an Antigravity/Claude/External session trailer.
+
+    Returns None when git cannot run, times out, or exits non-zero, so callers can fail closed on unknown state.
+    """
     if not conv_id or not SESSION_ID_SAFE_RE.fullmatch(conv_id):
         return []
     merge_base = _find_default_merge_base(repo_root)
     commit_range = f"{merge_base}..HEAD" if merge_base and merge_base != "HEAD" else "HEAD"
-    res = subprocess.run(
-        [
-            "git",
-            "-C",
-            str(repo_root),
-            "log",
-            "-n",
-            "20",
-            "--extended-regexp",
-            f"--grep=({SESSION_TRAILER_ALTERNATION})-Session-ID: {conv_id}",
-            "--name-only",
-            "--format=",
-            commit_range,
-        ],
-        capture_output=True,
-        text=True,
+    res = _git.run_git(
+        repo_root,
+        "log",
+        "-n",
+        "20",
+        "--extended-regexp",
+        f"--grep=({SESSION_TRAILER_ALTERNATION})-Session-ID: {conv_id}",
+        "--name-only",
+        "--format=",
+        commit_range,
         timeout=10,
-        check=False,
-        env=_clean_env(),
     )
-    if res.returncode != 0:
-        return []
+    if res is None or res.returncode != 0:
+        return None
     return [line.strip() for line in res.stdout.splitlines() if line.strip()]
 
 
@@ -493,7 +463,8 @@ def handle_stop_hook(stdin_text: str | None = None, harness: str | None = None) 
         return {}
     repo_root = _resolve_repo_root(str(raw_cwd))
     committed_files = _session_commit_files(repo_root, conv_id)
-    if not committed_files or is_bootstrap_only_paths(committed_files):
+    # None means git failed: fail closed and fall through to the audit check instead of assuming no commits.
+    if committed_files is not None and (not committed_files or is_bootstrap_only_paths(committed_files)):
         return {}
 
     ledgers = sorted((repo_root / ".infigraph" / "reviews").glob("issue_*_audit.json"))

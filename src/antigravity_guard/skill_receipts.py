@@ -8,7 +8,6 @@ import json
 import os
 import re
 import shlex
-import subprocess
 import time
 from collections.abc import Iterator
 from dataclasses import dataclass
@@ -17,9 +16,11 @@ from fnmatch import fnmatch
 from pathlib import Path, PurePosixPath
 from typing import Any, Literal, get_args
 
+from antigravity_guard import _git
+from antigravity_guard._git import (
+    resolve_common_repo_root as _resolve_common_repo_root,
+)
 from antigravity_guard.git_worktree import (
-    _GIT_HOOK_ENV_VARS,
-    _resolve_common_repo_root,
     resolve_trusted_cwd,
     resolve_worktree_root,
 )
@@ -53,11 +54,7 @@ _WORKFLOW_AGENT_DONE_RE = re.compile(
     re.IGNORECASE,
 )
 _CHILD_DELEGATION_TOOLS = frozenset({"invoke_subagent", "run_workflow"})
-
-
-def _clean_env() -> dict[str, str]:
-    """Removes outer git hook environment overrides so git -C targets the requested repo."""
-    return {k: v for k, v in os.environ.items() if k not in _GIT_HOOK_ENV_VARS}
+_REQUIRED_SKILLS_REL = ".github/required-skills.json"
 
 
 def _resolve_repo_root(cwd: str | Path | None) -> Path:
@@ -70,25 +67,9 @@ def _resolve_repo_root(cwd: str | Path | None) -> Path:
     return Path(wt_root).resolve() if wt_root else base.resolve()
 
 
-def _run_git(repo_root: Path, *args: str, timeout: int = 5) -> str | None:
-    """Executes a fixed-binary git command inside `repo_root`, returning stdout on success."""
-    try:
-        res = subprocess.run(
-            ["git", "-C", str(repo_root), *args],
-            capture_output=True,
-            text=True,
-            timeout=timeout,
-            check=False,
-            env=_clean_env(),
-        )
-    except (OSError, subprocess.TimeoutExpired):
-        return None
-    return res.stdout if res.returncode == 0 else None
-
-
 def _resolve_git_path(repo_root: Path, flag: str) -> Path | None:
     """Resolves a git directory path via `git rev-parse <flag>`, returning None on failure."""
-    out = _run_git(repo_root, "rev-parse", flag, timeout=5)
+    out = _git.run_git_stdout(repo_root, "rev-parse", flag, timeout=5)
     if out and out.strip():
         raw = Path(out.strip())
         return raw.resolve() if raw.is_absolute() else (repo_root / raw).resolve()
@@ -647,7 +628,7 @@ def collect_pending_footers(
 def _git_files(repo_root: Path, staged_only: bool) -> list[str] | None:
     """Returns staged paths (excluding deletions) or all tracked files inside `repo_root`; None if git failed."""
     args = ["diff", "--cached", "--name-only", "--diff-filter=ACMR"] if staged_only else ["ls-files"]
-    out = _run_git(repo_root, *args, timeout=10)
+    out = _git.run_git_stdout(repo_root, *args, timeout=10)
     if out is None:
         return None
     return [line.strip() for line in out.splitlines() if line.strip()]
@@ -691,9 +672,13 @@ def _required_skill_mtimes(
     repo_root: Path,
     files: list[str],
     rules: list[dict[str, Any]],
+    required: dict[str, float] | None = None,
 ) -> dict[str, float]:
-    """Maps each Enforcement Gate skill name to the newest filesystem mtime of matching staged files."""
-    required: dict[str, float] = {}
+    """Maps each Enforcement Gate skill name to the newest filesystem mtime of matching staged files.
+
+    Pass `required` to merge into an existing mapping (newest mtime wins).
+    """
+    required = {} if required is None else required
     for rule in rules:
         if str(rule.get("enforcement", "gate")).lower() == "advisory":
             continue
@@ -747,21 +732,36 @@ def _validate_single_rule(idx: int, rule: Any) -> list[str]:
     return errors
 
 
-def validate_required_skills_config(repo_root: Path) -> list[str]:
-    """Validates `.github/required-skills.json` schema and pathspec syntax."""
-    config_file = repo_root / ".github" / "required-skills.json"
-    if not config_file.is_file():
-        return []
+def _parse_required_skills_config(text: str) -> tuple[list[dict[str, Any]], list[str]]:
+    """Parses `.github/required-skills.json` text into `(rules, validation_errors)`."""
     try:
-        cfg = json.loads(config_file.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as exc:
-        return [f"Malformed .github/required-skills.json: {exc}"]
+        cfg = json.loads(text)
+    except json.JSONDecodeError as exc:
+        return [], [f"Malformed {_REQUIRED_SKILLS_REL}: {exc}"]
     if not isinstance(cfg, dict) or not isinstance(cfg.get("rules"), list):
-        return [".github/required-skills.json must be a JSON object with a `rules` array."]
+        return [], [f"{_REQUIRED_SKILLS_REL} must be a JSON object with a `rules` array."]
     errors: list[str] = []
     for idx, rule in enumerate(cfg["rules"], start=1):
         errors.extend(_validate_single_rule(idx, rule))
-    return errors
+    return [r for r in cfg["rules"] if isinstance(r, dict)], errors
+
+
+def _read_required_skills_config(repo_root: Path) -> tuple[list[dict[str, Any]], list[str]] | None:
+    """Reads and parses the checked-out config; None when the repository is not opted in."""
+    config_file = repo_root / _REQUIRED_SKILLS_REL
+    if not config_file.is_file():
+        return None
+    try:
+        text = config_file.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError) as exc:
+        return [], [f"Malformed {_REQUIRED_SKILLS_REL}: {exc}"]
+    return _parse_required_skills_config(text)
+
+
+def validate_required_skills_config(repo_root: Path) -> list[str]:
+    """Validates `.github/required-skills.json` schema and pathspec syntax."""
+    parsed = _read_required_skills_config(repo_root)
+    return [] if parsed is None else parsed[1]
 
 
 @dataclass(frozen=True)
@@ -785,7 +785,7 @@ def _extract_commit_validated_skills(commit_body: str) -> frozenset[str]:
 
 def _parent_commit_timestamp(repo_root: Path, sha: str) -> float | None:
     """Returns newest parent committer timestamp of `sha`, or None on root commits / shallow clones."""
-    out = _run_git(repo_root, "log", "-1", "--format=%ct", f"{sha}^@", timeout=5)
+    out = _git.run_git_stdout(repo_root, "log", "-1", "--format=%ct", f"{sha}^@", timeout=5)
     if out and out.strip().isdigit():
         return float(out.strip())
     return None
@@ -793,7 +793,7 @@ def _parent_commit_timestamp(repo_root: Path, sha: str) -> float | None:
 
 def _latest_commit_meta(repo_root: Path, rel_path: str) -> _CommitContext | None:
     """Returns `_CommitContext` for the newest commit touching `rel_path`."""
-    out = _run_git(repo_root, "log", "-2", "--format=%H%x1f%ct%x1f%B%x1e", "--", rel_path, timeout=5)
+    out = _git.run_git_stdout(repo_root, "log", "-2", "--format=%H%x1f%ct%x1f%B%x1e", "--", rel_path, timeout=5)
     if not out or not out.strip():
         return None
     records = [rec.strip() for rec in out.split("\x1e") if rec.strip()]
@@ -844,9 +844,13 @@ def _required_skill_commit_context(
     repo_root: Path,
     files: list[str],
     rules: list[dict[str, Any]],
+    required: dict[str, _CommitContext] | None = None,
 ) -> dict[str, _CommitContext]:
-    """Maps each Enforcement Gate skill name to its `_CommitContext` across matching committed files."""
-    required: dict[str, _CommitContext] = {}
+    """Maps each Enforcement Gate skill name to its `_CommitContext` across matching committed files.
+
+    Pass `required` to merge into an existing mapping (newest commit wins; ties intersect trailers).
+    """
+    required = {} if required is None else required
     cache: dict[str, _CommitContext | None] = {}
     for rule in rules:
         if str(rule.get("enforcement", "gate")).lower() == "advisory":
@@ -913,26 +917,179 @@ def _collect_missing_or_stale_skills(
     return missing_or_stale
 
 
+@dataclass(frozen=True)
+class _TrustedBase:
+    """Base-branch Enforcement Gate obligations that the checked-out config downgrades, narrows, or removes."""
+
+    ref: str
+    weakened_rules: list[dict[str, Any]]
+    changed_files: list[str]
+
+
+def _gate_obligations(rules: list[dict[str, Any]]) -> dict[tuple[str, str], str]:
+    """Maps each `(pattern, normalized skill)` Enforcement Gate obligation to its declared skill name."""
+    obligations: dict[tuple[str, str], str] = {}
+    for rule in rules:
+        if str(rule.get("enforcement", "gate")).lower() != "gate":
+            continue
+        pattern = str(rule.get("pattern") or "").strip()
+        for skill in rule.get("required_skills") or []:
+            name = str(skill).strip()
+            if pattern and name:
+                obligations.setdefault((pattern, _normalize_skill_name(name)), name)
+    return obligations
+
+
+def weakened_gate_rules(base_rules: list[dict[str, Any]], head_rules: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Returns base Enforcement Gate obligations that `head_rules` no longer enforce, grouped by pattern.
+
+    An obligation is a `(pattern, skill)` pair from a `"gate"` rule. It counts as weakened when no head
+    `"gate"` rule has the same pattern and skill: downgraded to `"advisory"`, removed, or re-scoped.
+    """
+    head = _gate_obligations(head_rules)
+    grouped: dict[str, list[str]] = {}
+    for key, name in _gate_obligations(base_rules).items():
+        if key not in head:
+            grouped.setdefault(key[0], []).append(name)
+    return [
+        {"pattern": pattern, "required_skills": sorted(skills), "enforcement": "gate"}
+        for pattern, skills in sorted(grouped.items())
+    ]
+
+
+def _is_unsafe_ref(ref: str) -> bool:
+    """Rejects empty, option-like, or control-character refs before passing them to git."""
+    return not ref or ref != ref.strip() or ref.startswith("-") or any(c in ref for c in "\n\r\x00")
+
+
+def _read_trusted_base_rules(repo_root: Path, base_sha: str, ref: str) -> tuple[list[dict[str, Any]], str | None]:
+    """Reads base rules at `base_sha`; an absent base config yields no rules."""
+    listing = _git.run_git_stdout(repo_root, "ls-tree", "--name-only", base_sha, "--", _REQUIRED_SKILLS_REL)
+    if listing is None:
+        return [], f"Trusted base {ref!r}: could not list {_REQUIRED_SKILLS_REL} (git failed)."
+    if not listing.strip():
+        return [], None
+    text = _git.run_git_stdout(repo_root, "show", f"{base_sha}:{_REQUIRED_SKILLS_REL}")
+    if text is None:
+        return [], f"Trusted base {ref!r}: could not read {_REQUIRED_SKILLS_REL} (git failed)."
+    rules, errors = _parse_required_skills_config(text)
+    if errors:
+        return [], f"Trusted base {ref!r} has an invalid {_REQUIRED_SKILLS_REL}:\n" + "\n".join(
+            f"  - {e}" for e in errors
+        )
+    return rules, None
+
+
+def _changed_files_since(repo_root: Path, base_sha: str) -> list[str] | None:
+    """Lists files added, copied, modified, or renamed on HEAD since its merge base with `base_sha`."""
+    out = _git.run_git_stdout(repo_root, "diff", "--name-only", "--diff-filter=ACMR", f"{base_sha}...HEAD", timeout=10)
+    if out is None:
+        return None
+    return [line.strip() for line in out.splitlines() if line.strip()]
+
+
+def _resolve_trusted_base(
+    repo_root: Path,
+    ref: str,
+    head_rules: list[dict[str, Any]],
+    staged_files: list[str] | None,
+) -> tuple[_TrustedBase | None, str | None]:
+    """Resolves base Enforcement Gates weakened by the checkout, failing closed when the base is unreadable."""
+    if _is_unsafe_ref(ref):
+        return None, f"Invalid trusted base ref {ref!r}."
+    base_sha = (_git.run_git_stdout(repo_root, "rev-parse", "--verify", "--quiet", f"{ref}^{{commit}}") or "").strip()
+    if not base_sha:
+        return None, (
+            f"Trusted base ref {ref!r} could not be resolved to a commit; fetch it first "
+            "(for example `actions/checkout` with `fetch-depth: 0`)."
+        )
+    base_rules, error = _read_trusted_base_rules(repo_root, base_sha, ref)
+    if error:
+        return None, error
+    changed = staged_files if staged_files is not None else _changed_files_since(repo_root, base_sha)
+    if changed is None:
+        return None, (
+            f"Could not diff HEAD against trusted base {ref!r} (no merge base; shallow clone?); "
+            "refusing to treat unknown changes as passing."
+        )
+    return _TrustedBase(ref, weakened_gate_rules(base_rules, head_rules), changed), None
+
+
+def _load_gate_policy(
+    repo_root: Path,
+    trusted_base_ref: str | None,
+    staged_files: list[str] | None,
+) -> tuple[list[dict[str, Any]] | None, _TrustedBase | None, str | None]:
+    """Returns `(rules, trusted_base, error)`; `rules` is None when neither config opts the repository in."""
+    parsed = _read_required_skills_config(repo_root)
+    if parsed is not None and parsed[1]:
+        return None, None, f"Invalid {_REQUIRED_SKILLS_REL}:\n" + "\n".join(f"  - {e}" for e in parsed[1])
+    rules = parsed[0] if parsed is not None else []
+    base: _TrustedBase | None = None
+    if trusted_base_ref is not None:
+        base, error = _resolve_trusted_base(repo_root, trusted_base_ref, rules, staged_files)
+        if error:
+            return None, None, error
+    opted_in = parsed is not None or bool(base and base.weakened_rules)
+    return (rules if opted_in else None), base, None
+
+
+def _trusted_base_note(base: _TrustedBase | None) -> str:
+    """Describes base Enforcement Gates that still apply despite being weakened in the checkout."""
+    if base is None or not base.weakened_rules:
+        return ""
+    items = "; ".join(f"{r['pattern']} -> {', '.join(r['required_skills'])}" for r in base.weakened_rules)
+    return f" Trusted base {base.ref} Enforcement Gates weakened or removed in this change still apply to changed files: {items}."
+
+
+def _staged_gaps(
+    repo_root: Path,
+    files: list[str],
+    rules: list[dict[str, Any]],
+    base: _TrustedBase | None,
+    receipts: list[dict[str, Any]],
+) -> tuple[list[str], list[str]]:
+    """Returns `(missing_or_stale, checked_skill_names)` for staged files using filesystem mtimes."""
+    required = _required_skill_mtimes(repo_root, files, rules)
+    if base is not None:
+        _required_skill_mtimes(repo_root, base.changed_files, base.weakened_rules, required)
+    return _collect_missing_or_stale_skills(required, receipts), sorted(required)
+
+
+def _committed_gaps(
+    repo_root: Path,
+    files: list[str],
+    rules: list[dict[str, Any]],
+    base: _TrustedBase | None,
+    receipts: list[dict[str, Any]],
+) -> tuple[list[str], list[str]]:
+    """Returns `(missing_or_stale, checked_skill_names)` for committed files using commit timestamps."""
+    required = _required_skill_commit_context(repo_root, files, rules)
+    if base is not None:
+        _required_skill_commit_context(repo_root, base.changed_files, base.weakened_rules, required)
+    return _collect_missing_or_stale_committed_skills(required, receipts), sorted(required)
+
+
 def verify_skills(
     cwd: str | Path | None = None,
     *,
     staged_only: bool = True,
     session_id: str | None = None,
     transcript_path: str | Path | None = None,
+    trusted_base_ref: str | None = None,
 ) -> tuple[bool, str]:
-    """Verifies `.github/required-skills.json` receipts or commit trailers cover changed files."""
+    """Verifies `.github/required-skills.json` receipts or commit trailers cover changed files.
+
+    With `trusted_base_ref`, base-branch Enforcement Gates that the checkout downgrades, narrows, or
+    removes (including deleting the whole config) still apply to files changed since that base.
+    """
     repo_root = _resolve_repo_root(cwd)
-    config_file = repo_root / ".github" / "required-skills.json"
-    if not config_file.is_file():
-        return True, f"Repository {repo_root.name} is not opted in (no .github/required-skills.json)."
-
-    config_errors = validate_required_skills_config(repo_root)
-    if config_errors:
-        return False, "Invalid .github/required-skills.json:\n" + "\n".join(f"  - {e}" for e in config_errors)
-
-    cfg = json.loads(config_file.read_text(encoding="utf-8"))
-    rules = [r for r in (cfg.get("rules", []) if isinstance(cfg, dict) else []) if isinstance(r, dict)]
     files = _git_files(repo_root, staged_only=staged_only)
+    rules, base, error = _load_gate_policy(repo_root, trusted_base_ref, files if staged_only else None)
+    if error:
+        return False, error
+    if rules is None:
+        return True, f"Repository {repo_root.name} is not opted in (no {_REQUIRED_SKILLS_REL})."
     if files is None:
         return False, "Could not list changed files (git failed); refusing to treat unknown state as passing."
     allowed_sessions, has_explicit_children = _allowed_session_ids(session_id, transcript_path)
@@ -942,23 +1099,15 @@ def verify_skills(
         allowed_sessions=allowed_sessions,
         use_time_fallback=not has_explicit_children,
     )
-
-    if staged_only:
-        required = _required_skill_mtimes(repo_root, files, rules)
-        if not required:
-            return True, "No staged files require skill execution receipts."
-        missing_or_stale = _collect_missing_or_stale_skills(required, receipts)
-        checked_names = sorted(required)
-    else:
-        required_ctx = _required_skill_commit_context(repo_root, files, rules)
-        if not required_ctx:
-            return True, "No committed files require skill execution receipts."
-        missing_or_stale = _collect_missing_or_stale_committed_skills(required_ctx, receipts)
-        checked_names = sorted(required_ctx)
-
+    gaps = _staged_gaps if staged_only else _committed_gaps
+    missing_or_stale, checked_names = gaps(repo_root, files, rules, base, receipts)
+    note = _trusted_base_note(base)
+    if not checked_names:
+        return True, f"No {'staged' if staged_only else 'committed'} files require skill execution receipts.{note}"
     if missing_or_stale:
         return (
             False,
-            f"Missing or stale skill receipts for: {', '.join(missing_or_stale)}. Read each required SKILL.md before committing.",
+            f"Missing or stale skill receipts for: {', '.join(missing_or_stale)}. "
+            f"Read each required SKILL.md before committing.{note}",
         )
-    return True, f"Verified fresh skill receipts for: {', '.join(checked_names)}."
+    return True, f"Verified fresh skill receipts for: {', '.join(checked_names)}.{note}"
