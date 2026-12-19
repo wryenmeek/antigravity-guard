@@ -295,6 +295,14 @@ def _format_unresolved_threads_error(pr_num: int, unresolved: list[dict[str, Any
     )
 
 
+MISSING_REPORT_MARKER = "[ANTIGRAVITY MERGE GUARD FAILED: MISSING TELEMETRY REPORT]"
+
+
+def is_missing_report(message: str) -> bool:
+    """True when verification failed only because no Telemetry Report comment exists on the PR yet."""
+    return message.startswith(MISSING_REPORT_MARKER)
+
+
 def _evaluate_receipt_coverage(
     pr_num: int,
     commits: list[dict[str, Any]],
@@ -319,7 +327,7 @@ def _evaluate_receipt_coverage(
 
     if not receipt_data:
         err = (
-            f"[ANTIGRAVITY MERGE GUARD FAILED: MISSING TELEMETRY REPORT]\n"
+            f"{MISSING_REPORT_MARKER}\n"
             f"PR #{pr_num} contains {len(all_committed_cids)} Antigravity session(s) across {len(committed_sessions)} commit(s),\n"
             f"but NO authenticated Antigravity Telemetry Report comment was found on the PR.\n"
             f"Committed Sessions: {sorted(all_committed_cids)}\n"
