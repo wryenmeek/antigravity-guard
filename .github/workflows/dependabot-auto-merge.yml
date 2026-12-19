@@ -62,8 +62,13 @@ jobs:
           fi
 
           # Workflow changes need a person: the default token may not merge them.
-          if gh api --paginate "repos/$REPO/pulls/$PR/files?per_page=100" --jq '.[].filename' \
-               | grep -q '^\.github/workflows/'; then
+          # If the file list cannot be read, set -e stops the job before any merge.
+          files=$(gh api --paginate "repos/$REPO/pulls/$PR/files?per_page=100" --jq '.[].filename')
+          if [ -z "$files" ]; then
+            summary "Not merged: could not read the PR's changed files."
+            exit 0
+          fi
+          if grep -q '^\.github/workflows/' <<<"$files"; then
             summary "Not merged: this update changes .github/workflows/, so a person merges it."
             exit 0
           fi
