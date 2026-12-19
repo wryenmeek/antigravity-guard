@@ -14,3 +14,4 @@ Consult these records before altering runtime dependencies, telemetry reporting,
 | [0009](0009-stdlib-ast-architecture-ratchets.md) | Stdlib AST architecture ratchets and single-owner internal seams *(proposed)* | Adding `git` subprocesses, transcript parsers, or private-helper test ratchets |
 | [0010](0010-claude-code-second-harness-with-scraped-list-prices.md) | Claude Code as a second Harness with scraped list prices | Changing Claude hook payload handling, Estimated Spend, price fetching, or `.claude-plugin/` |
 | [0011](0011-bundled-dynamic-workflows-for-cache-and-token-efficiency.md) | Bundled dynamic workflows for prompt-cache and token efficiency | Changing `workflows.py`, `plugin/workflows/`, or `run_workflow` orchestration |
+| [0012](0012-shared-workflow-engine-and-harness-adapters.md) | Shared workflow engine with native harness adapters | Changing cross-harness workflow protocol, run state, or host adapters |
