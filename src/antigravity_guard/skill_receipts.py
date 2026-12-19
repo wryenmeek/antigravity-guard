@@ -964,12 +964,12 @@ def _is_unsafe_ref(ref: str) -> bool:
 
 def _read_trusted_base_rules(repo_root: Path, base_sha: str, ref: str) -> tuple[list[dict[str, Any]], str | None]:
     """Reads base rules at `base_sha`; an absent base config yields no rules."""
-    listing = _run_git(repo_root, "ls-tree", "--name-only", base_sha, "--", _REQUIRED_SKILLS_REL)
+    listing = _git.run_git_stdout(repo_root, "ls-tree", "--name-only", base_sha, "--", _REQUIRED_SKILLS_REL)
     if listing is None:
         return [], f"Trusted base {ref!r}: could not list {_REQUIRED_SKILLS_REL} (git failed)."
     if not listing.strip():
         return [], None
-    text = _run_git(repo_root, "show", f"{base_sha}:{_REQUIRED_SKILLS_REL}")
+    text = _git.run_git_stdout(repo_root, "show", f"{base_sha}:{_REQUIRED_SKILLS_REL}")
     if text is None:
         return [], f"Trusted base {ref!r}: could not read {_REQUIRED_SKILLS_REL} (git failed)."
     rules, errors = _parse_required_skills_config(text)
@@ -982,7 +982,7 @@ def _read_trusted_base_rules(repo_root: Path, base_sha: str, ref: str) -> tuple[
 
 def _changed_files_since(repo_root: Path, base_sha: str) -> list[str] | None:
     """Lists files added, copied, modified, or renamed on HEAD since its merge base with `base_sha`."""
-    out = _run_git(repo_root, "diff", "--name-only", "--diff-filter=ACMR", f"{base_sha}...HEAD", timeout=10)
+    out = _git.run_git_stdout(repo_root, "diff", "--name-only", "--diff-filter=ACMR", f"{base_sha}...HEAD", timeout=10)
     if out is None:
         return None
     return [line.strip() for line in out.splitlines() if line.strip()]
@@ -997,7 +997,7 @@ def _resolve_trusted_base(
     """Resolves base Enforcement Gates weakened by the checkout, failing closed when the base is unreadable."""
     if _is_unsafe_ref(ref):
         return None, f"Invalid trusted base ref {ref!r}."
-    base_sha = (_run_git(repo_root, "rev-parse", "--verify", "--quiet", f"{ref}^{{commit}}") or "").strip()
+    base_sha = (_git.run_git_stdout(repo_root, "rev-parse", "--verify", "--quiet", f"{ref}^{{commit}}") or "").strip()
     if not base_sha:
         return None, (
             f"Trusted base ref {ref!r} could not be resolved to a commit; fetch it first "
