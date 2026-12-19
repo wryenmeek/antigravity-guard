@@ -28,7 +28,7 @@ Quality, coding, and harness hook standards, architectural contracts, and releas
    - Pass `-C <cwd>` or `cwd=<cwd>` to `subprocess.run`; hooks do not call `os.chdir()`.
    - Reject empty, relative, newline/null-containing, and leading-`-` paths before passing to `git -C`.
 2. **Commit Message Path-Traversal Protection**:
-   - Resolve `git commit -F <path>` relative to the hook's validated working directory and enforce `is_relative_to` on it (a path outside that directory, even one inside the repository, is denied). Return an explicit deny for each escape and for each `OSError` raised while reading or writing the message file.
+   - Resolve `git commit -F <path>` relative to the hook's validated working directory and enforce `is_relative_to` on it (a path outside that directory, even one inside the repository, is denied). Return an explicit deny for each escape and for each `OSError` raised while updating the message file. A message file that cannot be read falls back to the command line's own message.
 3. **Complexity & Security Budget**:
    - Every function in `src/` MUST keep McCabe AST complexity `<= 10` (enforced automatically by `uv run --locked ruff check .` via `[tool.ruff.lint.mccabe]` in `pyproject.toml`, with `0` violations `>= 15` under `infigraph`).
    - `infigraph check` / `infigraph taint` must report `0` new security or taint findings in `src/antigravity_guard/`.
