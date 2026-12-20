@@ -27,7 +27,7 @@ inputs:
     required: false
     default: 'false'
   pending-when-missing-report:
-    description: 'Opt-in: when the only failure is a missing Telemetry Report comment, post a pending status and pass the job instead of failing. Invalid or incomplete reports still fail'
+    description: 'Opt-in, requires post-status: when the only failure is a missing Telemetry Report comment, post a pending status and pass the job instead of failing. Invalid or incomplete reports, or a status that cannot be posted, still fail'
     required: false
     default: 'false'
   trusted-base-ref:

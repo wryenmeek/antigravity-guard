@@ -17,8 +17,9 @@ MISSING = telemetry._evaluate_receipt_coverage(  # the real message for a sessio
 INCOMPLETE = "[ANTIGRAVITY MERGE GUARD FAILED: INCOMPLETE SESSION PROVENANCE]\nMissing Session IDs: ['x']"
 
 
-def _run(monkeypatch: pytest.MonkeyPatch, *flags: str) -> int:
-    monkeypatch.setattr("sys.argv", ["antigravity-guard", "verify", "--pr", "7", "--post-status", *flags])
+def _run(monkeypatch: pytest.MonkeyPatch, *flags: str, post_status: bool = True) -> int:
+    status_flag = ["--post-status"] if post_status else []
+    monkeypatch.setattr("sys.argv", ["antigravity-guard", "verify", "--pr", "7", *status_flag, *flags])
     with pytest.raises(SystemExit) as exc:
         cli.main()
     code = exc.value.code
@@ -76,14 +77,44 @@ def test_other_telemetry_failures_still_fail_when_opted_in(monkeypatch: pytest.M
     assert status.call_args.args[1] == "failure"
 
 
-def test_missing_report_with_a_failed_audit_gate_still_fails(monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize(
+    ("flag", "gate"),
+    [("--verify-skill-receipts", "verify_skills"), ("--verify-issue-audits", "verify_issue_audits")],
+)
+def test_missing_report_with_a_failed_audit_gate_still_fails(
+    monkeypatch: pytest.MonkeyPatch, flag: str, gate: str
+) -> None:
     with (
         patch.object(cli, "verify_pr_telemetry", return_value=(False, MISSING, None, HEAD)),
-        patch.object(cli, "verify_skills", return_value=(False, "Skill receipts missing")),
+        patch.object(cli, gate, return_value=(False, "Gate failed")),
         patch.object(cli, "post_commit_status", return_value=(True, "ok")) as status,
     ):
-        assert _run(monkeypatch, "--pending-when-missing-report", "--verify-skill-receipts") == 1
+        assert _run(monkeypatch, "--pending-when-missing-report", flag) == 1
     assert status.call_args.args[1] == "failure"
+
+
+def test_pending_flag_requires_post_status(monkeypatch: pytest.MonkeyPatch) -> None:
+    with patch.object(cli, "verify_pr_telemetry") as verify:
+        assert _run(monkeypatch, "--pending-when-missing-report", post_status=False) == 2
+    verify.assert_not_called()
+
+
+def test_pending_fails_closed_when_the_status_cannot_be_posted(monkeypatch: pytest.MonkeyPatch) -> None:
+    with (
+        patch.object(cli, "verify_pr_telemetry", return_value=(False, MISSING, None, HEAD)),
+        patch.object(cli, "post_commit_status", return_value=(False, "HTTP 403")) as status,
+    ):
+        assert _run(monkeypatch, "--pending-when-missing-report") == 1
+    assert status.call_args.args[1] == "pending"
+
+
+def test_pending_fails_closed_without_a_head_sha(monkeypatch: pytest.MonkeyPatch) -> None:
+    with (
+        patch.object(cli, "verify_pr_telemetry", return_value=(False, MISSING, None, None)),
+        patch.object(cli, "post_commit_status", return_value=(True, "ok")) as status,
+    ):
+        assert _run(monkeypatch, "--pending-when-missing-report") == 1
+    status.assert_not_called()
 
 
 def test_a_covering_report_still_reports_success(monkeypatch: pytest.MonkeyPatch) -> None:

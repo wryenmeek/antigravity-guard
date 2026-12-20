@@ -100,8 +100,9 @@ def _add_pr_commands(subparsers: argparse._SubParsersAction[argparse.ArgumentPar
         "--pending-when-missing-report",
         action="store_true",
         help=(
-            "When the only failure is a missing Telemetry Report comment, post a pending status and exit 0"
-            " instead of failing; an incomplete or invalid report still fails"
+            "With --post-status: when the only failure is a missing Telemetry Report comment, post a pending"
+            " status and exit 0 instead of failing; an incomplete or invalid report, or a status that cannot"
+            " be posted, still fails"
         ),
     )
     p_ver.add_argument(
@@ -243,9 +244,10 @@ def _status_description(state: str, receipt_data: dict[str, object] | None, pr: 
 
 def _post_pr_status(
     args: argparse.Namespace, state: str, receipt_data: dict[str, object] | None, head_sha: str | None
-) -> None:
+) -> bool:
+    """Posts the Pre-Merge Guard status; returns True only when GitHub accepted it."""
     if not (args.post_status and head_sha):
-        return
+        return False
     desc = _status_description(state, receipt_data, args.pr)
     repo_env, run_env = os.getenv("GITHUB_REPOSITORY"), os.getenv("GITHUB_RUN_ID")
     target_url = f"https://github.com/{repo_env}/actions/runs/{run_env}" if repo_env and run_env else None
@@ -254,11 +256,32 @@ def _post_pr_status(
     )
     if not ok:
         sys.stderr.write(f"Warning: {status_msg}\n")
+    return ok
+
+
+def _hold_pending(
+    args: argparse.Namespace, full_msg: str, receipt_data: dict[str, object] | None, head_sha: str | None
+) -> int:
+    """Leaves the guard pending while the Telemetry Report is missing; fails closed if it cannot post."""
+    if not _post_pr_status(args, "pending", receipt_data, head_sha):
+        # Exit 0 is only safe while a pending status visibly holds the PR; without one, fail closed.
+        sys.stderr.write(full_msg + "\nCould not post the pending status; failing closed.\n")
+        return 1
+    if os.getenv("GITHUB_ACTIONS") == "true":
+        sys.stdout.write(
+            f"::warning title=Telemetry report pending::No Telemetry Report on PR #{args.pr} yet."
+            f" Run 'antigravity-guard post --pr {args.pr}'; the guard status stays pending until then.\n"
+        )
+    sys.stdout.write(full_msg + "\nStatus left pending until the Telemetry Report comment is posted.\n")
+    return 0
 
 
 def _run_verify(args: argparse.Namespace) -> int:
     if args.trusted_base_ref is not None and not args.verify_skill_receipts:
         sys.stderr.write("--trusted-base-ref requires --verify-skill-receipts.\n")
+        return 2
+    if args.pending_when_missing_report and not args.post_status:
+        sys.stderr.write("--pending-when-missing-report requires --post-status.\n")
         return 2
     telemetry_ok, msg, receipt_data, head_sha = verify_pr_telemetry(
         args.pr,
@@ -283,14 +306,7 @@ def _run_verify(args: argparse.Namespace) -> int:
     # does not start red. Nothing here reports success without a covering report: an invalid or
     # incomplete report, unresolved threads, or a failed audit gate still fail.
     if args.pending_when_missing_report and not telemetry_ok and gates_ok and is_missing_report(msg):
-        _post_pr_status(args, "pending", receipt_data, head_sha)
-        if os.getenv("GITHUB_ACTIONS") == "true":
-            sys.stdout.write(
-                f"::warning title=Telemetry report pending::No Telemetry Report on PR #{args.pr} yet."
-                f" Run 'antigravity-guard post --pr {args.pr}'; the guard status stays pending until then.\n"
-            )
-        sys.stdout.write(full_msg + "\nStatus left pending until the Telemetry Report comment is posted.\n")
-        return 0
+        return _hold_pending(args, full_msg, receipt_data, head_sha)
     _post_pr_status(args, "success" if passed else "failure", receipt_data, head_sha)
     stream = sys.stdout if passed else sys.stderr
     stream.write(full_msg + "\n")
