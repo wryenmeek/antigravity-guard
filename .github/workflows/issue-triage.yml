@@ -4,10 +4,10 @@
 # 1. needs-priority: added to an open issue with no label that matches
 #    PRIORITY_PATTERN, and removed once it has one. Leave PRIORITY_PATTERN empty
 #    to turn this rule off.
-# 2. possible-duplicate: added when an open issue's title shares 90 percent or
-#    more of its words with another open issue's title. This catches copied
-#    issues, not reworded ones. One comment names the other issues. Remove the
-#    label to dismiss it; the comment is not posted again.
+# 2. possible-duplicate: added to the newer issue when its title shares 90
+#    percent or more of its words with an older open issue's title. This
+#    catches copied issues, not reworded ones. One comment names the older
+#    issues. Remove the label to dismiss it; the comment is not posted again.
 #
 # Runs when an issue is opened, reopened, edited or relabeled, and weekly. Each
 # run checks all open issues, one run at a time.
@@ -72,13 +72,18 @@ jobs:
                       return items
                   page += 1
 
+          ENSURED = set()
+
           def ensure_label(name):
+              if name in ENSURED:
+                  return
               color, desc = LABELS[name]
               try:
                   call("POST", "labels", {"name": name, "color": color, "description": desc})
               except urllib.error.HTTPError as err:
                   if err.code != 422:  # 422 means it already exists
                       raise
+              ENSURED.add(name)
 
           def names(issue):
               return {label["name"] for label in issue["labels"]}
@@ -122,7 +127,8 @@ jobs:
                   page += 1
 
           def check_duplicates(issue, others):
-              matches = [o for o in others if o["number"] != issue["number"] and similar(issue, o)]
+              # Only the newer issue is flagged: compare with older issues only.
+              matches = [o for o in others if o["number"] < issue["number"] and similar(issue, o)]
               if not matches or already_commented(issue):
                   return
               add_label(issue, "possible-duplicate")
