@@ -45,59 +45,31 @@ def _ensure_ag_importable() -> None:
 
 _ensure_ag_importable()
 from antigravity_guard import workflows as wf
-
-PR_SCHEMA: dict[str, Any] = {
-    "type": "object",
-    "required": [
-        "repo",
-        "number",
-        "title",
-        "ci_status",
-        "review_status",
-        "priority",
-        "recommended_action",
-        "blockers",
-    ],
-    "properties": {
-        "repo": {"type": "string"},
-        "number": {"type": "integer"},
-        "title": {"type": "string"},
-        "ci_status": {"type": "string"},
-        "review_status": {"type": "string"},
-        "priority": {"type": "string", "enum": ["high", "medium", "low"]},
-        "recommended_action": {
-            "type": "string",
-            "enum": [
-                "ready-to-merge",
-                "fix-ci",
-                "address-review-comments",
-                "needs-review",
-                "rebase-or-resolve-conflicts",
-                "draft-skip",
-                "close-stale",
-            ],
-        },
-        "blockers": {"type": "array", "items": {"type": "string"}},
-    },
-}
+from antigravity_guard.workflow_engine import (
+    PR_TRIAGE_SCHEMA,
+    build_pr_triage_prompt,
+    normalize_pr_triage_arguments,
+    validate_pr_triage_result,
+)
 
 phase("Discover & Pre-Fetch Open PRs")
 
-explicit_repos: list[str] = list(args.get("repos") or [])
-catalog_arg = args.get("catalog_path")
-limit_per_repo = int(args.get("limit_per_repo", 15))
-max_prs = int(args.get("max_prs", 25))
-include_drafts = bool(args.get("include_drafts", False))
-model_tier = str(args.get("model", "flash"))
-dry_run = bool(args.get("dry_run", False))
+workflow_args = normalize_pr_triage_arguments(args)
+explicit_repos: list[str] = workflow_args["repos"]
+catalog_arg = workflow_args["catalog_path"]
+limit_per_repo = workflow_args["limit_per_repo"]
+max_prs = workflow_args["max_prs"]
+include_drafts = workflow_args["include_drafts"]
+model_tier = workflow_args["model"]
+dry_run = workflow_args["dry_run"]
 
 if explicit_repos:
     repo_slugs = explicit_repos
 elif catalog_arg:
     projects = wf.load_catalog_projects(
         Path(catalog_arg),
-        project_ids=args.get("project_ids"),
-        area=args.get("area"),
+        project_ids=workflow_args["project_ids"],
+        area=workflow_args["area"],
     )
     repo_slugs = [p["repo"] for p in projects]
 else:
@@ -163,38 +135,33 @@ else:
     phase("Parallel 1-Turn PR Triage")
 
     async def triage_one(pr: dict[str, Any]) -> dict[str, Any]:
-        payload = json.dumps(
-            {
-                "repo": pr["repo"],
-                "number": pr["number"],
-                "title": pr["title"],
-                "branch": f"{pr['head']} -> {pr['base']}",
-                "is_draft": pr["is_draft"],
-                "ci_status": pr["ci_status"],
-                "failed_checks": pr.get("failed_checks") or [],
-                "review_decision": pr["review_decision"],
-                "merge_state": pr["merge_state"],
-                "files": pr.get("files") or [],
-                "reviews": pr.get("reviews") or [],
-                "recent_comments": pr.get("recent_comments") or [],
-            },
-            indent=2,
-        )
-        prompt = (
-            f"Triage {pr['repo']}#{pr['number']} from this pre-fetched PR snapshot.\n"
-            f"Do NOT call any tools—all required data is below. Immediately call `finish`.\n\n"
-            f"```json\n{payload}\n```"
-        )
         try:
+            prompt = build_pr_triage_prompt(
+                {
+                    "repo": pr["repo"],
+                    "number": pr["number"],
+                    "title": pr["title"],
+                    "branch": f"{pr['head']} -> {pr['base']}",
+                    "is_draft": pr["is_draft"],
+                    "ci_status": pr["ci_status"],
+                    "failed_checks": pr.get("failed_checks") or [],
+                    "review_decision": pr["review_decision"],
+                    "merge_state": pr["merge_state"],
+                    "files": pr.get("files") or [],
+                    "reviews": pr.get("reviews") or [],
+                    "recent_comments": pr.get("recent_comments") or [],
+                }
+            )
             res = await agent(
                 prompt,
-                schema=PR_SCHEMA,
+                schema=PR_TRIAGE_SCHEMA,
                 role=f"Triage {pr['repo']}#{pr['number']}",
                 type_name="research",
                 model=model_tier,
             )
-            res["ok"] = True
-            return res
+            validated = validate_pr_triage_result(res, expected_repo=pr["repo"], expected_number=pr["number"])
+            validated["ok"] = True
+            return validated
         except Exception as exc:
             return {"ok": False, "repo": pr["repo"], "number": pr["number"], "error": str(exc)[:200]}
 
