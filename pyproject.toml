@@ -32,7 +32,7 @@ dev = [
     "pytest>=8.0",
     "pytest-cov>=5.0",
     "ruff==0.17.8",
-    "ty==0.0.29",
+    "ty==1.5.0",
     "actionlint-py>=1.7.12",
 ]
 
