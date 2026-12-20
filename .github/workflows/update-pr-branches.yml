@@ -1,0 +1,63 @@
+# Keeps open pull request branches up to date with the default branch.
+#
+# After every push to the default branch, this workflow finds open PRs whose
+# head branch is behind and asks GitHub to merge the default branch into them
+# (the same action as the "Update branch" button). It never merges a PR.
+#
+# Skipped: PRs from forks, Dependabot PRs (Dependabot rebases its own), and PRs
+# labeled `no-auto-update`. A PR that cannot be updated (for example, it has
+# conflicts) is listed in the job summary with GitHub's reason and left alone.
+#
+# Note: a push made with the default GITHUB_TOKEN does not start other
+# workflows, so CI does not rerun on the updated branch. To rerun CI, add a
+# fine-grained token with Contents and Pull requests write access as the
+# repository secret BRANCH_UPDATE_TOKEN. The workflow uses it when present.
+name: Update PR branches
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  pull-requests: write
+
+concurrency:
+  group: update-pr-branches
+  cancel-in-progress: true
+
+jobs:
+  update:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Update branches that are behind
+        env:
+          GH_TOKEN: ${{ secrets.BRANCH_UPDATE_TOKEN || github.token }}
+          REPO: ${{ github.repository }}
+          BASE: ${{ github.event.repository.default_branch }}
+        run: |
+          set -euo pipefail
+          summary="$GITHUB_STEP_SUMMARY"
+          echo "## PR branch updates" >> "$summary"
+          gh api --paginate "repos/$REPO/pulls?state=open&base=$BASE&per_page=100" \
+            --jq '.[] | select(.head.repo.full_name == .base.repo.full_name)
+                      | select(.user.login != "dependabot[bot]")
+                      | select([.labels[].name] | index("no-auto-update") | not)
+                      | [.number, .head.sha] | @tsv' |
+          while IFS=$'\t' read -r number sha; do
+            if ! behind=$(gh api "repos/$REPO/compare/$sha...$BASE" --jq '.ahead_by' 2>&1); then
+              echo "- #$number: skipped; could not compare with $BASE: ${behind//$'\n'/ }" >> "$summary"
+              continue
+            fi
+            if [ "$behind" = "0" ]; then
+              continue
+            fi
+            if out=$(gh api -X PUT "repos/$REPO/pulls/$number/update-branch" \
+                 -f expected_head_sha="$sha" --silent 2>&1); then
+              echo "- #$number: updated ($behind commits behind)" >> "$summary"
+            else
+              echo "- #$number: not updated: ${out//$'\n'/ }" >> "$summary"
+            fi
+          done

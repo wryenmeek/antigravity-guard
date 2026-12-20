@@ -28,3 +28,13 @@ Each triaged issue carries one product priority label (`priority:1`–`priority:
 | `priority:5` | Separately prioritized roadmap expansion, not current-defect remediation. |
 
 Other labels (e.g. `wayfinder:map`) remain independent.
+
+## Labels set by automation
+
+These labels come from workflows in `.github/workflows/`. They are not triage states.
+
+| Label | Set by | Meaning |
+|---|---|---|
+| `needs-priority` | `issue-triage.yml` | Open issue has no priority label. The workflow removes it once a priority label is added. |
+| `possible-duplicate` | `issue-triage.yml` | Issue title closely matches another open issue. Remove the label if it is not a duplicate. |
+| `no-auto-update` | A person | `update-pr-branches.yml` leaves this PR's branch alone. |
