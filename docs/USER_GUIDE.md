@@ -27,6 +27,7 @@ Every pull request gets an automated telemetry report posted as a PR comment, ca
 
 - **True billed-cost math:** Accounts for Antigravity's 75% cached prompt discount (`Uncached + 0.25 * Cached + Output`) and shows your cache hit percentage.
 - **100% commit accountability:** Every commit carries an `Antigravity-Session-ID:` (or `Claude-Session-ID:` / `External-Session-ID:` for mixed-tool teams). Before a PR can merge, `antigravity-guard verify` confirms every commit's session is accounted for and all review threads are resolved.
+- **No red check on a brand-new PR (opt-in):** CI runs before anyone can post the report, so a new PR used to fail the guard first. With `--pending-when-missing-report` (Action input `pending-when-missing-report`, requires `post-status`), the Pre-Merge Guard status stays **pending** until the report is posted, then turns green. An incomplete report, unresolved threads, a failed audit gate, or a status that cannot be posted still fail. See the [README](../README.md#pending-status-for-a-missing-telemetry-report-opt-in).
 
 ### 2. Proof That Required Skills & Reviews Actually Ran
 Instead of hoping an agent followed your team's standards, `.github/required-skills.json` lets you declare which skills apply to which files (for example, `ce-code-review` on `src/**/*.py` or `ce-doc-review` on `*.md`).
@@ -97,6 +98,7 @@ Antigravity Guard is designed to work out of the box with minimal setup, but it 
 - **Always-on (with plugin/action):** `--no-verify` block, `main`/`master` push block, linked-worktree merge block, session ID trailers, and PR telemetry.
 - **Opt-in per repository:**
   - `verify-skills` & `audit-skills` activate only when `.github/required-skills.json` exists. With `--trusted-base-ref`, `verify-skills` also activates when only the base ref has the file.
+  - The pending Pre-Merge Guard status for a missing Telemetry Report activates only with `--pending-when-missing-report` together with `--post-status`; without it, a missing report fails `verify`.
   - `lint-issue` activates only when `.github/required-skills.json` or `.infigraph/` exists.
   - `verify-issue` activates when a commit/PR closes an issue (`Closes #N`) or when an active `.infigraph/reviews/issue_<N>_audit.json` ledger is present.
 

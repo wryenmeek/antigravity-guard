@@ -88,6 +88,20 @@ Both `@v2` and backwards-compatible `@v1` tags are maintained automatically:
     github-token: ${{ secrets.GITHUB_TOKEN }}
 ```
 
+### Pending Status for a Missing Telemetry Report (opt-in)
+
+A new PR has no Telemetry Report when CI first runs, because `post` can only compute it where the PR was authored. Set `pending-when-missing-report` (requires `post-status: 'true'`) to post a **pending** Pre-Merge Guard status and pass the job when the only failure is a missing report. Run the workflow on `issue_comment` too, so posting the report re-runs `verify` and turns the status green. An incomplete or invalid report, unresolved threads, a failed audit gate, or a pending status that cannot be posted still fail:
+
+```yaml
+- name: Verify Antigravity Guard
+  uses: wryenmeek/antigravity-guard@v2
+  with:
+    pr-number: ${{ github.event.pull_request.number || github.event.issue.number }}
+    post-status: 'true'
+    pending-when-missing-report: 'true'
+    github-token: ${{ secrets.GITHUB_TOKEN }}
+```
+
 ### Trusted-Base Enforcement Gates (opt-in)
 
 By default `verify-skill-receipts` reads `.github/required-skills.json` from the checked-out PR, so a PR could downgrade a `"gate"` rule to `"advisory"` (or delete the rule or the whole file) and change the files it governs in the same PR. Set `trusted-base-ref` to also apply the base branch's Enforcement Gates:
@@ -116,7 +130,7 @@ By default `verify-skill-receipts` reads `.github/required-skills.json` from the
 
 ```bash
 antigravity-guard post --pr <PR_NUMBER> [--repo owner/repo] [--timeout 60]
-antigravity-guard verify --pr <PR_NUMBER> [--post-status] [--ignore-unresolved-comments] [--verify-issue-audits] [--verify-skill-receipts [--trusted-base-ref REF]] [--repo owner/repo] [--timeout 60]
+antigravity-guard verify --pr <PR_NUMBER> [--post-status] [--pending-when-missing-report] [--ignore-unresolved-comments] [--verify-issue-audits] [--verify-skill-receipts [--trusted-base-ref REF]] [--repo owner/repo] [--timeout 60]
 antigravity-guard verify-skills [--cwd PATH] [--staged-only] [--session-id UUID] [--trusted-base-ref REF]
 antigravity-guard discover-skills [--cwd PATH] [--link-missing] [--json]
 antigravity-guard audit-skills [--cwd PATH] [--limit 30] [--check-promotion] [--strict] [--json]
