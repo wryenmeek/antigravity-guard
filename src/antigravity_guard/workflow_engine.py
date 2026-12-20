@@ -223,7 +223,7 @@ def build_pr_triage_prompt(pr: Mapping[str, Any]) -> str:
     rendered = json.dumps(snapshot, indent=2, sort_keys=True)
     return (
         f"Triage {repo}#{number} from this pre-fetched PR snapshot.\n"
-        "Do NOT call any tools—all required data is below. Return a structured result matching the schema.\n\n"
+        "Do NOT call any tools—all required data is below. Immediately call `finish` with a structured result matching the schema.\n\n"
         f"```json\n{rendered}\n```"
     )
 
@@ -508,7 +508,7 @@ class WorkflowEngine:
         if not _same_request(result, request):
             raise WorkflowProtocolError("result correlation fields do not match its request")
         if not set(request.required_capabilities).issubset(result.capabilities):
-            raise WorkflowProtocolError("result is missing a required host capability")
+            raise WorkflowProtocolError("result is missing a required Harness capability")
         if validate_payload is not None:
             try:
                 validate_payload(result.payload)

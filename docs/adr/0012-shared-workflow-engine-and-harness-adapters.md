@@ -1,5 +1,5 @@
 ---
-status: accepted
+status: proposed
 ---
 
 # Shared Workflow Engine with Native Harness Adapters
@@ -10,27 +10,27 @@ The four Bundled Workflows are currently orchestrated by Antigravity's `run_work
 
 ## Decision
 
-One executable, harness-neutral engine owns canonical arguments, deterministic work, phase ordering, policy gates, run-state transitions, validation of agent results, and completion decisions. It communicates with a host adapter through a versioned, typed request/result protocol. Requests and results carry run and correlation identity so the engine can reject stale, duplicate, malformed, mismatched, or out-of-order responses.
+One executable, harness-neutral engine owns canonical arguments, deterministic work, phase ordering, policy gates, run-state transitions, validation of agent results, and completion decisions. It communicates with a Harness adapter through a versioned, typed request/result protocol. Requests and results carry run and correlation identity so the engine can reject stale, duplicate, malformed, mismatched, or out-of-order responses.
 
 The engine persists recoverable, versioned active-run state in the repository's shared Git directory, outside tracked files and worktree-specific storage. It validates repository identity and workflow/version before resuming. Run state is not a replacement for durable Skill Receipts or Issue Audit Ledgers.
 
-Each adapter delegates work to the active Harness through its native execution seam: Antigravity keeps its existing `run_workflow` entry points, while Claude Code uses its native skill/command entry points. The adapters translate host capabilities and evidence to the shared protocol; they do not duplicate or weaken engine-owned policy.
+Each adapter delegates work to the active Harness through its native execution seam: Antigravity keeps its existing `run_workflow` entry points, while Claude Code uses its native skill/command entry points. The adapters translate Harness capabilities and evidence to the shared protocol; they do not duplicate or weaken engine-owned policy.
 
-A required capability that is unavailable in a host mode fails closed with an actionable diagnostic. Equivalent supported runs must preserve governed outcomes, required gates, evidence requirements, result schemas, and side-effect ordering; host-native models, sessions, identifiers, and permission evaluation may differ.
+A required capability that is unavailable in a Harness mode fails closed with an actionable diagnostic. Equivalent supported runs must preserve governed outcomes, required gates, evidence requirements, result schemas, and side-effect ordering; Harness-native models, sessions, identifiers, and permission evaluation may differ.
 
-The four existing workflow identifiers and Antigravity argument contracts remain compatible. Delivery starts with read-only PR triage, then proceeds through issue-readiness audit, pre-commit review, and issue implementation. Commit, push, and PR actions continue to honor the active host's permission controls and must be safe to recover without repeating completed external effects.
+The four existing Bundled Workflow identifiers and Antigravity argument contracts remain compatible. Delivery starts with read-only PR triage, then proceeds through issue-readiness audit, pre-commit review, and issue implementation. Commit, push, and PR actions continue to honor the active Harness's permission controls and must be safe to recover without repeating completed external effects.
 
 ## Initial implementation scope
 
-The first PR-triage slice introduces the versioned request/result protocol, state transition and persistence primitives, and shared argument, prompt, and result validation used by the existing Antigravity workflow. It does not yet route execution through the shared engine or `WorkflowRunStore`, provide a Claude Code adapter, or certify cross-harness parity. Those remain subsequent implementation and certification work under issue #136.
+The first PR-triage slice introduces the versioned request/result protocol, state transition and persistence primitives, and shared argument, prompt, and result validation used by the existing Antigravity Bundled Workflow. It does not yet route execution through the shared engine or `WorkflowRunStore`, provide a Claude Code adapter, or certify cross-harness parity. Those remain subsequent implementation and certification work under issue #136.
 
 ## Consequences
 
-- Workflow policy and deterministic phase transitions have one executable owner; host adapters are narrow translation and execution boundaries.
+- Bundled Workflow policy and deterministic phase transitions have one executable owner; Harness adapters are narrow translation and execution boundaries.
 - The request/result protocol and persisted state become compatibility contracts that require explicit versioning and migration or rejection behavior.
 - Recovery and retry behavior must validate prior side effects before repeating them.
-- Claude support is limited to the terminal, IDE-integrated, and noninteractive CLI modes in #63/#75. Support claims require genuine host certification per workflow and mode; fixtures alone do not certify a host mode.
-- Existing Antigravity UUIDv4 `subagent_conversation_id` retains its meaning. Cross-harness provenance uses the explicit harness-tagged review-evidence structure and existing `Corroborator` seam; identifier-shape sniffing is not permitted.
+- Claude support is limited to the terminal, IDE-integrated, and noninteractive CLI modes in #63/#75. Support claims require genuine Harness certification per Bundled Workflow and mode; fixtures alone do not certify a Harness mode.
+- Existing Antigravity UUIDv4 `subagent_conversation_id` retains its meaning. Cross-harness provenance uses the explicit harness-tagged Review Evidence and existing `Corroborator` seam; identifier-shape sniffing is not permitted.
 - ADR-0011 remains authoritative for Bundled Workflow discovery, cache-conscious deterministic pre-work, and the existing runner contract. This ADR extends it to cross-harness execution rather than rewriting it.
 - Runtime Python dependencies remain zero, and the implementation adds no hosted service or mandatory provider credentials.
 

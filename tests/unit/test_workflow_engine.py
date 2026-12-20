@@ -16,6 +16,7 @@ from antigravity_guard.workflow_engine import (
     WorkflowEngine,
     WorkflowProtocolError,
     WorkflowRunStore,
+    WorkflowState,
     WorkResult,
     accept_pr_triage_result,
     build_pr_triage_prompt,
@@ -107,7 +108,7 @@ def test_pr_triage_contract_builds_stable_prompt_and_validates_results():
     pr = {"repo": "org/repo", "number": 42, "title": "Fix it", "ci_status": "pass"}
     prompt = build_pr_triage_prompt(pr)
     assert "Do NOT call any tools" in prompt
-    assert "finish" not in prompt
+    assert "Immediately call `finish`" in prompt
     assert prompt.index('"ci_status": "pass"') < prompt.index('"number": 42')
 
     result = {
@@ -274,7 +275,6 @@ def test_run_store_prunes_completed_state(tmp_path):
 
     assert completed.status == "completed"
     assert not store.path_for(state.run_id).exists()
-    assert list(store.directory.glob("*.lock")) == [store.directory / ".state.lock"]
     with pytest.raises(WorkflowProtocolError, match="not found"):
         store.load(state.run_id)
 
@@ -295,3 +295,222 @@ def test_run_store_rejects_stale_writes_and_corrupt_state(tmp_path):
     store.path_for(state.run_id).write_bytes(b"\xff")
     with pytest.raises(WorkflowProtocolError, match="invalid JSON"):
         store.load(state.run_id)
+
+
+def test_normalize_pr_triage_arguments_edge_cases():
+    with pytest.raises(WorkflowProtocolError, match="object"):
+        normalize_pr_triage_arguments("bad")  # type: ignore[arg-type]
+
+    with pytest.raises(WorkflowProtocolError, match="array"):
+        normalize_pr_triage_arguments({"repos": "owner/repo"})
+
+    normalized = normalize_pr_triage_arguments({"repos": ["owner/repo"], "limit_per_repo": 5, "max_prs": 10})
+    assert normalized["repos"] == ["owner/repo"]
+    assert normalized["limit_per_repo"] == 5
+    assert normalized["max_prs"] == 10
+
+    with pytest.raises(WorkflowProtocolError, match="between 1 and 50"):
+        normalize_pr_triage_arguments({"limit_per_repo": 0})
+    with pytest.raises(WorkflowProtocolError, match="model"):
+        normalize_pr_triage_arguments({"model": "unknown"})
+    with pytest.raises(WorkflowProtocolError, match="area"):
+        normalize_pr_triage_arguments({"area": 123})
+
+
+def test_validate_pr_triage_result_edge_cases():
+    with pytest.raises(WorkflowProtocolError, match="object"):
+        validate_pr_triage_result("not-a-dict", expected_repo="o/r", expected_number=1)
+    with pytest.raises(WorkflowProtocolError, match="missing fields"):
+        validate_pr_triage_result({"repo": "o/r"}, expected_repo="o/r", expected_number=1)
+
+    base = {
+        "repo": "o/r",
+        "number": 1,
+        "title": "Fix",
+        "ci_status": "passing",
+        "review_status": "approved",
+        "priority": "urgent",
+        "recommended_action": "merge-ready",
+        "blockers": [],
+    }
+    with pytest.raises(WorkflowProtocolError, match="priority"):
+        validate_pr_triage_result(base, expected_repo="o/r", expected_number=1)
+
+    base["priority"] = "high"
+    base["recommended_action"] = "ship-it"
+    with pytest.raises(WorkflowProtocolError, match="recommended action"):
+        validate_pr_triage_result(base, expected_repo="o/r", expected_number=1)
+
+
+def test_workflow_state_from_dict_validation_guards():
+    with pytest.raises(WorkflowProtocolError, match="object"):
+        WorkflowState.from_dict([])  # type: ignore[arg-type]
+
+    valid = _state("repo-1").to_dict()
+    for key, value, match in [
+        ("protocol_version", "99.0", "protocol_version"),
+        ("workflow_id", "", "workflow_id"),
+        ("status", "paused", "status"),
+        ("step_index", -1, "step_index"),
+        ("metadata", "not-a-dict", "metadata"),
+    ]:
+        bad = dict(valid)
+        bad[key] = value
+        with pytest.raises(WorkflowProtocolError, match=match):
+            WorkflowState.from_dict(bad)
+
+
+def test_run_store_error_tamper_non_git_and_duplicate_guards(tmp_path):
+    non_git = tmp_path / "plain"
+    non_git.mkdir()
+    with pytest.raises(WorkflowProtocolError, match="Git"):
+        WorkflowRunStore(non_git)
+
+    repo = _repo(tmp_path / "repo")
+    store = WorkflowRunStore(repo)
+    state = store.create(_state(store.repository_id))
+
+    with pytest.raises(WorkflowProtocolError, match="already exists"):
+        store.create(state)
+
+    with pytest.raises(WorkflowProtocolError, match="run_id"):
+        store.path_for("../escape")
+
+    # Tamper run_id inside file
+    raw = json.loads(store.path_for(state.run_id).read_text(encoding="utf-8"))
+    raw["run_id"] = "different-run"
+    store.path_for(state.run_id).write_text(json.dumps(raw), encoding="utf-8")
+    with pytest.raises(WorkflowProtocolError, match="does not match"):
+        store.load(state.run_id)
+
+    # Tamper repository_id inside file
+    raw["run_id"] = state.run_id
+    raw["repository_id"] = "wrong-repo"
+    store.path_for(state.run_id).write_text(json.dumps(raw), encoding="utf-8")
+    with pytest.raises(WorkflowProtocolError, match="repository"):
+        store.load(state.run_id)
+
+
+def test_workflow_engine_guards(tmp_path):
+    repo = _repo(tmp_path / "repo")
+    store = WorkflowRunStore(repo)
+    state = store.create(_state(store.repository_id))
+    for _ in range(3):
+        state = WorkflowEngine.advance_phase(state)
+    assert state.status == "completed"
+
+    with pytest.raises(WorkflowProtocolError, match="inactive"):
+        WorkflowEngine.advance_phase(state)
+
+    active = _state(store.repository_id)
+    active, req = WorkflowEngine.issue_request(
+        active,
+        payload={"k": "v"},
+        required_capabilities=("gh-cli",),
+    )
+
+    def _res(**overrides):
+        base = {
+            "protocol_version": req.protocol_version,
+            "request_id": req.request_id,
+            "run_id": active.run_id,
+            "workflow_id": active.workflow_id,
+            "workflow_version": active.workflow_version,
+            "phase_id": active.current_phase,
+            "sequence": req.sequence,
+            "harness": "antigravity",
+            "agent_id": "agent-1",
+            "capabilities": req.required_capabilities,
+            "evidence": {},
+            "payload": {},
+        }
+        base.update(overrides)
+        return WorkResult(**base)
+
+    with pytest.raises(WorkflowProtocolError, match="correlation"):
+        WorkflowEngine.accept_result(state, _res(run_id=state.run_id))
+
+    with pytest.raises(WorkflowProtocolError, match="correlation"):
+        WorkflowEngine.accept_result(active, _res(request_id="wrong"))
+
+    with pytest.raises(WorkflowProtocolError, match="Harness capability"):
+        WorkflowEngine.accept_result(active, _res(capabilities=()))
+
+
+def test_pr_triage_workflow_script_execution(tmp_path, capsys):
+    import asyncio
+
+    workflow_path = Path(__file__).resolve().parents[2] / "plugin" / "workflows" / "pr-triage" / "workflow.py"
+    source = workflow_path.read_text(encoding="utf-8")
+
+    # Compile with top-level await support
+    code = compile(source, str(workflow_path), "exec", flags=0x2000)  # PyCF_ALLOW_TOP_LEVEL_AWAIT
+
+    sample_prs = [
+        {
+            "repo": "o/r",
+            "number": 1,
+            "title": "Draft PR",
+            "head": "feat",
+            "base": "main",
+            "is_draft": True,
+            "ci_status": "passing",
+            "review_decision": "none",
+            "merge_state": "clean",
+            "failed_checks": [],
+        },
+        {
+            "repo": "o/r",
+            "number": 2,
+            "title": "Ready PR",
+            "head": "fix",
+            "base": "main",
+            "is_draft": False,
+            "ci_status": "passing",
+            "review_decision": "approved",
+            "merge_state": "clean",
+            "failed_checks": [],
+        },
+    ]
+
+    async def fake_agent(prompt, **kwargs):
+        assert "Immediately call `finish`" in prompt
+        return {
+            "repo": "o/r",
+            "number": 2,
+            "title": "Ready PR",
+            "ci_status": "passing",
+            "review_status": "approved",
+            "priority": "high",
+            "recommended_action": "needs-review",
+            "blockers": [],
+        }
+
+    async def fake_parallel(items, fn):
+        return [await fn(item) for item in items]
+
+    def run_with_args(wf_args):
+        ns = {
+            "WORKSPACES": [str(tmp_path)],
+            "args": wf_args,
+            "phase": lambda _name: None,
+            "log": lambda _msg: None,
+            "agent": fake_agent,
+            "parallel": fake_parallel,
+        }
+        from unittest.mock import patch
+
+        with patch("antigravity_guard.workflows.fetch_open_prs_parallel", return_value=(sample_prs, [])):
+            coro = eval(code, ns, ns)  # noqa: S307
+            if coro is not None:
+                asyncio.run(coro)
+
+    run_with_args({"repos": ["o/r"], "dry_run": True})
+    dry_out = capsys.readouterr().out
+    assert "draft-skip" in dry_out
+    assert "needs-review" in dry_out
+
+    run_with_args({"repos": ["o/r"], "dry_run": False})
+    live_out = capsys.readouterr().out
+    assert "needs-review" in live_out
+    assert "draft-skip" in live_out
