@@ -31,6 +31,8 @@ _DASH_F_RE = re.compile(r"(?:^|\s)-F\s+(?:\"([^\"]+)\"|'([^']+)'|([^\s]+))")
 _REPO_FLAG_RE = re.compile(r"(?:-R|--repo)\s+([^\s]+)")
 _SHELL_OPS = frozenset({";", "&", "&&", "|", "||", "(", ")"})
 _ENV_ASSIGN_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*=")
+# Shell reserved words that can prefix a command in the same segment (`{ cd x; ...; }`, `then cd x`, `! cmd`).
+_RESERVED_PREFIXES = frozenset({"{", "!", "then", "do", "else", "time"})
 _SHELL_NAMES = frozenset({"bash", "sh", "zsh", "dash", "ksh"})
 # Command wrappers that run their trailing command; value = flags that consume the next token.
 _WRAPPER_ARG_FLAGS: dict[str, frozenset[str]] = {
@@ -84,11 +86,11 @@ def _lex_segments(cmd_line: str) -> list[list[str]]:
 
 
 def _strip_command_prefix(tokens: list[str]) -> list[str]:
-    """Drops leading `VAR=value` assignments and wrapper commands (`sudo`, `env`, ...) from a segment."""
+    """Drops leading reserved words (`{`, `then`), `VAR=value` assignments and wrapper commands (`sudo`, `env`, ...) from a segment."""
     idx = 0
     while idx < len(tokens):
         tok = tokens[idx].strip("`")
-        if _ENV_ASSIGN_RE.match(tok):
+        if tok in _RESERVED_PREFIXES or _ENV_ASSIGN_RE.match(tok):
             idx += 1
             continue
         arg_flags = _WRAPPER_ARG_FLAGS.get(Path(tok).name)
