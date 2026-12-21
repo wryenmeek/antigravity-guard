@@ -520,6 +520,14 @@ def test_every_chained_merge_is_gated_not_only_the_first(monkeypatch: pytest.Mon
         ("cd a && git -C ../b commit -m x", "/repo", "/repo/b"),
         ("git -c k=v commit -m x", "/repo", "/repo"),
         ("pushd sub && git commit -m x", "/repo", "/repo/sub"),
+        ("{ cd sub; git commit -m x; }", "/repo", "/repo/sub"),
+        ("! cd sub && git commit -m x", "/repo", "/repo/sub"),
+        ("if true; then cd sub; git commit -m x; fi", "/repo", "/repo/sub"),
+        ("for i in 1; do cd sub; git commit -m x; done", "/repo", "/repo/sub"),
+        ("if cd sub; then git commit -m x; fi", "/repo", "/repo/sub"),
+        ("if false; then :; elif cd sub; then git commit -m x; fi", "/repo", "/repo/sub"),
+        ("while cd sub; do git commit -m x; break; done", "/repo", "/repo/sub"),
+        ("until cd sub; do :; done; git commit -m x", "/repo", "/repo/sub"),
         ("cd $HOME && git commit -m x", "/repo", None),
         ("cd - && git commit -m x", "/repo", None),
         ("cd && git commit -m x", "/repo", None),
@@ -566,3 +574,31 @@ def test_verify_skills_fails_closed_when_git_cannot_list_files(tmp_path: Path) -
         ok, msg = skill_receipts.verify_skills(tmp_path)
     assert not ok
     assert "git failed" in msg
+
+
+def _hook_commands(config: dict[str, Any]) -> dict[str, str]:
+    """Maps each event name to its hook command, for either harness's hooks.json shape."""
+    events = config.get("hooks") or next(v for k, v in config.items() if isinstance(v, dict))
+    out: dict[str, str] = {}
+    for event, groups in events.items():
+        # Exactly one group with one command, so a second registration fails loudly instead of being ignored.
+        assert len(groups) == 1, f"{event} must register exactly one group"
+        group = groups[0]
+        # Antigravity's `Stop` entry is a bare command object; every other entry nests it under `hooks`.
+        commands = group.get("hooks", [group])
+        assert len(commands) == 1, f"{event} must register exactly one command"
+        out[event] = commands[0]["command"]
+    return out
+
+
+def test_claude_and_antigravity_hooks_json_register_the_same_events_and_subcommands() -> None:
+    root = Path(__file__).parents[2]
+    claude = _hook_commands(json.loads((root / "hooks" / "hooks.json").read_text(encoding="utf-8")))
+    agy = _hook_commands(json.loads((root / "plugin" / "hooks.json").read_text(encoding="utf-8")))
+    assert set(claude) == set(agy) == {"PreToolUse", "PostToolUse", "Stop"}
+    expected = {"PreToolUse": "hook-pre-tool", "PostToolUse": "hook-post-tool", "Stop": "hook-stop"}
+    for event, sub in expected.items():
+        assert f"antigravity-guard {sub}" in claude[event]
+        assert f"antigravity-guard {sub}" in agy[event]
+        assert "--harness claude" in claude[event]
+        assert "--harness claude" not in agy[event]
