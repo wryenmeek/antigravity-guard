@@ -153,7 +153,7 @@ Antigravity Guard is designed to work out of the box with minimal setup, but it 
 - **What if a repository hasn't opted into skill or issue audits?**  
   Repos without `.github/required-skills.json` or `.infigraph/` pass through `verify-skills` and `lint-issue` cleanly—you still get git safety and PR telemetry with zero friction.
 - **What if our team uses Claude Code or other tools alongside Antigravity?**  
-  Claude Code is a supported second harness (development milestone; see [Claude Code: install, scope, and recovery](#claude-code-install-scope-and-recovery)). Commits carrying `Claude-Session-ID:` or `External-Session-ID:` trailers are recognized toward 100% PR provenance and listed in a separate external-session table on the PR report.
+  Claude Code is a supported second harness (development milestone; see [Claude Code: install, scope, and recovery](#claude-code-install-scope-and-recovery)). Claude Code commits carry `Claude-Session-ID:` trailers; other tools use `External-Session-ID:`. Both are recognized toward 100% PR provenance and listed in a separate external-session table on the PR report. When a Claude Code session's local transcript is found, `post` also adds a Claude Estimated Spend table at list prices, which is never added to Billed Tokens.
 - **Why do my hooks print an "installed plugin ... is older than the running CLI" warning?**  
   The Antigravity plugin bundle in `~/.gemini/config/plugins/antigravity-guard/` and the `antigravity-guard` CLI on your `PATH` come from different releases. Run `antigravity-guard sync-plugin --clean-legacy` to reinstall the plugin, or `uv tool install --force .` from an up-to-date checkout if the CLI is the stale side. The warning never blocks a tool call.
 - **Where do I go next?**  

@@ -53,7 +53,7 @@ Re-run `sync-plugin --clean-legacy` after every CLI upgrade. `validate-plugin`, 
 
 ### Claude Code
 
-The Claude Code harness reads `.claude-plugin/plugin.json` and `hooks/hooks.json`. Its hooks run the bare `antigravity-guard` command, so the CLI **must be on `PATH` for the shell Claude Code launches** (`pip install` into a venv that is not active, or an unexported `~/.local/bin`, is not enough). Verify with `command -v antigravity-guard`. If the binary is missing, `PreToolUse` fails closed (the manifest converts the failure to exit 2, so governed Bash and merge actions are blocked), but `PostToolUse` and `Stop` fail with a non-blocking exit 127, so Skill Receipt capture and Stop checks silently do not run.
+The Claude Code harness reads `.claude-plugin/plugin.json` and `hooks/hooks.json`. Its hooks run the bare `antigravity-guard` command, so the CLI **must be on `PATH` for the shell Claude Code launches** (`pip install` into a venv that is not active, or an unexported `~/.local/bin`, is not enough). Verify with `command -v antigravity-guard`. If the binary is missing or fails, `PreToolUse` fails closed (the manifest converts the failure to exit 2, so governed Bash and merge actions are blocked), but `PostToolUse` and `Stop` fail with a non-blocking exit 127, so Skill Receipt capture and Stop checks silently do not run.
 
 Install from the repository's Claude Code marketplace:
 
