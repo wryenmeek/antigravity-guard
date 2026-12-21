@@ -403,3 +403,41 @@ def test_pre_tool_injects_primary_workspace_subagent_footers_in_linked_worktree(
     assert f"Antigravity-Session-ID: {parent_cid}" in rewritten
     assert "validated-by: ce-code-review at " in rewritten
     assert child_cid in rewritten
+
+
+@pytest.mark.parametrize(
+    "command",
+    ["{ cd sub; git commit -m 'feat: x'; }", "if cd sub; then git commit -m 'feat: x'; fi"],
+)
+def test_pre_tool_cli_gates_the_repo_a_grouped_cd_commit_really_runs_in(
+    git_worktree_env: GitWorktreeFixture, tmp_path: Path, command: str
+) -> None:
+    """A `cd sub` inside a brace group or `if` must gate `sub`'s rules, not the parent checkout's."""
+    parent = git_worktree_env.repo_dir  # no required-skills rules here
+    sub = parent / "sub"
+    sub.mkdir()
+    env = _clean_git_env()
+    subprocess.run(["git", "-C", str(sub), "init", "-q", "--initial-branch=main"], check=True, env=env)
+    (sub / ".github").mkdir()
+    (sub / ".github" / "required-skills.json").write_text(
+        json.dumps({"rules": [{"pattern": "*.py", "required_skills": ["ce-code-review"], "enforcement": "gate"}]}),
+        encoding="utf-8",
+    )
+    (sub / "module.py").write_text("x = 1\n", encoding="utf-8")
+    subprocess.run(["git", "-C", str(sub), "add", "module.py"], check=True, env=env)
+
+    payload = {
+        "conversationId": "12345678-1234-4234-8234-1234567890ab",
+        "cwd": str(parent),
+        "toolCall": {"name": "run_command", "args": {"CommandLine": command}},
+    }
+    res = subprocess.run(
+        [sys.executable, "-m", "antigravity_guard.cli", "hook-pre-tool"],
+        input=json.dumps(payload),
+        capture_output=True,
+        text=True,
+        timeout=30,
+        env={**env, "HOME": str(tmp_path), "PLUGIN_DATA": str(tmp_path / "pdata")},
+        check=False,
+    )
+    assert json.loads(res.stdout)["decision"] == "deny", res.stdout + res.stderr
