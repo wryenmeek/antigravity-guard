@@ -9,7 +9,7 @@ import os
 import re
 import shlex
 import time
-from collections.abc import Iterator
+from collections.abc import Generator
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from fnmatch import fnmatch
@@ -247,7 +247,7 @@ def _rotate_jsonl(target: Path, *, keep_lines: int | None = None) -> None:
 
 
 @contextlib.contextmanager
-def _receipt_lock(target: Path) -> Iterator[None]:
+def _receipt_lock(target: Path) -> Generator[None]:
     """Exclusive advisory lock on `<target>.lock`; a no-op where `fcntl` is unavailable."""
     if _fcntl is None:
         yield
