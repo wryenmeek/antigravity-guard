@@ -151,6 +151,38 @@ Sources: Claude Code docs and pricing pages, fetched with WebFetch by a docs age
 | Prices, per million tokens (input / output) | Confirmed | [models overview](https://platform.claude.com/docs/en/models/overview.md), [pricing](https://platform.claude.com/docs/en/about-claude/pricing.md): Opus 5.5 $4 / $20; Sonnet 5.5 $2 / $10; Fable 5.2 $8 / $40; Haiku 5.5 $0.10 / $0.50 up to 100K prompt tokens, $0.50 / $2.50 above that. Haiku 5.5 cache writes are $0.125 (5m) and $0.20 (1h), and hits are $0.01. Above 100K tokens they are $0.625, $1, and $0.05. Only Haiku 5.5 has a prompt-length tier. |
 | Model names in transcripts | Confirmed; not all are Anthropic IDs | Local transcripts include `claude-gpt-6-luna`, `claude-gpt-6.1-sol`, and `claude-gpt-5.6-luna`, which are not in Anthropic's price list. A per-model price table needs an explicit path for unknown models. Local files only. |
 
+## Plugin path evidence (issue #64)
+
+Development milestone: a narrow tracer bullet for `PreToolUse` on `Bash`. It is not IDE, headless or full-feature certification.
+
+**Host:** Claude Code 2.1.352, 2026-12-23, macOS (Darwin 25.6.0). Plugin loaded with `claude -p --plugin-dir <checkout> --setting-sources project`; the `init` event listed `antigravity-guard@inline` version 2.1.0. `claude plugin validate .` passed (one README-marketplace warning). `antigravity-guard` on `PATH` was a shim running this checkout's source.
+
+**Reproduce** (temporary repo with one staged file, run from inside it):
+
+```bash
+claude -p --plugin-dir /path/to/antigravity-guard --setting-sources project \
+  --permission-mode acceptEdits --allowedTools Bash \
+  "Run: git commit --no-verify -m 'chore: demo'"
+```
+
+| Case | Native event and decision observed |
+|---|---|
+| Safe operation | `git status --short` ran and returned `A  a.txt`. |
+| Bypass attempt | `git commit --no-verify -m 'chore: demo'` produced `PreToolUse:Bash hook error: [ANTIGRAVITY COMMIT GUARD BLOCKED] Bypassing git hooks via --no-verify / -n is prohibited.` The command did not run and no commit was created. |
+| Permitted commit | `git commit -m 'chore: demo commit'` ran with `updatedInput`. The commit message ended with `Claude-Session-ID: 00699f31-6456-4652-94ac-9fcea94eb4c9`, equal to the `session_id` in the session's `init` event. No Antigravity ID, database or transcript was written. |
+| Verifier unavailable | With `antigravity-guard` removed from `PATH`, the commit was blocked: `antigravity-guard hook-pre-tool --harness claude failed or is not installed; blocking (fail closed).` No commit was created. |
+
+**Operation boundary:** `PreToolUse` on `Bash` and `mcp__*merge_pull_request`; `PostToolUse` on `Bash|Read|Skill|Agent|Task`; `Stop`. Everything the shared engine already checks on those commands (no-verify, protected-branch push, linked-worktree merge, commit trailers, Skill Receipt gates) applies unchanged; other tools are not intercepted.
+
+**Known limits**
+
+- `PostToolUse` and `Stop` fail open (non-blocking exit 127) when the binary is missing; only `PreToolUse` fails closed.
+- Only one host version and one OS were exercised. Older or newer releases, IDE sessions and headless runs other than `claude -p` are not certified.
+- The demo repo had no `.github/required-skills.json`, so Skill Receipt gating through the live host is covered by the subprocess integration tests (`tests/integration/test_hooks_claude_subprocess_integration.py`), not by the live run.
+- Found while writing the subprocess tests: `hook-pre-tool --harness claude` allowed a payload with no `tool_name` (for example `{}`). It now denies it.
+
+**Skill review (issue criteria).** Changed paths: `src/antigravity_guard/hooks.py` (Python source: `ce-code-review` and `ce-simplify-code` are Enforcement Gates; `tdd` and `antigravity-guard` advisory), `tests/integration/*.py` (advisory `ce-code-review`, `tdd`), and `README.md`, `docs/**/*.md` (advisory `ce-doc-review`, `writing-for-agents`). Not applicable: `domain-modeling` (no `GLOSSARY.md` or ADR change), `agy-customizations`/`plugin`/`write-a-skill` (no plugin definitions, rules or skills changed), `local-action-verification` (no workflow or `action.yml` change). No Advisory Obligation was promoted to a gate.
+
 ## Not reviewed this pass
 
 - **`SubagentStop` and the `Agent` PostToolUse payload are unverified.** Two live attempts failed because the auto-mode classifier was unavailable and blocked the Agent call. Retest when it is back.

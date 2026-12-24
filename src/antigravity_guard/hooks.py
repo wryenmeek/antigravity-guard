@@ -864,8 +864,10 @@ def handle_pre_tool_hook(harness: str | None = None) -> None:
         sys.stdout.write(json.dumps(_deny_unparseable("antigravity-guard received a non-object PreToolUse payload.")))
         return
     try:
-        if harness == "claude" and "toolCall" in payload:
-            result = _deny_unparseable("antigravity-guard --harness claude received an Antigravity-shaped payload.")
+        if harness == "claude" and ("toolCall" in payload or not isinstance(payload.get("tool_name"), str)):
+            result = _deny_unparseable(
+                "antigravity-guard --harness claude received a payload that is not Claude-shaped (no string tool_name)."
+            )
         elif payload_is_claude(payload, harness):
             result = _render_claude_pre_tool(_evaluate_pre_tool_payload(_normalize_claude_pre_tool(payload)), payload)
         elif "toolCall" in payload:
