@@ -104,12 +104,48 @@ Antigravity Guard is designed to work out of the box with minimal setup, but it 
 
 ---
 
+## Claude Code: install, scope, and recovery
+
+> **Development milestone.** Baseline Safety for Claude Code is implemented and tested in-process and through the CLI as a subprocess. It is not yet certified across every Claude Code release; see the evidence record in [docs/analysis/claude-code-port.md](analysis/claude-code-port.md#plugin-path-evidence-issue-64).
+
+**Install and enable**
+
+1. Install the CLI so `antigravity-guard` is on the `PATH` of the shell Claude Code launches (`uv tool install .` or `pip install`), and check `command -v antigravity-guard`.
+2. Enable the plugin from this repository's `.claude-plugin/` (manifest) and `hooks/hooks.json` (hooks). Claude Code reads both; `validate-plugin` keeps the Claude and Antigravity versions in lockstep.
+3. Verify with `claude plugin validate .`, then run a governed command (for example `git commit --no-verify -m x`) and confirm it is denied.
+
+**What is protected (`PreToolUse`, matcher `Bash` and `mcp__*merge_pull_request`)**
+
+| Action | Result |
+| :--- | :--- |
+| `git commit --no-verify` / `-n` | Denied, with the reason |
+| `git commit` | Allowed; a `Claude-Session-ID:` trailer is added through `updatedInput`, plus `validated-by:` footers when required skills have fresh receipts |
+| Commit staged files covered by a `gate` rule without a fresh Skill Receipt | Denied until the skill is read or invoked |
+| `git push` to `main` / `master`; `git merge` / `gh pr merge` in a linked worktree (except `git merge --abort`) | Denied |
+| Unparseable or unrecognised payload, or an internal error while evaluating | Denied (fail closed, exit code 0 with a deny decision) |
+| A missing `antigravity-guard` binary | Denied (the manifest converts the failure to exit 2) |
+
+**Known limits**
+
+- Only supported operations are intercepted: Bash commands and merge-PR MCP tools. Other tools, shells, and languages are not intercepted.
+- `PostToolUse` (Skill Receipt capture) and `Stop` (incomplete-audit guard) fail open with a non-blocking error when the binary is missing, or return `{}` for an unrecognised payload.
+- Native Claude token spend is estimated from transcripts, never billed or fabricated; an unmeasured session is not reported as zero.
+- Exercised live only on Claude Code 2.1.352 (macOS, `claude -p`). IDE sessions, other releases and other operating systems are not certified, and a release that ignores hook output is not detected beyond `validate-plugin`.
+
+**Recovery**
+
+- A denied command prints the violated requirement and the fix; follow it (for example read the required `SKILL.md`, drop `--no-verify`, or open a PR instead of pushing to `main`). Do not disable the hook.
+- If every governed action is denied with "failed or is not installed", put the CLI on `PATH` and restart Claude Code.
+- A plugin/CLI version mismatch prints a non-blocking stderr warning; run `antigravity-guard sync-plugin --clean-legacy` or `uv tool install --force .`.
+
+---
+
 ## Common Questions
 
 - **What if a repository hasn't opted into skill or issue audits?**  
   Repos without `.github/required-skills.json` or `.infigraph/` pass through `verify-skills` and `lint-issue` cleanly—you still get git safety and PR telemetry with zero friction.
 - **What if our team uses Claude Code or other tools alongside Antigravity?**  
-  Commits carrying `Claude-Session-ID:` or `External-Session-ID:` trailers are recognized toward 100% PR provenance and listed in a separate external-session table on the PR report.
+  Claude Code is a supported second harness (development milestone; see [Claude Code: install, scope, and recovery](#claude-code-install-scope-and-recovery)). Commits carrying `Claude-Session-ID:` or `External-Session-ID:` trailers are recognized toward 100% PR provenance and listed in a separate external-session table on the PR report.
 - **Why do my hooks print an "installed plugin ... is older than the running CLI" warning?**  
   The Antigravity plugin bundle in `~/.gemini/config/plugins/antigravity-guard/` and the `antigravity-guard` CLI on your `PATH` come from different releases. Run `antigravity-guard sync-plugin --clean-legacy` to reinstall the plugin, or `uv tool install --force .` from an up-to-date checkout if the CLI is the stale side. The warning never blocks a tool call.
 - **Where do I go next?**  
