@@ -3,7 +3,7 @@
   "version": "2.1.0",
   "description": "Enforces deterministic commit receipts, skill execution provenance, adversarial issue audits, automated PR spend telemetry, and pre-merge validation gates via harness hooks",
   "author": {
-    "name": "wryenmeek",
+    "name": "Wryen Meek",
     "url": "https://github.com/wryenmeek"
   },
   "skills": "./plugin/skills",

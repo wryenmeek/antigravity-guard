@@ -111,8 +111,16 @@ Antigravity Guard is designed to work out of the box with minimal setup, but it 
 **Install and enable**
 
 1. Install the CLI so `antigravity-guard` is on the `PATH` of the shell Claude Code launches (`uv tool install .` or `pip install`), and check `command -v antigravity-guard`.
-2. Enable the plugin from this repository's `.claude-plugin/` (manifest) and `hooks/hooks.json` (hooks). Claude Code reads both; `validate-plugin` keeps the Claude and Antigravity versions in lockstep.
-3. Verify with `claude plugin validate .`, then run a governed command (for example `git commit --no-verify -m x`) and confirm it is denied.
+2. Install the plugin from this repository's Claude Code marketplace (`.claude-plugin/marketplace.json`):
+
+   ```bash
+   claude plugin marketplace add wryenmeek/antigravity-guard
+   claude plugin install antigravity-guard@antigravity-guard
+   ```
+
+   To load it from a local checkout instead, run `claude --plugin-dir /path/to/antigravity-guard`. Claude Code reads `.claude-plugin/plugin.json` (manifest) and `hooks/hooks.json` (hooks); `validate-plugin` keeps the Claude and Antigravity versions in lockstep and checks the marketplace entry and `author`.
+3. Expect Claude Code's plugin screen to say "Couldn't check what this hook does" for the merge-guard hook: it is a shell command (`antigravity-guard hook-pre-tool --harness claude`) that cannot be inspected statically.
+4. Verify with `claude plugin validate .`, then run a governed command (for example `git commit --no-verify -m x`) and confirm it is denied.
 
 **What is protected (`PreToolUse`, matcher `Bash` and `mcp__*merge_pull_request`)**
 
