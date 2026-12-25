@@ -146,7 +146,27 @@ def _check_claude_manifest(root: Path) -> list[str]:
         errors.append(f".claude-plugin version {manifest.get('version')!r} != __version__ {__version__!r}")
     if not (root / "hooks" / "hooks.json").is_file():
         errors.append("Missing hooks/hooks.json for the Claude Code plugin")
+    if not manifest.get("author"):
+        errors.append("Missing `author` in .claude-plugin/plugin.json")
+    errors.extend(_check_claude_marketplace(root))
     return errors
+
+
+def _check_claude_marketplace(root: Path) -> list[str]:
+    """Checks `.claude-plugin/marketplace.json` lists this plugin at the current version."""
+    path = root / ".claude-plugin" / "marketplace.json"
+    if not path.is_file():
+        return ["Missing .claude-plugin/marketplace.json for the Claude Code plugin"]
+    try:
+        market = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        return [f"Invalid .claude-plugin/marketplace.json: {exc}"]
+    entries = [p for p in market.get("plugins", []) if isinstance(p, dict) and p.get("name") == "antigravity-guard"]
+    if len(entries) != 1:
+        return ["Expected exactly one 'antigravity-guard' entry in .claude-plugin/marketplace.json"]
+    if entries[0].get("version") != __version__:
+        return [f".claude-plugin/marketplace.json version {entries[0].get('version')!r} != __version__ {__version__!r}"]
+    return []
 
 
 def _ensure_symlink(target: Path, link_path: Path) -> None:

@@ -1,0 +1,16 @@
+{
+  "name": "antigravity-guard",
+  "description": "Antigravity Guard: deterministic commit receipts, skill provenance, and pre-merge gates for Claude Code.",
+  "owner": {
+    "name": "wryenmeek",
+    "url": "https://github.com/wryenmeek"
+  },
+  "plugins": [
+    {
+      "name": "antigravity-guard",
+      "source": "./",
+      "version": "2.1.0",
+      "description": "Enforces deterministic commit receipts, skill execution provenance, adversarial issue audits, automated PR spend telemetry, and pre-merge validation gates via harness hooks"
+    }
+  ]
+}
