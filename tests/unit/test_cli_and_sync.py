@@ -428,10 +428,20 @@ def test_claude_manifest_checks(tmp_path: Path) -> None:
     assert not ok and any("Invalid .claude-plugin/plugin.json" in e for e in errs)
     (d / "plugin.json").write_text(json.dumps({"name": "x", "version": "0"}), encoding="utf-8")
     ok, errs = plugin_sync.validate_plugin_bundle(repo_root=repo_root, strict=False)
-    assert not ok and len(errs) == 3
+    assert not ok and len(errs) == 5
+    assert any("author" in e for e in errs) and any("marketplace.json" in e for e in errs)
     (repo_root / "hooks").mkdir()
     (repo_root / "hooks" / "hooks.json").write_text("{}", encoding="utf-8")
     (d / "plugin.json").write_text(
-        json.dumps({"name": "antigravity-guard", "version": plugin_sync.__version__}), encoding="utf-8"
+        json.dumps({"name": "antigravity-guard", "version": plugin_sync.__version__, "author": {"name": "a"}}),
+        encoding="utf-8",
     )
+    ok, errs = plugin_sync.validate_plugin_bundle(repo_root=repo_root, strict=False)
+    assert not ok and errs == ["Missing .claude-plugin/marketplace.json for the Claude Code plugin"]
+    market = {"plugins": [{"name": "antigravity-guard", "version": "0"}]}
+    (d / "marketplace.json").write_text(json.dumps(market), encoding="utf-8")
+    ok, errs = plugin_sync.validate_plugin_bundle(repo_root=repo_root, strict=False)
+    assert not ok and any("marketplace.json version" in e for e in errs)
+    market["plugins"][0]["version"] = plugin_sync.__version__
+    (d / "marketplace.json").write_text(json.dumps(market), encoding="utf-8")
     assert plugin_sync.validate_plugin_bundle(repo_root=repo_root, strict=False) == (True, [])
