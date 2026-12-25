@@ -342,6 +342,21 @@ def get_pr_comments(pr_num: int, repo: str | None = None, timeout: int = DEFAULT
     return data.get("comments", [])
 
 
+def get_pr_body(pr_num: int, repo: str | None = None, timeout: int = DEFAULT_TIMEOUT_SEC) -> str:
+    """Fetches the body markdown of a PR via `gh pr view`."""
+    cmd = ["gh", "pr", "view", str(pr_num), "--json", "body"]
+    if repo:
+        cmd.extend(["-R", repo])
+    try:
+        res = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, check=False)
+    except subprocess.TimeoutExpired as exc:
+        raise RuntimeError(f"GitHub CLI timed out after {timeout}s fetching PR #{pr_num} body") from exc
+    if res.returncode != 0:
+        raise RuntimeError(f"Failed to fetch PR #{pr_num} body: {res.stderr.strip()}")
+    data = json.loads(res.stdout)
+    return str(data.get("body") or "")
+
+
 def post_commit_status(
     sha: str,
     state: str,

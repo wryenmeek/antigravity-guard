@@ -712,6 +712,53 @@ def extract_issue_review_skills(body: str) -> list[str]:
     return issue_lint._extract_skill_review_criteria(body or "")
 
 
+def fetch_issue_comments(
+    repo_slug: str,
+    issue_num: int,
+    *,
+    timeout_sec: int = 15,
+) -> list[dict[str, Any]]:
+    """Fetch comments on a GitHub issue via `gh issue view --json comments`."""
+    try:
+        proc = subprocess.run(
+            ["gh", "issue", "view", str(issue_num), "--repo", repo_slug, "--json", "comments"],
+            capture_output=True,
+            text=True,
+            timeout=timeout_sec,
+            check=False,
+        )
+    except (subprocess.TimeoutExpired, OSError):
+        return []
+    if proc.returncode != 0:
+        return []
+    try:
+        data = json.loads(proc.stdout or "{}")
+    except json.JSONDecodeError:
+        return []
+    comments = data.get("comments")
+    return list(comments) if isinstance(comments, list) else []
+
+
+def format_issue_comments(comments: list[dict[str, Any]], *, max_chars: int = 6000) -> str:
+    """Format GitHub issue comments into a bounded Markdown block for agent prompts."""
+    if not comments:
+        return "(none)"
+    parts: list[str] = []
+    for idx, c in enumerate(comments, start=1):
+        author_raw = c.get("author")
+        author = (
+            str(author_raw.get("login") or "unknown") if isinstance(author_raw, dict) else str(author_raw or "unknown")
+        )
+        created_at = str(c.get("createdAt") or "").strip()
+        body = str(c.get("body") or "").strip()
+        header = f"Comment {idx} (@{author}" + (f", {created_at}" if created_at else "") + "):"
+        parts.append(f"{header}\n{body}")
+    joined = "\n\n".join(parts)
+    if len(joined) > max_chars:
+        return joined[:max_chars] + "\n... [truncated]"
+    return joined
+
+
 def make_issue_branch_name(issue: dict[str, Any], *, prefix: str | None = None) -> str:
     """Build a deterministic git branch name from issue number, labels, and title."""
     num = int(issue["number"])

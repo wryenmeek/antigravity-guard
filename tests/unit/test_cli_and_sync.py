@@ -90,6 +90,8 @@ def test_cli_main_dispatch_commands(tmp_path: Path, monkeypatch: pytest.MonkeyPa
             "verify_pr_telemetry",
             return_value=(True, "Telemetry OK", None, "abcdef12"),
         ),
+        patch.object(cli, "get_pr_body", return_value=""),
+        patch.object(cli, "get_all_pr_commits_and_head", return_value=([], "abcdef12")),
         patch.object(cli, "verify_skills", return_value=(True, "Skills OK")) as m_sk,
         patch.object(cli, "verify_issue_audits", return_value=(False, "Issue audit incomplete")) as m_is,
     ):
@@ -445,3 +447,61 @@ def test_claude_manifest_checks(tmp_path: Path) -> None:
     market["plugins"][0]["version"] = plugin_sync.__version__
     (d / "marketplace.json").write_text(json.dumps(market), encoding="utf-8")
     assert plugin_sync.validate_plugin_bundle(repo_root=repo_root, strict=False) == (True, [])
+
+
+def test_verify_pr_issue_audits_enforces_pr_body_closes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / ".infigraph" / "reviews").mkdir(parents=True)
+    with (
+        patch.object(cli, "verify_pr_telemetry", return_value=(True, "Telemetry OK", None, "abcdef12")),
+        patch.object(cli, "get_pr_body", return_value="Manual recovery.\n\nCloses #169\n"),
+        patch.object(
+            cli, "get_all_pr_commits_and_head", return_value=([{"messageHeadline": "fix: stuff"}], "abcdef12")
+        ),
+    ):
+        monkeypatch.setattr("sys.argv", ["antigravity-guard", "verify", "--pr", "169", "--verify-issue-audits"])
+        with pytest.raises(SystemExit) as exc:
+            cli.main()
+        assert exc.value.code == 1
+    captured = capsys.readouterr()
+    assert "issue_169_audit.json" in captured.err
+
+
+def test_verify_pr_issue_audits_fails_closed_when_pr_body_fetch_errors(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    with (
+        patch.object(cli, "verify_pr_telemetry", return_value=(True, "Telemetry OK", None, "abcdef12")),
+        patch.object(cli, "get_pr_body", side_effect=RuntimeError("gh failed")),
+    ):
+        monkeypatch.setattr("sys.argv", ["antigravity-guard", "verify", "--pr", "169", "--verify-issue-audits"])
+        with pytest.raises(SystemExit) as exc:
+            cli.main()
+        assert exc.value.code == 1
+    captured = capsys.readouterr()
+    assert "Could not inspect PR #169" in captured.err
+    assert "gh failed" in captured.err
+
+
+def test_github_get_pr_body() -> None:
+    import subprocess
+
+    from antigravity_guard import github
+
+    with patch("subprocess.run", return_value=subprocess.CompletedProcess([], 0, '{"body": "Closes #169"}', "")):
+        assert github.get_pr_body(169, "o/r") == "Closes #169"
+    with patch("subprocess.run", return_value=subprocess.CompletedProcess([], 0, '{"body": null}', "")):
+        assert github.get_pr_body(169, "o/r") == ""
+    with (
+        patch("subprocess.run", return_value=subprocess.CompletedProcess([], 1, "", "not found")),
+        pytest.raises(RuntimeError, match="Failed to fetch PR #169 body"),
+    ):
+        github.get_pr_body(169, "o/r")
+    with (
+        patch("subprocess.run", side_effect=subprocess.TimeoutExpired(cmd="gh", timeout=5)),
+        pytest.raises(RuntimeError, match="timed out after 5s"),
+    ):
+        github.get_pr_body(169, "o/r", timeout=5)
