@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import subprocess
 from pathlib import Path
@@ -170,7 +171,7 @@ def test_closing_keyword_does_not_hide_other_unverified_ledgers(
     ):
         ok, msg = cli._verify_pr_issue_audits(args)
     assert not ok
-    assert "issue_7_audit.json" in msg or "issue_42_audit.json" in msg
+    assert "issue_7_audit.json" in msg
 
 
 def test_unreadable_gh_binary_fails_closed(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -235,3 +236,76 @@ def test_pre_commit_review_and_readiness_audit_workflows_use_issue_comments() ->
     assert "issue_context_text" in pre
     ready = Path("plugin/workflows/issue-readiness-audit/workflow.py").read_text(encoding="utf-8")
     assert "format_issue_comments" in ready
+
+
+SUBAGENT_UUID = "11111111-2222-4333-8444-555555555555"
+
+
+def _write_ledger(repo: Path, issue: int, ac: dict[str, object]) -> None:
+    reviews = repo / ".infigraph" / "reviews"
+    reviews.mkdir(parents=True, exist_ok=True)
+    ledger = {
+        "issue": issue,
+        "audit_phase": "VERIFIED_COMPLETE",
+        "subagent_conversation_id": SUBAGENT_UUID,
+        "findings": [],
+        "acceptance_criteria": [ac],
+    }
+    (reviews / f"issue_{issue}_audit.json").write_text(json.dumps(ledger), encoding="utf-8")
+
+
+def _pr_body_only_gate(repo: Path, monkeypatch: pytest.MonkeyPatch, body: str = "Closes #42") -> tuple[bool, str]:
+    monkeypatch.chdir(repo)
+    args = argparse.Namespace(pr=7, repo=None, timeout=5)
+    with (
+        patch.object(cli, "get_all_pr_commits_and_head", return_value=_commits("feat: x")),
+        patch.object(cli, "get_pr_body", return_value=body),
+    ):
+        return cli._verify_pr_issue_audits(args)
+
+
+def _valid_ac(repo: Path) -> dict[str, object]:
+    artifact = repo / "scripts" / "engine.py"
+    artifact.parent.mkdir(parents=True, exist_ok=True)
+    artifact.write_text("def run() -> int:\n    return 1\n", encoding="utf-8")
+    return {
+        "id": "AC-1",
+        "status": "IMPLEMENTED",
+        "artifact": "scripts/engine.py",
+        "artifact_sha256": hashlib.sha256(artifact.read_bytes()).hexdigest(),
+        "symbols": ["run"],
+    }
+
+
+def test_pr_body_close_keyword_passes_with_a_valid_ledger(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    _init_repo(tmp_path)
+    _write_ledger(tmp_path, 42, _valid_ac(tmp_path))
+    ok, msg = _pr_body_only_gate(tmp_path, monkeypatch)
+    assert ok, msg
+
+
+def test_pr_body_close_keyword_fails_when_the_ledger_is_missing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _init_repo(tmp_path)
+    ok, msg = _pr_body_only_gate(tmp_path, monkeypatch)
+    assert not ok
+    assert "issue_42_audit.json" in msg
+
+
+def test_pr_body_close_keyword_fails_on_a_stale_artifact_hash(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    _init_repo(tmp_path)
+    ac = _valid_ac(tmp_path)
+    (tmp_path / "scripts" / "engine.py").write_text("def run() -> int:\n    return 2\n", encoding="utf-8")
+    _write_ledger(tmp_path, 42, ac)
+    ok, msg = _pr_body_only_gate(tmp_path, monkeypatch)
+    assert not ok
+    assert "stale artifact_sha256" in msg
+
+
+def test_implemented_criterion_without_an_artifact_is_rejected(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    _init_repo(tmp_path)
+    _write_ledger(tmp_path, 42, {"id": "AC-1", "status": "IMPLEMENTED"})
+    ok, msg = _pr_body_only_gate(tmp_path, monkeypatch)
+    assert not ok
+    assert "names no artifact" in msg

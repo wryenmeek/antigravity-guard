@@ -221,7 +221,7 @@ def _verify_acceptance_criterion(ac: dict[str, Any], repo_root: Path) -> list[st
 
     rel_artifact = str(ac.get("artifact") or "").strip()
     if not rel_artifact:
-        return []
+        return [f"AC {ac_id} is IMPLEMENTED but names no artifact to verify"]
     artifact = (repo_root.resolve() / rel_artifact).resolve()
     if not artifact.is_relative_to(repo_root.resolve()) or not artifact.is_file():
         return [f"AC {ac_id} references missing artifact: {rel_artifact}"]
