@@ -207,6 +207,7 @@ else:
     num = int(issue["number"])
     title = str(issue.get("title") or "")
     body = str(issue.get("body") or "")
+    comments_text = wf.format_issue_comments(issue)
     labels = [lbl.get("name", "") if isinstance(lbl, dict) else str(lbl) for lbl in (issue.get("labels") or [])]
 
     lint_by_issue = wf.lint_issue_batch_inproc(repo_path, [num], repo_slug=repo_slug)
@@ -284,6 +285,7 @@ else:
             f"Required/advisory review skills: {combined_extra_skills}\n"
             f"Pre-check commands to pass:\n{precheck_hint}\n\n"
             f"Issue body:\n---\n{body[:12000]}\n---\n\n"
+            f"Issue comments (triage/ADR constraints):\n---\n{comments_text or '(none)'}\n---\n\n"
             f"Implement all acceptance criteria, run tests/pre-checks, stage all modified/new files in "
             f"`{worktree_path}`, and return via `finish`."
         )
@@ -402,7 +404,7 @@ else:
                 auditor_standing = (
                     f"You are an independent adversarial acceptance-criteria auditor for {repo_slug}#{num} "
                     f"inspecting worktree `{worktree_path}`.\n"
-                    f"Verify every acceptance criterion in the issue against the staged diff and live files.\n"
+                    f"Verify every acceptance criterion in the issue body AND any constraint stated in issue comments against the staged diff and live files.\n"
                     f"For each AC, provide a single existing repo-relative `artifact` file path and `symbols`:\n"
                     f"- For `.py` artifacts: exact top-level `def`/`async def`/`class` or `Class.method` names "
                     f"defined in that `artifact` file.\n"
@@ -429,6 +431,7 @@ else:
                         f"Audit implementation of {repo_slug}#{num}: {title}\n\n"
                         f"Staged files: {staged_files}\n\n"
                         f"Issue body:\n---\n{body[:10000]}\n---\n\n"
+                        f"Issue comments (triage/ADR constraints):\n---\n{comments_text or '(none)'}\n---\n\n"
                         f"Staged diff:\n```diff\n{full_diff}\n```\n\n"
                         f"Return structured AC verification and findings via `finish`."
                     )

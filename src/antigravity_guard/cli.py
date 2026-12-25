@@ -13,6 +13,7 @@ from antigravity_guard import __version__
 from antigravity_guard.git_worktree import prune_merged_branches_and_worktrees, resolve_trusted_cwd
 from antigravity_guard.github import (
     get_all_pr_commits_and_head,
+    get_pr_body,
     get_pr_comments,
     get_pr_commits,
     get_repo_owner_and_name,
@@ -26,7 +27,7 @@ from antigravity_guard.hooks import (
     handle_stop_hook_cli,
     is_direct_push_to_main,
 )
-from antigravity_guard.issue_audit import handle_stop_hook, verify_issue_audits
+from antigravity_guard.issue_audit import extract_closed_issue_numbers, handle_stop_hook, verify_issue_audits
 from antigravity_guard.issue_lint import lint_issue, lint_issues_batch, parse_issue_spec
 from antigravity_guard.plugin_sync import (
     find_agy,
@@ -276,6 +277,17 @@ def _hold_pending(
     return 0
 
 
+def _verify_pr_body_audits(args: argparse.Namespace) -> tuple[bool, str]:
+    """Enforces issue audit ledgers for `Closes/Fixes/Resolves #N` found in the PR body; fails closed."""
+    try:
+        pr_body = get_pr_body(args.pr, args.repo, timeout=args.timeout)
+    except RuntimeError as exc:
+        return False, f"Could not read PR body to check Closes/Fixes/Resolves references: {exc}"
+    if not extract_closed_issue_numbers(pr_body):
+        return True, ""
+    return verify_issue_audits(Path.cwd(), mode="strict", commit_msg=pr_body, verify_transcripts=False)
+
+
 def _run_verify(args: argparse.Namespace) -> int:
     if args.trusted_base_ref is not None and not args.verify_skill_receipts:
         sys.stderr.write("--trusted-base-ref requires --verify-skill-receipts.\n")
@@ -299,6 +311,10 @@ def _run_verify(args: argparse.Namespace) -> int:
         ok_iss, iss_msg = verify_issue_audits(Path.cwd(), mode="strict", verify_transcripts=False)
         extra_msgs.append(iss_msg)
         gates_ok = gates_ok and ok_iss
+        ok_body, body_msg = _verify_pr_body_audits(args)
+        if body_msg:
+            extra_msgs.append(body_msg)
+        gates_ok = gates_ok and ok_body
 
     passed = telemetry_ok and gates_ok
     full_msg = "\n".join([msg, *extra_msgs])

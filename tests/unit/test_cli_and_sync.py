@@ -92,6 +92,7 @@ def test_cli_main_dispatch_commands(tmp_path: Path, monkeypatch: pytest.MonkeyPa
         ),
         patch.object(cli, "verify_skills", return_value=(True, "Skills OK")) as m_sk,
         patch.object(cli, "verify_issue_audits", return_value=(False, "Issue audit incomplete")) as m_is,
+        patch.object(cli, "get_pr_body", return_value=""),
     ):
         monkeypatch.setattr(
             "sys.argv",
@@ -435,3 +436,42 @@ def test_claude_manifest_checks(tmp_path: Path) -> None:
         json.dumps({"name": "antigravity-guard", "version": plugin_sync.__version__}), encoding="utf-8"
     )
     assert plugin_sync.validate_plugin_bundle(repo_root=repo_root, strict=False) == (True, [])
+
+
+def test_verify_issue_audits_checks_pr_body_closes_and_fails_closed(monkeypatch: pytest.MonkeyPatch) -> None:
+    calls: list[str] = []
+
+    def fake_audits(*_a: object, commit_msg: str = "", **_k: object) -> tuple[bool, str]:
+        calls.append(commit_msg)
+        return (False, "ledger missing") if commit_msg else (True, "ok")
+
+    argv = ["antigravity-guard", "verify", "--pr", "15", "--verify-issue-audits"]
+    with (
+        patch.object(cli, "verify_pr_telemetry", return_value=(True, "Telemetry OK", None, "abcdef12")),
+        patch.object(cli, "verify_issue_audits", side_effect=fake_audits),
+        patch.object(cli, "get_pr_body", return_value="Summary\n\nCloses #42"),
+    ):
+        monkeypatch.setattr("sys.argv", argv)
+        with pytest.raises(SystemExit) as exc:
+            cli.main()
+    assert exc.value.code == 1
+    assert calls == ["", "Summary\n\nCloses #42"]
+
+    with (
+        patch.object(cli, "verify_pr_telemetry", return_value=(True, "Telemetry OK", None, "abcdef12")),
+        patch.object(cli, "verify_issue_audits", return_value=(True, "ok")),
+        patch.object(cli, "get_pr_body", side_effect=RuntimeError("boom")),
+    ):
+        monkeypatch.setattr("sys.argv", argv)
+        with pytest.raises(SystemExit) as exc:
+            cli.main()
+    assert exc.value.code == 1
+
+
+def test_format_issue_comments_includes_authors_and_skips_empty() -> None:
+    from antigravity_guard import workflows
+
+    issue = {"comments": [{"author": {"login": "a"}, "body": "Use ADR 0001 helper"}, {"body": " "}, "junk"]}
+    out = workflows.format_issue_comments(issue)
+    assert "@a:" in out and "ADR 0001" in out
+    assert workflows.format_issue_comments({}) == ""

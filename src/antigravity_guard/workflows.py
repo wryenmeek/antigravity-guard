@@ -40,7 +40,7 @@ _PR_LIST_FIELDS = (
     "updatedAt,url,reviewDecision,statusCheckRollup,mergeStateStatus"
 )
 _PR_DETAIL_FIELDS = "files,reviews,comments"
-_ISSUE_FIELDS = "number,title,state,labels,updatedAt,url,body"
+_ISSUE_FIELDS = "number,title,state,labels,updatedAt,url,body,comments"
 
 
 def parse_github_slug(remote_url: str | None) -> str | None:
@@ -396,6 +396,22 @@ def run_pre_review_checks(
         if not item["ok"]:
             break
     return results
+
+
+def format_issue_comments(issue: dict[str, Any], *, limit: int = 8000) -> str:
+    """Renders issue comments (triage/ADR constraints) as text for AC audit prompts, newest kept on truncation."""
+    parts: list[str] = []
+    for c in issue.get("comments") or []:
+        if not isinstance(c, dict):
+            continue
+        text = str(c.get("body") or "").strip()
+        if not text:
+            continue
+        author = c.get("author")
+        login = author.get("login") if isinstance(author, dict) else None
+        parts.append(f"@{login or 'unknown'}:\n{text}")
+    joined = "\n\n".join(parts)
+    return joined[-limit:] if len(joined) > limit else joined
 
 
 def _view_single_issue(repo_slug: str, issue_num: int, timeout_sec: int) -> dict[str, Any] | None:
