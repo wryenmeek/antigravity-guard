@@ -327,6 +327,26 @@ def get_pr_commits(pr_num: int, repo: str | None = None, timeout: int = DEFAULT_
     return commits
 
 
+def get_pr_body(pr_num: int, repo: str | None = None, timeout: int = DEFAULT_TIMEOUT_SEC) -> str:
+    """Returns the PR description via `gh pr view`; raises `RuntimeError` so callers can fail closed."""
+    cmd = ["gh", "pr", "view", str(pr_num), "--json", "body"]
+    if repo:
+        cmd.extend(["-R", repo])
+    try:
+        res = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, check=False)
+    except subprocess.TimeoutExpired as exc:
+        raise RuntimeError(f"GitHub CLI timed out after {timeout}s fetching PR #{pr_num} body") from exc
+    if res.returncode != 0:
+        raise RuntimeError(f"Failed to fetch PR #{pr_num} body: {res.stderr.strip()}")
+    try:
+        data = json.loads(res.stdout)
+    except json.JSONDecodeError as exc:
+        raise RuntimeError(f"Malformed PR #{pr_num} body response: {exc}") from exc
+    if not isinstance(data, dict):
+        raise RuntimeError(f"Unexpected PR #{pr_num} body response")
+    return str(data.get("body") or "")
+
+
 def get_pr_comments(pr_num: int, repo: str | None = None, timeout: int = DEFAULT_TIMEOUT_SEC) -> list[dict[str, Any]]:
     """Fetches all comments on a PR via `gh pr view`."""
     cmd = ["gh", "pr", "view", str(pr_num), "--json", "comments"]
@@ -408,8 +428,8 @@ def fetch_issue_via_gh(
     *,
     timeout: int = 15,
 ) -> dict[str, Any]:
-    """Fetches issue title, body, and labels via `gh issue view`."""
-    cmd = ["gh", "issue", "view", str(issue_num), "--json", "title,body,labels"]
+    """Fetches issue title, body, labels, and comments via `gh issue view`."""
+    cmd = ["gh", "issue", "view", str(issue_num), "--json", "title,body,labels,comments"]
     if repo:
         cmd.extend(["-R", repo])
     data = _run_gh_json(cmd, cwd=repo_root, timeout=timeout)

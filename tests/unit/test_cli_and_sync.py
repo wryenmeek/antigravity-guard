@@ -91,6 +91,8 @@ def test_cli_main_dispatch_commands(tmp_path: Path, monkeypatch: pytest.MonkeyPa
             return_value=(True, "Telemetry OK", None, "abcdef12"),
         ),
         patch.object(cli, "verify_skills", return_value=(True, "Skills OK")) as m_sk,
+        patch.object(cli, "get_all_pr_commits_and_head", return_value=([], "abcdef12")),
+        patch.object(cli, "get_pr_body", return_value=""),
         patch.object(cli, "verify_issue_audits", return_value=(False, "Issue audit incomplete")) as m_is,
     ):
         monkeypatch.setattr(

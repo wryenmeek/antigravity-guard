@@ -1,0 +1,175 @@
+"""#169: `verify --verify-issue-audits` honours `Closes #<N>` in the PR body; AC audits see issue comments."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import subprocess
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
+
+import pytest
+
+import antigravity_guard.cli as cli
+from antigravity_guard import github
+from antigravity_guard import workflows as wf
+from antigravity_guard.issue_audit import verify_issue_audits
+
+HEAD = "abcdef1234567890"
+OK_TELEMETRY = (True, "PASSED", None, HEAD)
+
+
+def _run_verify(monkeypatch: pytest.MonkeyPatch) -> int:
+    monkeypatch.setattr("sys.argv", ["antigravity-guard", "verify", "--pr", "7", "--verify-issue-audits"])
+    with pytest.raises(SystemExit) as exc:
+        cli.main()
+    code = exc.value.code
+    assert isinstance(code, int)
+    return code
+
+
+def _commits(*messages: str) -> tuple[list[dict[str, str]], str]:
+    return [{"oid": "a", "messageHeadline": m, "messageBody": ""} for m in messages], HEAD
+
+
+def test_verify_passes_pr_body_and_commit_messages_to_the_audit_gate(monkeypatch: pytest.MonkeyPatch) -> None:
+    with (
+        patch.object(cli, "verify_pr_telemetry", return_value=OK_TELEMETRY),
+        patch.object(cli, "get_all_pr_commits_and_head", return_value=_commits("feat: x\n\nFixes #11")),
+        patch.object(cli, "get_pr_body", return_value="Summary\n\nCloses #42"),
+        patch.object(cli, "verify_issue_audits", return_value=(True, "ok")) as gate,
+    ):
+        assert _run_verify(monkeypatch) == 0
+    msg = gate.call_args.kwargs["commit_msg"]
+    assert "Closes #42" in msg
+    assert "Fixes #11" in msg
+    assert gate.call_args.kwargs["mode"] == "strict"
+    # The full strict scan still runs, so closing keywords never narrow it.
+    assert any(not c.kwargs.get("commit_msg") for c in gate.call_args_list)
+
+
+def test_verify_fails_closed_when_the_pr_body_cannot_be_read(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    with (
+        patch.object(cli, "verify_pr_telemetry", return_value=OK_TELEMETRY),
+        patch.object(cli, "get_all_pr_commits_and_head", return_value=_commits("feat: x")),
+        patch.object(cli, "get_pr_body", side_effect=RuntimeError("boom")),
+        patch.object(cli, "verify_issue_audits") as gate,
+    ):
+        assert _run_verify(monkeypatch) == 1
+    gate.assert_not_called()
+    assert "boom" in capsys.readouterr().err
+
+
+def test_verify_fails_closed_when_commits_cannot_be_read(monkeypatch: pytest.MonkeyPatch) -> None:
+    with (
+        patch.object(cli, "verify_pr_telemetry", return_value=OK_TELEMETRY),
+        patch.object(cli, "get_all_pr_commits_and_head", side_effect=RuntimeError("no commits")),
+        patch.object(cli, "get_pr_body", return_value="Closes #42"),
+        patch.object(cli, "verify_issue_audits") as gate,
+    ):
+        assert _run_verify(monkeypatch) == 1
+    gate.assert_not_called()
+
+
+def test_pr_body_close_keyword_requires_a_verified_complete_ledger(tmp_path: Path) -> None:
+    subprocess.run(["git", "init", "-q", str(tmp_path)], check=True)
+    reviews = tmp_path / ".infigraph" / "reviews"
+    reviews.mkdir(parents=True)
+    (reviews / "issue_1_audit.json").write_text(json.dumps({"audit_phase": "VERIFIED_COMPLETE"}), encoding="utf-8")
+    ok, msg = verify_issue_audits(tmp_path, mode="strict", verify_transcripts=False, commit_msg="Closes #42")
+    assert not ok
+    assert "issue_42_audit.json" in msg
+
+
+def test_get_pr_body_reads_body_via_gh() -> None:
+    proc = SimpleNamespace(returncode=0, stdout=json.dumps({"body": "Closes #9"}), stderr="")
+    with patch.object(github.subprocess, "run", return_value=proc) as run:
+        assert github.get_pr_body(7, "o/r") == "Closes #9"
+    cmd = run.call_args.args[0]
+    assert cmd[:4] == ["gh", "pr", "view", "7"]
+    assert "body" in cmd
+    assert cmd[-2:] == ["-R", "o/r"]
+
+
+def test_get_pr_body_fails_closed_on_gh_error() -> None:
+    proc = SimpleNamespace(returncode=1, stdout="", stderr="nope")
+    with patch.object(github.subprocess, "run", return_value=proc), pytest.raises(RuntimeError, match="nope"):
+        github.get_pr_body(7)
+
+
+def test_get_pr_body_treats_null_body_as_empty() -> None:
+    proc = SimpleNamespace(returncode=0, stdout=json.dumps({"body": None}), stderr="")
+    with patch.object(github.subprocess, "run", return_value=proc):
+        assert github.get_pr_body(7) == ""
+
+
+def test_issue_fetches_request_comments() -> None:
+    assert "comments" in wf._ISSUE_FIELDS.split(",")
+    proc = SimpleNamespace(returncode=0, stdout="{}", stderr="")
+    with patch.object(github.subprocess, "run", return_value=proc) as run:
+        github.fetch_issue_via_gh(1, Path("."))
+    cmd = run.call_args.args[0]
+    assert "comments" in cmd[cmd.index("--json") + 1].split(",")
+
+
+def test_format_issue_comments_includes_author_and_body() -> None:
+    issue = {
+        "comments": [
+            {"author": {"login": "maintainer"}, "body": "ADR 0001 requires the outbound HTTP helper."},
+            {"author": None, "body": "ghost note"},
+        ]
+    }
+    text = wf.format_issue_comments(issue)
+    assert "maintainer" in text
+    assert "ADR 0001 requires the outbound HTTP helper." in text
+    assert "ghost note" in text
+
+
+def test_format_issue_comments_handles_missing_and_truncates() -> None:
+    assert wf.format_issue_comments({}) == "(none)"
+    assert wf.format_issue_comments({"comments": []}) == "(none)"
+    long = {"comments": [{"author": {"login": "a"}, "body": "x" * 500}]}
+    text = wf.format_issue_comments(long, limit=100)
+    assert len(text) <= 200
+    assert "truncated" in text
+
+
+def test_issue_implement_workflow_gives_the_ac_auditor_the_comments() -> None:
+    src = Path("plugin/workflows/issue-implement/workflow.py").read_text(encoding="utf-8")
+    auditor_prompt = src.split("async def run_auditor()")[1].split("Staged diff:")[0]
+    assert "format_issue_comments" in auditor_prompt
+
+
+def test_get_pr_body_rejects_a_non_object_response() -> None:
+    proc = SimpleNamespace(returncode=0, stdout="[]", stderr="")
+    with patch.object(github.subprocess, "run", return_value=proc), pytest.raises(RuntimeError, match="Unexpected"):
+        github.get_pr_body(7)
+
+
+def test_closing_keyword_does_not_hide_other_unverified_ledgers(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    subprocess.run(["git", "init", "-q", str(tmp_path)], check=True)
+    reviews = tmp_path / ".infigraph" / "reviews"
+    reviews.mkdir(parents=True)
+    (reviews / "issue_7_audit.json").write_text(json.dumps({"audit_phase": "SEEDED_OPEN"}), encoding="utf-8")
+    monkeypatch.chdir(tmp_path)
+    args = argparse.Namespace(pr=7, repo=None, timeout=5)
+    with (
+        patch.object(cli, "get_all_pr_commits_and_head", return_value=_commits("feat: x")),
+        patch.object(cli, "get_pr_body", return_value="Closes #42"),
+    ):
+        ok, msg = cli._verify_pr_issue_audits(args)
+    assert not ok
+    assert "issue_7_audit.json" in msg or "issue_42_audit.json" in msg
+
+
+def test_unreadable_gh_binary_fails_closed(monkeypatch: pytest.MonkeyPatch) -> None:
+    with (
+        patch.object(cli, "verify_pr_telemetry", return_value=OK_TELEMETRY),
+        patch.object(cli, "get_all_pr_commits_and_head", side_effect=FileNotFoundError("gh")),
+    ):
+        assert _run_verify(monkeypatch) == 1

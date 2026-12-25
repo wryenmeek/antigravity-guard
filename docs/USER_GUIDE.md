@@ -45,7 +45,7 @@ Running `antigravity-guard lint-issue` before labeling an issue `ready-for-agent
 - **Checks completeness:** Verifies blast-radius notes, documentation criteria, and parity between `### Skill Review Criteria` and `## Acceptance Criteria`. With `--strict`, also fails closed if `## Acceptance Criteria` lacks `- [ ]` checklist items or if no required skills match and no `### Skill Review Criteria` section is present (catching unsliced specs before `ready-for-agent`).
 
 ### 4. Confidence That Closed Issues Are Truly Complete (`verify-issue`)
-When a PR or commit closes an issue (`Closes #N`), Antigravity Guard checks `.infigraph/reviews/issue_<N>_audit.json` to verify:
+When a PR or commit closes an issue (`Closes|Fixes|Resolves #N`, in a commit message or the PR description), Antigravity Guard checks `.infigraph/reviews/issue_<N>_audit.json` to verify:
 - An independent subagent review actually ran and corroborated the result.
 - Every finding was adjudicated and resolved.
 - Every acceptance criterion is marked `IMPLEMENTED`. When a criterion names an `artifact`, that file must exist inside the repository, and its `artifact_sha256` and `symbols` (when given) must still match; a criterion with no `artifact` is accepted on its status alone.
@@ -100,7 +100,7 @@ Antigravity Guard is designed to work out of the box with minimal setup, but it 
   - `verify-skills` & `audit-skills` activate only when `.github/required-skills.json` exists. With `--trusted-base-ref`, `verify-skills` also activates when only the base ref has the file.
   - The pending Pre-Merge Guard status for a missing Telemetry Report activates only with `--pending-when-missing-report` together with `--post-status`; without it, a missing report fails `verify`.
   - `lint-issue` activates only when `.github/required-skills.json` or `.infigraph/` exists.
-  - `verify-issue` activates when a commit/PR closes an issue (`Closes #N`) or when an active `.infigraph/reviews/issue_<N>_audit.json` ledger is present.
+  - `verify-issue` activates when a commit/PR closes an issue (`Closes #N`; `verify --pr` reads the PR description with `gh pr view` and fails closed if it cannot) or when an active `.infigraph/reviews/issue_<N>_audit.json` ledger is present.
 
 ---
 

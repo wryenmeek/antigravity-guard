@@ -13,6 +13,7 @@ from antigravity_guard import __version__
 from antigravity_guard.git_worktree import prune_merged_branches_and_worktrees, resolve_trusted_cwd
 from antigravity_guard.github import (
     get_all_pr_commits_and_head,
+    get_pr_body,
     get_pr_comments,
     get_pr_commits,
     get_repo_owner_and_name,
@@ -26,7 +27,7 @@ from antigravity_guard.hooks import (
     handle_stop_hook_cli,
     is_direct_push_to_main,
 )
-from antigravity_guard.issue_audit import handle_stop_hook, verify_issue_audits
+from antigravity_guard.issue_audit import extract_closed_issue_numbers, handle_stop_hook, verify_issue_audits
 from antigravity_guard.issue_lint import lint_issue, lint_issues_batch, parse_issue_spec
 from antigravity_guard.plugin_sync import (
     find_agy,
@@ -60,6 +61,7 @@ __all__ = [
     "extract_session_ids_from_text",
     "generate_and_post_telemetry",
     "get_all_pr_commits_and_head",
+    "get_pr_body",
     "get_pr_comments",
     "get_pr_commits",
     "get_repo_owner_and_name",
@@ -276,6 +278,28 @@ def _hold_pending(
     return 0
 
 
+def _verify_pr_issue_audits(args: argparse.Namespace) -> tuple[bool, str]:
+    """Runs the issue-audit gate against `Closes|Fixes|Resolves #<N>` in the PR body and commit messages.
+
+    Fails closed when either cannot be read, since unknown closing keywords must not pass as none.
+    """
+    try:
+        commits, _ = get_all_pr_commits_and_head(args.pr, args.repo, timeout=args.timeout)
+        body = get_pr_body(args.pr, args.repo, timeout=args.timeout)
+    except (RuntimeError, OSError) as exc:
+        return False, f"Could not read PR #{args.pr} closing keywords for the issue audit gate: {exc}"
+    messages = [f"{c.get('messageHeadline', '')}\n{c.get('messageBody', '')}" for c in commits]
+    closing_text = "\n".join([body, *messages])
+    # Closing keywords add targets; they must not narrow the strict scan of every open or dirty ledger.
+    ok_all, msg_all = verify_issue_audits(Path.cwd(), mode="strict", verify_transcripts=False)
+    if not extract_closed_issue_numbers(closing_text):
+        return ok_all, msg_all
+    ok_closed, msg_closed = verify_issue_audits(
+        Path.cwd(), mode="strict", verify_transcripts=False, commit_msg=closing_text
+    )
+    return ok_closed and ok_all, "\n".join(dict.fromkeys([msg_closed, msg_all]))
+
+
 def _run_verify(args: argparse.Namespace) -> int:
     if args.trusted_base_ref is not None and not args.verify_skill_receipts:
         sys.stderr.write("--trusted-base-ref requires --verify-skill-receipts.\n")
@@ -296,7 +320,7 @@ def _run_verify(args: argparse.Namespace) -> int:
         extra_msgs.append(sk_msg)
         gates_ok = gates_ok and ok_sk
     if args.verify_issue_audits:
-        ok_iss, iss_msg = verify_issue_audits(Path.cwd(), mode="strict", verify_transcripts=False)
+        ok_iss, iss_msg = _verify_pr_issue_audits(args)
         extra_msgs.append(iss_msg)
         gates_ok = gates_ok and ok_iss
 

@@ -38,7 +38,7 @@ flowchart LR
 1. **Before `ready-for-agent`:** Run `infigraph` blast-radius checks and `antigravity-guard lint-issue` (single or batch `--issues` / `--all-ready`) so every issue carries `blocked_by` parity, AFK/HITL clarity, and explicit skill/doc ACs.
 2. **During implementation:** Formatters and code edits finish *before* the final multi-skill `invoke_subagent` (or Claude `Agent`/`Task`) review, which records fresh Skill Receipts and corroborates `.infigraph/reviews/issue_<N>_audit.json`.
 3. **At commit & push:** `PreToolUse` / `.githooks` (or `.husky/commit-msg` in [Husky v9 repos](#husky-v9-repositories)) require `Antigravity-Session-ID:` (or `Claude-Session-ID:` / `External-Session-ID:`) and fresh Skill Receipts for `.github/required-skills.json` Enforcement Gates.
-4. **On PRs & merge:** `antigravity-guard post` publishes token spend + External Session Attestations; `antigravity-guard verify --verify-skill-receipts --verify-issue-audits` gates merge until review threads, Skill Receipts, and Issue Audit Ledgers pass. Clean historical `VERIFIED_COMPLETE` ledgers from prior closed issues are skipped automatically.
+4. **On PRs & merge:** `antigravity-guard post` publishes token spend + External Session Attestations; `antigravity-guard verify --verify-skill-receipts --verify-issue-audits` gates merge until review threads, Skill Receipts, and Issue Audit Ledgers pass (`Closes|Fixes|Resolves #<N>` is read from the PR body as well as commit messages, and an unreadable body fails closed). Clean historical `VERIFIED_COMPLETE` ledgers from prior closed issues are skipped automatically.
 
 ---
 

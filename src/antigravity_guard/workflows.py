@@ -40,7 +40,7 @@ _PR_LIST_FIELDS = (
     "updatedAt,url,reviewDecision,statusCheckRollup,mergeStateStatus"
 )
 _PR_DETAIL_FIELDS = "files,reviews,comments"
-_ISSUE_FIELDS = "number,title,state,labels,updatedAt,url,body"
+_ISSUE_FIELDS = "number,title,state,labels,updatedAt,url,body,comments"
 
 
 def parse_github_slug(remote_url: str | None) -> str | None:
@@ -449,6 +449,20 @@ def fetch_candidate_issues(
     if proc.returncode != 0:
         raise RuntimeError(f"gh issue list failed for {repo_slug}: {proc.stderr.strip()}")
     return list(json.loads(proc.stdout or "[]"))
+
+
+def format_issue_comments(issue: dict[str, Any], *, limit: int = 6000) -> str:
+    """Render issue comments (triage and ADR constraints live there) for AC audit prompts; `(none)` if empty."""
+    parts: list[str] = []
+    for comment in issue.get("comments") or []:
+        if not isinstance(comment, dict):
+            continue
+        author = (comment.get("author") or {}).get("login") or "unknown"
+        parts.append(f"@{author}: {str(comment.get('body') or '').strip()}")
+    if not parts:
+        return "(none)"
+    text = "\n\n".join(parts)
+    return text if len(text) <= limit else "(older comments truncated) ...\n" + text[-limit:]
 
 
 def _path_or_glob_exists(repo_path: Path, ref: str) -> bool:
