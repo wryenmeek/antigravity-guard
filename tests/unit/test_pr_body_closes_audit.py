@@ -14,10 +14,16 @@ import pytest
 import antigravity_guard.cli as cli
 from antigravity_guard import github
 from antigravity_guard import workflows as wf
+from antigravity_guard._git import clean_env
 from antigravity_guard.issue_audit import verify_issue_audits
 
 HEAD = "abcdef1234567890"
 OK_TELEMETRY = (True, "PASSED", None, HEAD)
+
+
+def _init_repo(path: Path) -> None:
+    """`git init` with hook-injected GIT_* vars stripped; otherwise a pre-commit run re-inits the real repo as bare."""
+    subprocess.run(["git", "init", "-q", str(path)], check=True, env=clean_env())
 
 
 def _run_verify(monkeypatch: pytest.MonkeyPatch) -> int:
@@ -75,7 +81,7 @@ def test_verify_fails_closed_when_commits_cannot_be_read(monkeypatch: pytest.Mon
 
 
 def test_pr_body_close_keyword_requires_a_verified_complete_ledger(tmp_path: Path) -> None:
-    subprocess.run(["git", "init", "-q", str(tmp_path)], check=True)
+    _init_repo(tmp_path)
     reviews = tmp_path / ".infigraph" / "reviews"
     reviews.mkdir(parents=True)
     (reviews / "issue_1_audit.json").write_text(json.dumps({"audit_phase": "VERIFIED_COMPLETE"}), encoding="utf-8")
@@ -152,7 +158,7 @@ def test_get_pr_body_rejects_a_non_object_response() -> None:
 def test_closing_keyword_does_not_hide_other_unverified_ledgers(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    subprocess.run(["git", "init", "-q", str(tmp_path)], check=True)
+    _init_repo(tmp_path)
     reviews = tmp_path / ".infigraph" / "reviews"
     reviews.mkdir(parents=True)
     (reviews / "issue_7_audit.json").write_text(json.dumps({"audit_phase": "SEEDED_OPEN"}), encoding="utf-8")
