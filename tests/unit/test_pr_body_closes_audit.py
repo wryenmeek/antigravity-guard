@@ -173,3 +173,59 @@ def test_unreadable_gh_binary_fails_closed(monkeypatch: pytest.MonkeyPatch) -> N
         patch.object(cli, "get_all_pr_commits_and_head", side_effect=FileNotFoundError("gh")),
     ):
         assert _run_verify(monkeypatch) == 1
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "Close #5",
+        "closed #5",
+        "Closes #5",
+        "fix #5",
+        "Fixed #5",
+        "fixes #5",
+        "resolve #5",
+        "RESOLVED #5",
+        "Resolves #5",
+    ],
+)
+def test_all_github_closing_keyword_forms_are_recognised(text: str) -> None:
+    from antigravity_guard.issue_audit import extract_closed_issue_numbers
+
+    assert extract_closed_issue_numbers(text) == [5]
+
+
+@pytest.mark.parametrize("text", ["prefix #5", "closer #5", "fixture #5", "Closes the #5 gap"])
+def test_non_closing_text_is_not_a_closing_keyword(text: str) -> None:
+    from antigravity_guard.issue_audit import extract_closed_issue_numbers
+
+    assert extract_closed_issue_numbers(text) == []
+
+
+def test_issue_context_text_includes_body_and_comments(tmp_path: Path) -> None:
+    issue = {"title": "T", "body": "Body here", "comments": [{"author": {"login": "m"}, "body": "ADR note"}]}
+    with (
+        patch.object(wf, "detect_repo_slug", return_value="o/r"),
+        patch.object(wf, "_view_single_issue", return_value=issue),
+    ):
+        text = wf.issue_context_text(tmp_path, 9)
+    assert "#9" in text
+    assert "Body here" in text
+    assert "ADR note" in text
+
+
+def test_issue_context_text_is_empty_when_unavailable(tmp_path: Path) -> None:
+    with patch.object(wf, "detect_repo_slug", return_value=None):
+        assert wf.issue_context_text(tmp_path, 9) == ""
+    with (
+        patch.object(wf, "detect_repo_slug", return_value="o/r"),
+        patch.object(wf, "_view_single_issue", return_value=None),
+    ):
+        assert wf.issue_context_text(tmp_path, 9) == ""
+
+
+def test_pre_commit_review_and_readiness_audit_workflows_use_issue_comments() -> None:
+    pre = Path("plugin/workflows/pre-commit-review/workflow.py").read_text(encoding="utf-8")
+    assert "issue_context_text" in pre
+    ready = Path("plugin/workflows/issue-readiness-audit/workflow.py").read_text(encoding="utf-8")
+    assert "format_issue_comments" in ready

@@ -465,6 +465,18 @@ def format_issue_comments(issue: dict[str, Any], *, limit: int = 6000) -> str:
     return text if len(text) <= limit else "(older comments truncated) ...\n" + text[-limit:]
 
 
+def issue_context_text(repo_path: Path, issue_num: int, *, timeout_sec: int = 30) -> str:
+    """Issue title, body, and comments as prompt context; empty when the issue cannot be fetched."""
+    slug = detect_repo_slug(repo_path)
+    issue = _view_single_issue(slug, issue_num, timeout_sec) if slug else None
+    if not issue:
+        return ""
+    return (
+        f"#{issue_num}: {issue.get('title', '')}\n{str(issue.get('body') or '')[:10000]}\n\n"
+        f"Comments:\n{format_issue_comments(issue)}"
+    )
+
+
 def _path_or_glob_exists(repo_path: Path, ref: str) -> bool:
     rel = Path(ref)
     if rel.is_absolute() or ".." in rel.parts:
