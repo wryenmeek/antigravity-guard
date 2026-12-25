@@ -2,5 +2,12 @@
   "name": "antigravity-guard",
   "version": "2.1.0",
   "description": "Enforces deterministic commit receipts, skill execution provenance, adversarial issue audits, automated PR spend telemetry, and pre-merge validation gates via harness hooks",
-  "skills": "./plugin/skills"
+  "author": {
+    "name": "wryenmeek",
+    "url": "https://github.com/wryenmeek"
+  },
+  "skills": "./plugin/skills",
+  "homepage": "https://github.com/wryenmeek/antigravity-guard",
+  "repository": "https://github.com/wryenmeek/antigravity-guard",
+  "license": "MIT"
 }
