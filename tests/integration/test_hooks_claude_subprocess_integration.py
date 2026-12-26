@@ -6,6 +6,7 @@ import json
 import os
 import subprocess
 import sys
+import time
 from pathlib import Path
 from typing import Any
 
@@ -145,3 +146,35 @@ def test_skill_gate_blocks_then_claude_read_receipt_allows(
     updated = allowed["hookSpecificOutput"]["updatedInput"]["command"]
     assert "validated-by" in updated.lower()
     assert f"Claude-Session-ID: {SESSION}" in updated
+
+
+@pytest.mark.skipif(os.name == "nt", reason="the gh stub is a POSIX shell script")
+def test_chained_merge_past_the_deadline_is_denied_and_the_hook_process_exits(
+    hook_env: dict[str, str], git_worktree_env: GitWorktreeFixture, tmp_path: Path
+) -> None:
+    """#172: a hung `gh` must not keep the hook alive until the host timeout, which would let the merge run."""
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    gh = bin_dir / "gh"
+    gh.write_text("#!/bin/sh\nexec sleep 20\n", encoding="utf-8")
+    gh.chmod(0o755)
+    env = {**hook_env, "PATH": f"{bin_dir}{os.pathsep}{hook_env['PATH']}"}
+    script = (
+        "from antigravity_guard import hooks\nhooks._MERGE_DEADLINE_SEC = 1\nhooks.handle_pre_tool_hook('claude')\n"
+    )
+    payload = _claude_bash("gh pr merge 1 -R o/r && gh pr merge 2 -R o/r", git_worktree_env.repo_dir)
+    started = time.monotonic()
+    res = subprocess.run(
+        [sys.executable, "-c", script],
+        input=json.dumps(payload),
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=60,
+    )
+    elapsed = time.monotonic() - started
+    assert res.returncode == 0, res.stderr
+    assert _is_denied(json.loads(res.stdout))
+    assert "time limit" in res.stdout
+    assert elapsed < 7, f"hook process took {elapsed:.1f}s; one gh call alone may take 8s"

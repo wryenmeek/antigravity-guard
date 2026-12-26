@@ -9,6 +9,7 @@ import os
 import re
 import shlex
 import sys
+import threading
 from pathlib import Path
 from typing import Any
 
@@ -48,9 +49,12 @@ _WRAPPER_ARG_FLAGS: dict[str, frozenset[str]] = {
 _MAX_UNWRAP_DEPTH = 4
 _GH_ARG_FLAGS = frozenset({"-R", "--repo", "--hostname"})
 _PROTECTED_BRANCHES = frozenset({"main", "master"})
-# Per-call `gh` budget for the merge gate. A PreToolUse hook that outlives hooks/hooks.json `timeout` is treated by
-# Claude Code as non-blocking (fail-open), so worst case (PR view + 3 telemetry calls + repo slug) must stay below it.
+# Per-call `gh` budget for the merge gate, sized so the usual calls of one merge (PR view + 3 telemetry calls + repo slug)
+# fit in `_MERGE_DEADLINE_SEC`. Extra pages or fallbacks can still reach the deadline, which denies.
 _GATE_GH_TIMEOUT_SEC = 8
+# Total budget for a command that merges, however many merges, pages or git calls it needs. A PreToolUse hook that
+# outlives the manifest `timeout` (60s) is non-blocking (fail-open) in Claude Code, so the guard must deny before that.
+_MERGE_DEADLINE_SEC = 45
 _GIT_ARG_FLAGS = frozenset({"-C", "-c", "--git-dir", "--work-tree", "--namespace", "--super-prefix"})
 _MERGE_ABORT_FLAGS = frozenset({"--abort", "--continue", "--quit"})
 _ADD_WILDCARD_ARGS = frozenset({"-A", "--all", "-u", "--update", ".", ".."})
@@ -69,7 +73,8 @@ def _lex_segments(cmd_line: str) -> list[list[str]]:
         lexer.commenters = ""  # a mid-word '#' (`echo a#b`) must not hide the rest of the line
         tokens = list(lexer)
     except ValueError:
-        return [seg.split() for seg in re.split(r"\s*(?:&&|\|\||[;&|()\n])\s*", cmd_line) if seg.strip()]
+        # No `\s*` around the operators: it is quadratic on long runs of spaces, and `split()` strips them anyway.
+        return [seg.split() for seg in re.split(r"&&|\|\||[;&|()\n]", cmd_line) if seg.strip()]
 
     segments: list[list[str]] = []
     current: list[str] = []
@@ -837,6 +842,50 @@ def _evaluate_pre_tool_payload(payload: dict[str, Any]) -> dict[str, Any]:
     return rewrite or {"decision": "allow"}
 
 
+def _requests_merge(payload: dict[str, Any]) -> bool:
+    """True if the payload is an MCP merge call or a shell command with at least one merge segment."""
+    tool_call = payload.get("toolCall") or {}
+    if _MCP_MERGE_TOOL_RE.match(str(tool_call.get("name", ""))):
+        return True
+    args = tool_call.get("args")
+    cmd_line = str(args.get("CommandLine", "")) if isinstance(args, dict) else ""
+    return _find_merge_segment(_split_shell_segments(cmd_line)) is not None
+
+
+def _evaluate_within_deadline(payload: dict[str, Any]) -> dict[str, Any]:
+    """Evaluates the payload, denying a merge that cannot be evaluated within `_MERGE_DEADLINE_SEC`.
+
+    The evaluation runs in a daemon thread, so a hung call cannot delay the denial or the exit of the hook process.
+    """
+    if not _requests_merge(payload):
+        return _evaluate_pre_tool_payload(payload)
+    decisions: list[dict[str, Any]] = []
+    errors: list[Exception] = []
+
+    def _evaluate() -> None:
+        try:
+            decisions.append(_evaluate_pre_tool_payload(payload))
+        except Exception as exc:
+            errors.append(exc)
+
+    worker = threading.Thread(target=_evaluate, name="merge-gates", daemon=True)
+    worker.start()
+    worker.join(_MERGE_DEADLINE_SEC)
+    if errors:
+        raise errors[0]
+    if decisions:
+        return decisions[0]
+    return {
+        "decision": "deny",
+        "reason": (
+            "[ANTIGRAVITY MERGE GUARD BLOCKED]\n"
+            f"The merge checks did not finish within the {_MERGE_DEADLINE_SEC}s time limit, so the merge is not verified.\n\n"
+            "Action Required: run each merge as a separate command. If a single merge also reaches the limit, "
+            "check the network and `gh auth status`, then retry."
+        ),
+    }
+
+
 def _deny_unparseable(reason: str) -> dict[str, Any]:
     """Fail-closed reply understood by both harnesses (top-level Antigravity form and Claude `hookSpecificOutput`)."""
     return {
@@ -869,11 +918,11 @@ def handle_pre_tool_hook(harness: str | None = None) -> None:
                 "antigravity-guard --harness claude received a payload that is not Claude-shaped (no string tool_name)."
             )
         elif payload_is_claude(payload, harness):
-            result = _render_claude_pre_tool(_evaluate_pre_tool_payload(_normalize_claude_pre_tool(payload)), payload)
+            result = _render_claude_pre_tool(_evaluate_within_deadline(_normalize_claude_pre_tool(payload)), payload)
         elif "toolCall" in payload:
             # The Claude marker is set only by our own normaliser; never trust it from raw Antigravity input.
             payload.pop(_CLAUDE_MARK, None)
-            result = _evaluate_pre_tool_payload(payload)
+            result = _evaluate_within_deadline(payload)
         else:
             result = _deny_unparseable("antigravity-guard did not recognise the PreToolUse payload shape.")
     except Exception as exc:
