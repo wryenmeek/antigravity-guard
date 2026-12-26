@@ -40,7 +40,7 @@ _PR_LIST_FIELDS = (
     "updatedAt,url,reviewDecision,statusCheckRollup,mergeStateStatus"
 )
 _PR_DETAIL_FIELDS = "files,reviews,comments"
-_ISSUE_FIELDS = "number,title,state,labels,updatedAt,url,body"
+_ISSUE_FIELDS = "number,title,state,labels,updatedAt,url,body,comments"
 
 
 def parse_github_slug(remote_url: str | None) -> str | None:
@@ -439,6 +439,18 @@ def fetch_candidate_issues(
     if proc.returncode != 0:
         raise RuntimeError(f"gh issue list failed for {repo_slug}: {proc.stderr.strip()}")
     return list(json.loads(proc.stdout or "[]"))
+
+
+def issue_context_text(repo_path: Path, issue_num: int, *, timeout_sec: int = 30) -> str:
+    """Issue title, body, and comments as prompt context; empty when the issue cannot be fetched."""
+    slug = detect_repo_slug(repo_path)
+    issue = _view_single_issue(slug, issue_num, timeout_sec) if slug else None
+    if not issue:
+        return ""
+    return (
+        f"#{issue_num}: {issue.get('title', '')}\n{str(issue.get('body') or '')[:10000]}\n\n"
+        f"Comments:\n{format_issue_comments(issue.get('comments') or [])}"
+    )
 
 
 def _path_or_glob_exists(repo_path: Path, ref: str) -> bool:

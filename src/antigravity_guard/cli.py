@@ -27,7 +27,7 @@ from antigravity_guard.hooks import (
     handle_stop_hook_cli,
     is_direct_push_to_main,
 )
-from antigravity_guard.issue_audit import handle_stop_hook, verify_issue_audits
+from antigravity_guard.issue_audit import extract_closed_issue_numbers, handle_stop_hook, verify_issue_audits
 from antigravity_guard.issue_lint import lint_issue, lint_issues_batch, parse_issue_spec
 from antigravity_guard.plugin_sync import (
     find_agy,
@@ -278,25 +278,25 @@ def _hold_pending(
 
 
 def _verify_pr_issue_audits(args: argparse.Namespace) -> tuple[bool, str]:
-    pr_text_parts: list[str] = []
+    """Runs the issue-audit gate against `Closes|Fixes|Resolves #<N>` in the PR body and commit messages.
+
+    Fails closed when either cannot be read, since unknown closing keywords must not pass as none.
+    """
     try:
-        pr_body = get_pr_body(args.pr, args.repo, timeout=args.timeout)
-        if pr_body:
-            pr_text_parts.append(pr_body)
-        pr_commits, _ = get_all_pr_commits_and_head(args.pr, args.repo, timeout=args.timeout)
-        for c in pr_commits:
-            headline = str(c.get("messageHeadline") or "")
-            cbody = str(c.get("messageBody") or "")
-            raw_msg = str(c.get("message") or "")
-            pr_text_parts.append("\n".join(p for p in (headline, cbody, raw_msg) if p))
-    except Exception as exc:
+        body = get_pr_body(args.pr, args.repo, timeout=args.timeout)
+        commits, _ = get_all_pr_commits_and_head(args.pr, args.repo, timeout=args.timeout)
+    except (RuntimeError, OSError) as exc:
         return False, f"Could not inspect PR #{args.pr} body/commits for issue audit enforcement: {exc}"
-    return verify_issue_audits(
-        Path.cwd(),
-        mode="strict",
-        commit_msg="\n\n".join(pr_text_parts),
-        verify_transcripts=False,
+    messages = [f"{c.get('messageHeadline', '')}\n{c.get('messageBody', '')}" for c in commits]
+    closing_text = "\n".join([body, *messages])
+    # Closing keywords add targets; they must not narrow the strict scan of every open or dirty ledger.
+    ok_all, msg_all = verify_issue_audits(Path.cwd(), mode="strict", verify_transcripts=False)
+    if not extract_closed_issue_numbers(closing_text):
+        return ok_all, msg_all
+    ok_closed, msg_closed = verify_issue_audits(
+        Path.cwd(), mode="strict", verify_transcripts=False, commit_msg=closing_text
     )
+    return ok_closed and ok_all, "\n".join(dict.fromkeys([msg_closed, msg_all]))
 
 
 def _run_verify(args: argparse.Namespace) -> int:
