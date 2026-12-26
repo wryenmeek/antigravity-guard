@@ -479,6 +479,32 @@ def test_branch_name_and_extract_issue_review_skills() -> None:
     assert wf.extract_issue_review_skills(body) == ["tdd", "ce-code-review"]
 
 
+def test_fetch_and_format_issue_comments() -> None:
+    payload = {
+        "comments": [
+            {"author": {"login": "alice"}, "createdAt": "2026-01-01T00:00:00Z", "body": "ADR 0001: reuse http helper."},
+            {"author": {"login": "bob"}, "body": "Also add a unit test."},
+        ]
+    }
+    with patch("subprocess.run", return_value=_completed(stdout=json.dumps(payload))):
+        comments = wf.fetch_issue_comments("o/r", 18)
+    assert len(comments) == 2
+    formatted = wf.format_issue_comments(comments)
+    assert "Comment 1 (@alice, 2026-01-01T00:00:00Z):" in formatted
+    assert "ADR 0001: reuse http helper." in formatted
+    assert "Comment 2 (@bob):" in formatted
+
+    assert wf.format_issue_comments([]) == "(none)"
+    assert wf.format_issue_comments(comments, max_chars=25).endswith("... [truncated]")
+
+    with patch("subprocess.run", return_value=_completed(returncode=1, stderr="not found")):
+        assert wf.fetch_issue_comments("o/r", 18) == []
+    with patch("subprocess.run", side_effect=subprocess.TimeoutExpired(cmd="gh", timeout=15)):
+        assert wf.fetch_issue_comments("o/r", 18) == []
+    with patch("subprocess.run", return_value=_completed(stdout="{not-json")):
+        assert wf.fetch_issue_comments("o/r", 18) == []
+
+
 def test_worktree_lifecycle_and_default_branch(tmp_path: Path) -> None:
     repo = tmp_path / "repo"
     repo.mkdir()

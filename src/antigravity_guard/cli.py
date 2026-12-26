@@ -284,10 +284,10 @@ def _verify_pr_issue_audits(args: argparse.Namespace) -> tuple[bool, str]:
     Fails closed when either cannot be read, since unknown closing keywords must not pass as none.
     """
     try:
-        commits, _ = get_all_pr_commits_and_head(args.pr, args.repo, timeout=args.timeout)
         body = get_pr_body(args.pr, args.repo, timeout=args.timeout)
+        commits, _ = get_all_pr_commits_and_head(args.pr, args.repo, timeout=args.timeout)
     except (RuntimeError, OSError) as exc:
-        return False, f"Could not read PR #{args.pr} closing keywords for the issue audit gate: {exc}"
+        return False, f"Could not inspect PR #{args.pr} body/commits for issue audit enforcement: {exc}"
     messages = [f"{c.get('messageHeadline', '')}\n{c.get('messageBody', '')}" for c in commits]
     closing_text = "\n".join([body, *messages])
     # Closing keywords add targets; they must not narrow the strict scan of every open or dirty ledger.

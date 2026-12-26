@@ -162,9 +162,8 @@ def fetch_open_prs(
 ) -> dict[str, Any]:
     """Fetch open PRs for one repository via `gh pr list`."""
     try:
-        proc = subprocess.run(
+        proc = github.run_gh(
             [
-                "gh",
                 "pr",
                 "list",
                 "--repo",
@@ -176,10 +175,7 @@ def fetch_open_prs(
                 "--json",
                 _PR_LIST_FIELDS,
             ],
-            capture_output=True,
-            text=True,
             timeout=timeout_sec,
-            check=False,
         )
     except (subprocess.TimeoutExpired, OSError) as exc:
         return {"repo": repo_slug, "ok": False, "error": str(exc)[:300], "prs": []}
@@ -196,12 +192,9 @@ def fetch_pr_details(repo_slug: str, pr_number: int, *, timeout_sec: int = 20) -
     """Pre-fetch compact PR file list, review states, and recent comments in Python."""
     empty: dict[str, Any] = {"files": [], "reviews": [], "recent_comments": []}
     try:
-        proc = subprocess.run(
-            ["gh", "pr", "view", str(pr_number), "--repo", repo_slug, "--json", _PR_DETAIL_FIELDS],
-            capture_output=True,
-            text=True,
+        proc = github.run_gh(
+            ["pr", "view", str(pr_number), "--repo", repo_slug, "--json", _PR_DETAIL_FIELDS],
             timeout=timeout_sec,
-            check=False,
         )
         if proc.returncode != 0 or not proc.stdout.strip():
             return empty
@@ -400,12 +393,9 @@ def run_pre_review_checks(
 
 def _view_single_issue(repo_slug: str, issue_num: int, timeout_sec: int) -> dict[str, Any] | None:
     try:
-        proc = subprocess.run(
-            ["gh", "issue", "view", str(issue_num), "--repo", repo_slug, "--json", _ISSUE_FIELDS],
-            capture_output=True,
-            text=True,
+        proc = github.run_gh(
+            ["issue", "view", str(issue_num), "--repo", repo_slug, "--json", _ISSUE_FIELDS],
             timeout=timeout_sec,
-            check=False,
         )
         if proc.returncode == 0 and proc.stdout.strip():
             return dict(json.loads(proc.stdout))
@@ -451,20 +441,6 @@ def fetch_candidate_issues(
     return list(json.loads(proc.stdout or "[]"))
 
 
-def format_issue_comments(issue: dict[str, Any], *, limit: int = 6000) -> str:
-    """Render issue comments (triage and ADR constraints live there) for AC audit prompts; `(none)` if empty."""
-    parts: list[str] = []
-    for comment in issue.get("comments") or []:
-        if not isinstance(comment, dict):
-            continue
-        author = (comment.get("author") or {}).get("login") or "unknown"
-        parts.append(f"@{author}: {str(comment.get('body') or '').strip()}")
-    if not parts:
-        return "(none)"
-    text = "\n\n".join(parts)
-    return text if len(text) <= limit else "(older comments truncated) ...\n" + text[-limit:]
-
-
 def issue_context_text(repo_path: Path, issue_num: int, *, timeout_sec: int = 30) -> str:
     """Issue title, body, and comments as prompt context; empty when the issue cannot be fetched."""
     slug = detect_repo_slug(repo_path)
@@ -473,7 +449,7 @@ def issue_context_text(repo_path: Path, issue_num: int, *, timeout_sec: int = 30
         return ""
     return (
         f"#{issue_num}: {issue.get('title', '')}\n{str(issue.get('body') or '')[:10000]}\n\n"
-        f"Comments:\n{format_issue_comments(issue)}"
+        f"Comments:\n{format_issue_comments(issue.get('comments') or [])}"
     )
 
 
@@ -655,12 +631,9 @@ def fetch_open_blockers(repo_slug: str, issue_num: int, *, timeout_sec: int = 15
     issue is never mistaken for an unblocked one.
     """
     try:
-        proc = subprocess.run(
-            ["gh", "api", f"repos/{repo_slug}/issues/{issue_num}/dependencies/blocked_by"],
-            capture_output=True,
-            text=True,
+        proc = github.run_gh(
+            ["api", f"repos/{repo_slug}/issues/{issue_num}/dependencies/blocked_by"],
             timeout=timeout_sec,
-            check=False,
         )
         if proc.returncode != 0 or not proc.stdout.strip():
             detail = (proc.stderr or proc.stdout).strip()[:200]
@@ -736,6 +709,50 @@ def select_ready_issue(
 def extract_issue_review_skills(body: str) -> list[str]:
     """Extract canonical skill names listed under `### Skill Review Criteria` in an issue body."""
     return issue_lint._extract_skill_review_criteria(body or "")
+
+
+def fetch_issue_comments(
+    repo_slug: str,
+    issue_num: int,
+    *,
+    timeout_sec: int = 15,
+) -> list[dict[str, Any]]:
+    """Fetch comments on a GitHub issue via `gh issue view --json comments`."""
+    try:
+        proc = github.run_gh(
+            ["issue", "view", str(issue_num), "--repo", repo_slug, "--json", "comments"],
+            timeout=timeout_sec,
+        )
+    except (subprocess.TimeoutExpired, OSError):
+        return []
+    if proc.returncode != 0:
+        return []
+    try:
+        data = json.loads(proc.stdout or "{}")
+    except json.JSONDecodeError:
+        return []
+    comments = data.get("comments")
+    return list(comments) if isinstance(comments, list) else []
+
+
+def format_issue_comments(comments: list[dict[str, Any]], *, max_chars: int = 6000) -> str:
+    """Format GitHub issue comments into a bounded Markdown block for agent prompts."""
+    if not comments:
+        return "(none)"
+    parts: list[str] = []
+    for idx, c in enumerate(comments, start=1):
+        author_raw = c.get("author")
+        author = (
+            str(author_raw.get("login") or "unknown") if isinstance(author_raw, dict) else str(author_raw or "unknown")
+        )
+        created_at = str(c.get("createdAt") or "").strip()
+        body = str(c.get("body") or "").strip()
+        header = f"Comment {idx} (@{author}" + (f", {created_at}" if created_at else "") + "):"
+        parts.append(f"{header}\n{body}")
+    joined = "\n\n".join(parts)
+    if len(joined) > max_chars:
+        return joined[:max_chars] + "\n... [truncated]"
+    return joined
 
 
 def make_issue_branch_name(issue: dict[str, Any], *, prefix: str | None = None) -> str:

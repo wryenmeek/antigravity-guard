@@ -122,32 +122,10 @@ def test_issue_fetches_request_comments() -> None:
     assert "comments" in cmd[cmd.index("--json") + 1].split(",")
 
 
-def test_format_issue_comments_includes_author_and_body() -> None:
-    issue = {
-        "comments": [
-            {"author": {"login": "maintainer"}, "body": "ADR 0001 requires the outbound HTTP helper."},
-            {"author": None, "body": "ghost note"},
-        ]
-    }
-    text = wf.format_issue_comments(issue)
-    assert "maintainer" in text
-    assert "ADR 0001 requires the outbound HTTP helper." in text
-    assert "ghost note" in text
-
-
-def test_format_issue_comments_handles_missing_and_truncates() -> None:
-    assert wf.format_issue_comments({}) == "(none)"
-    assert wf.format_issue_comments({"comments": []}) == "(none)"
-    long = {"comments": [{"author": {"login": "a"}, "body": "x" * 500}]}
-    text = wf.format_issue_comments(long, limit=100)
-    assert len(text) <= 200
-    assert "truncated" in text
-
-
 def test_issue_implement_workflow_gives_the_ac_auditor_the_comments() -> None:
     src = Path("plugin/workflows/issue-implement/workflow.py").read_text(encoding="utf-8")
     auditor_prompt = src.split("async def run_auditor()")[1].split("Staged diff:")[0]
-    assert "format_issue_comments" in auditor_prompt
+    assert "comments_block" in auditor_prompt
 
 
 def test_get_pr_body_rejects_a_non_object_response() -> None:
