@@ -410,8 +410,11 @@ def format_issue_comments(issue: dict[str, Any], *, limit: int = 8000) -> str:
         author = c.get("author")
         login = author.get("login") if isinstance(author, dict) else None
         parts.append(f"@{login or 'unknown'}:\n{text}")
-    joined = "\n\n".join(parts)
-    return joined[-limit:] if len(joined) > limit else joined
+    while parts and len("\n\n".join(parts)) > limit:
+        if len(parts) == 1:
+            return parts[0][-limit:]
+        parts.pop(0)
+    return "\n\n".join(parts)
 
 
 def _view_single_issue(repo_slug: str, issue_num: int, timeout_sec: int) -> dict[str, Any] | None:

@@ -347,16 +347,7 @@ def get_pr_body(pr_num: int, repo: str | None = None, timeout: int = DEFAULT_TIM
     cmd = ["gh", "pr", "view", str(pr_num), "--json", "body"]
     if repo:
         cmd.extend(["-R", repo])
-    try:
-        res = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, check=False)
-    except subprocess.TimeoutExpired as exc:
-        raise RuntimeError(f"GitHub CLI timed out after {timeout}s fetching PR #{pr_num} body") from exc
-    if res.returncode != 0:
-        raise RuntimeError(f"Failed to fetch PR #{pr_num} body: {res.stderr.strip()}")
-    try:
-        data = json.loads(res.stdout)
-    except json.JSONDecodeError as exc:
-        raise RuntimeError(f"Invalid JSON fetching PR #{pr_num} body: {exc}") from exc
+    data = _run_gh_json(cmd, timeout=timeout)
     return str(data.get("body") or "") if isinstance(data, dict) else ""
 
 

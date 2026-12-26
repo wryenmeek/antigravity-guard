@@ -475,3 +475,28 @@ def test_format_issue_comments_includes_authors_and_skips_empty() -> None:
     out = workflows.format_issue_comments(issue)
     assert "@a:" in out and "ADR 0001" in out
     assert workflows.format_issue_comments({}) == ""
+
+    long_issue = {
+        "comments": [
+            {"author": {"login": "old"}, "body": "old comment body"},
+            {"author": {"login": "new"}, "body": "newest comment"},
+        ]
+    }
+    truncated = workflows.format_issue_comments(long_issue, limit=25)
+    assert "@old:" not in truncated
+    assert truncated == "@new:\nnewest comment"
+
+
+def test_fetch_issue_via_gh_requests_comments_and_workflow_wires_auditor() -> None:
+    from antigravity_guard import github
+
+    with patch.object(github, "_run_gh_json", return_value={"title": "T", "body": "B", "comments": []}) as mock_gh:
+        github.fetch_issue_via_gh(169, Path.cwd(), repo="wryenmeek/antigravity-guard")
+    cmd = mock_gh.call_args.args[0]
+    assert "title,body,labels,comments" in cmd
+
+    wf_text = (Path(__file__).resolve().parents[2] / "plugin/workflows/issue-implement/workflow.py").read_text(
+        encoding="utf-8"
+    )
+    assert "comments_block =" in wf_text
+    assert wf_text.count("{comments_block}") == 2
