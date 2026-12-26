@@ -17,8 +17,9 @@ SRC_ROOT = Path(__file__).resolve().parents[2] / "src" / "antigravity_guard"
 # Pre-existing `_cli_mod` helpers tracked under issue #55 until consolidated.
 _CLI_MOD_ALLOWLIST = frozenset({"github.py", "hooks.py", "telemetry.py", "workflows.py"})
 
-# Pre-existing modules with direct `subprocess.run(["gh", ...])` calls; new modules must use `github.py`.
-_GH_SUBPROCESS_ALLOWLIST = frozenset({"github.py", "issue_lint.py", "telemetry.py", "workflows.py"})
+# Pre-existing modules with direct `subprocess.run(["gh", ...])` calls; new modules and
+# any allowlisted file modified on the current branch must migrate to `antigravity_guard.github.run_gh`.
+_GH_SUBPROCESS_ALLOWLIST = frozenset({"github.py", "issue_lint.py", "telemetry.py"})
 
 
 def _is_subprocess_call(node: ast.Call, binary: str) -> bool:
@@ -192,3 +193,29 @@ def test_bundled_issue_implement_workflow_avoids_raw_gh_calls() -> None:
     tree = ast.parse(source, filename=str(wf_path))
     raw_gh = [node.lineno for node in ast.walk(tree) if isinstance(node, ast.Call) and _is_gh_subprocess_call(node)]
     assert raw_gh == [], f"Raw subprocess.run(['gh', ...]) in {wf_path.name} at lines {raw_gh}"
+
+
+def test_modified_files_have_no_raw_gh_subprocess_calls() -> None:
+    """Any `src/antigravity_guard/` file edited relative to `origin/main` must not retain raw `gh` calls."""
+    repo_root = Path(__file__).resolve().parents[2]
+    diff_res = _git.run_git(repo_root, "diff", "--name-only", "origin/main...HEAD", timeout=10)
+    if diff_res is None or diff_res.returncode != 0:
+        return
+    violations: list[str] = []
+    for raw_path in diff_res.stdout.splitlines():
+        path = raw_path.strip()
+        if not path.startswith("src/antigravity_guard/") or not path.endswith(".py"):
+            continue
+        rel = Path(path).relative_to("src/antigravity_guard").as_posix()
+        if rel == "github.py":
+            continue
+        full_path = repo_root / path
+        if not full_path.exists():
+            continue
+        tree = ast.parse(full_path.read_text(encoding="utf-8"), filename=str(full_path))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Call) and _is_gh_subprocess_call(node):
+                violations.append(
+                    f"{rel}:{node.lineno}: modified file contains raw `subprocess.run(['gh', ...])`; migrate to `github.run_gh`"
+                )
+    assert violations == [], "\n".join(violations)

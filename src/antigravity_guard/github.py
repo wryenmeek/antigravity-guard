@@ -19,6 +19,24 @@ from antigravity_guard.telemetry import DEFAULT_TIMEOUT_SEC
 _REMOTE_SLUG_RE = re.compile(r"[:/]([^/]+/[^/]+?)(?:\.git)?$")
 _SHA_HEX_RE = re.compile(r"^[0-9a-fA-F]{8,40}$")
 
+
+def run_gh(
+    args: list[str],
+    *,
+    cwd: Path | str | None = None,
+    timeout: int = DEFAULT_TIMEOUT_SEC,
+) -> subprocess.CompletedProcess[str]:
+    """Run a `gh` CLI command with captured text output and an explicit timeout."""
+    return subprocess.run(
+        ["gh", *args],
+        cwd=str(cwd) if cwd is not None else None,
+        capture_output=True,
+        text=True,
+        timeout=timeout,
+        check=False,
+    )
+
+
 _REVIEW_THREADS_QUERY = """
 query($owner: String!, $repo: String!, $pr: Int!, $cursor: String) {
   repository(owner: $owner, name: $repo) {

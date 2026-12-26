@@ -162,9 +162,8 @@ def fetch_open_prs(
 ) -> dict[str, Any]:
     """Fetch open PRs for one repository via `gh pr list`."""
     try:
-        proc = subprocess.run(
+        proc = github.run_gh(
             [
-                "gh",
                 "pr",
                 "list",
                 "--repo",
@@ -176,10 +175,7 @@ def fetch_open_prs(
                 "--json",
                 _PR_LIST_FIELDS,
             ],
-            capture_output=True,
-            text=True,
             timeout=timeout_sec,
-            check=False,
         )
     except (subprocess.TimeoutExpired, OSError) as exc:
         return {"repo": repo_slug, "ok": False, "error": str(exc)[:300], "prs": []}
@@ -196,12 +192,9 @@ def fetch_pr_details(repo_slug: str, pr_number: int, *, timeout_sec: int = 20) -
     """Pre-fetch compact PR file list, review states, and recent comments in Python."""
     empty: dict[str, Any] = {"files": [], "reviews": [], "recent_comments": []}
     try:
-        proc = subprocess.run(
-            ["gh", "pr", "view", str(pr_number), "--repo", repo_slug, "--json", _PR_DETAIL_FIELDS],
-            capture_output=True,
-            text=True,
+        proc = github.run_gh(
+            ["pr", "view", str(pr_number), "--repo", repo_slug, "--json", _PR_DETAIL_FIELDS],
             timeout=timeout_sec,
-            check=False,
         )
         if proc.returncode != 0 or not proc.stdout.strip():
             return empty
@@ -400,12 +393,9 @@ def run_pre_review_checks(
 
 def _view_single_issue(repo_slug: str, issue_num: int, timeout_sec: int) -> dict[str, Any] | None:
     try:
-        proc = subprocess.run(
-            ["gh", "issue", "view", str(issue_num), "--repo", repo_slug, "--json", _ISSUE_FIELDS],
-            capture_output=True,
-            text=True,
+        proc = github.run_gh(
+            ["issue", "view", str(issue_num), "--repo", repo_slug, "--json", _ISSUE_FIELDS],
             timeout=timeout_sec,
-            check=False,
         )
         if proc.returncode == 0 and proc.stdout.strip():
             return dict(json.loads(proc.stdout))
@@ -629,12 +619,9 @@ def fetch_open_blockers(repo_slug: str, issue_num: int, *, timeout_sec: int = 15
     issue is never mistaken for an unblocked one.
     """
     try:
-        proc = subprocess.run(
-            ["gh", "api", f"repos/{repo_slug}/issues/{issue_num}/dependencies/blocked_by"],
-            capture_output=True,
-            text=True,
+        proc = github.run_gh(
+            ["api", f"repos/{repo_slug}/issues/{issue_num}/dependencies/blocked_by"],
             timeout=timeout_sec,
-            check=False,
         )
         if proc.returncode != 0 or not proc.stdout.strip():
             detail = (proc.stderr or proc.stdout).strip()[:200]
@@ -720,12 +707,9 @@ def fetch_issue_comments(
 ) -> list[dict[str, Any]]:
     """Fetch comments on a GitHub issue via `gh issue view --json comments`."""
     try:
-        proc = subprocess.run(
-            ["gh", "issue", "view", str(issue_num), "--repo", repo_slug, "--json", "comments"],
-            capture_output=True,
-            text=True,
+        proc = github.run_gh(
+            ["issue", "view", str(issue_num), "--repo", repo_slug, "--json", "comments"],
             timeout=timeout_sec,
-            check=False,
         )
     except (subprocess.TimeoutExpired, OSError):
         return []
