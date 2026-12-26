@@ -208,6 +208,8 @@ else:
     title = str(issue.get("title") or "")
     body = str(issue.get("body") or "")
     labels = [lbl.get("name", "") if isinstance(lbl, dict) else str(lbl) for lbl in (issue.get("labels") or [])]
+    issue_comments = wf.fetch_issue_comments(repo_slug, num)
+    comments_block = wf.format_issue_comments(issue_comments)
 
     lint_by_issue = wf.lint_issue_batch_inproc(repo_path, [num], repo_slug=repo_slug)
     lint_info = lint_by_issue.get(num) or {}
@@ -284,6 +286,7 @@ else:
             f"Required/advisory review skills: {combined_extra_skills}\n"
             f"Pre-check commands to pass:\n{precheck_hint}\n\n"
             f"Issue body:\n---\n{body[:12000]}\n---\n\n"
+            f"Issue comments:\n---\n{comments_block}\n---\n\n"
             f"Implement all acceptance criteria, run tests/pre-checks, stage all modified/new files in "
             f"`{worktree_path}`, and return via `finish`."
         )
@@ -429,6 +432,7 @@ else:
                         f"Audit implementation of {repo_slug}#{num}: {title}\n\n"
                         f"Staged files: {staged_files}\n\n"
                         f"Issue body:\n---\n{body[:10000]}\n---\n\n"
+                        f"Issue comments:\n---\n{comments_block}\n---\n\n"
                         f"Staged diff:\n```diff\n{full_diff}\n```\n\n"
                         f"Return structured AC verification and findings via `finish`."
                     )
