@@ -13,6 +13,7 @@ from antigravity_guard import __version__
 from antigravity_guard.git_worktree import prune_merged_branches_and_worktrees, resolve_trusted_cwd
 from antigravity_guard.github import (
     get_all_pr_commits_and_head,
+    get_pr_body,
     get_pr_comments,
     get_pr_commits,
     get_repo_owner_and_name,
@@ -276,6 +277,28 @@ def _hold_pending(
     return 0
 
 
+def _verify_pr_issue_audits(args: argparse.Namespace) -> tuple[bool, str]:
+    pr_text_parts: list[str] = []
+    try:
+        pr_body = get_pr_body(args.pr, args.repo, timeout=args.timeout)
+        if pr_body:
+            pr_text_parts.append(pr_body)
+        pr_commits, _ = get_all_pr_commits_and_head(args.pr, args.repo, timeout=args.timeout)
+        for c in pr_commits:
+            headline = str(c.get("messageHeadline") or "")
+            cbody = str(c.get("messageBody") or "")
+            raw_msg = str(c.get("message") or "")
+            pr_text_parts.append("\n".join(p for p in (headline, cbody, raw_msg) if p))
+    except Exception as exc:
+        return False, f"Could not inspect PR #{args.pr} body/commits for issue audit enforcement: {exc}"
+    return verify_issue_audits(
+        Path.cwd(),
+        mode="strict",
+        commit_msg="\n\n".join(pr_text_parts),
+        verify_transcripts=False,
+    )
+
+
 def _run_verify(args: argparse.Namespace) -> int:
     if args.trusted_base_ref is not None and not args.verify_skill_receipts:
         sys.stderr.write("--trusted-base-ref requires --verify-skill-receipts.\n")
@@ -296,7 +319,7 @@ def _run_verify(args: argparse.Namespace) -> int:
         extra_msgs.append(sk_msg)
         gates_ok = gates_ok and ok_sk
     if args.verify_issue_audits:
-        ok_iss, iss_msg = verify_issue_audits(Path.cwd(), mode="strict", verify_transcripts=False)
+        ok_iss, iss_msg = _verify_pr_issue_audits(args)
         extra_msgs.append(iss_msg)
         gates_ok = gates_ok and ok_iss
 
