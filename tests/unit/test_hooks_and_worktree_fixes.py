@@ -96,7 +96,7 @@ def test_linked_worktree_uses_worktree_index_for_bootstrap_and_skills(
     doc.write_text("# Worktree Note\n", encoding="utf-8")
     _git(wt, "add", "docs/wt_note.md")
 
-    ok, msg = issue_audit.verify_issue_audits(wt, mode="commit", commit_msg="docs: worktree note")
+    ok, msg = issue_audit.verify_issue_audits(wt, mode="commit", closing_text="docs: worktree note")
     assert ok, msg
 
 
@@ -139,7 +139,7 @@ def test_clean_historical_verified_complete_ledger_skipped(
     app.write_text("v = 2\n", encoding="utf-8")
     _git(repo, "add", "app.py")
 
-    ok_commit, msg_commit = issue_audit.verify_issue_audits(repo, mode="commit", commit_msg="feat: update app")
+    ok_commit, msg_commit = issue_audit.verify_issue_audits(repo, mode="commit", closing_text="feat: update app")
     assert ok_commit, msg_commit
     ok_strict, msg_strict = issue_audit.verify_issue_audits(repo, mode="strict", verify_transcripts=False)
     assert ok_strict, msg_strict

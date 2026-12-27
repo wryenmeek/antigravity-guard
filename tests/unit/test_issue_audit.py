@@ -471,7 +471,7 @@ def test_historical_committed_ledger_passes_from_new_session(
     new_parent_log.write_text('{"type": "user", "content": "unrelated task"}\n', encoding="utf-8")
 
     ok, msg = issue_audit.verify_issue_audits(
-        repo, mode="commit", commit_msg="chore: unrelated", transcript_path=new_parent_log, verify_transcripts=True
+        repo, mode="commit", closing_text="chore: unrelated", transcript_path=new_parent_log, verify_transcripts=True
     )
     assert ok, msg
 

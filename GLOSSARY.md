@@ -88,6 +88,10 @@ _Avoid_: bare gate, hook check
 The structured per-issue completion record attesting independent verification by a corroborated child agent (subagent or Bundled Workflow agent), full findings remediation, and verified implementation of every acceptance criterion.
 _Avoid_: bare audit, completion ledger, review ledger
 
+**Closing Keyword**:
+A GitHub closing phrase (`close[sd]`, `fix(e[sd])`, `resolve[sd]` followed by `#<N>`) found in a commit message or PR body. It opts issue N in to its Issue Audit Ledger check and adds that ledger to the strict scan without narrowing it.
+_Avoid_: close marker, closing tag
+
 **Audit Phase**:
 The completion state of an Issue Audit Ledger: **Seeded Open** while work is still in progress, or **Verified Complete** once all findings are remediated and all acceptance criteria are verified.
 _Avoid_: audit status, ledger stage

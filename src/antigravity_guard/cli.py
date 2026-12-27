@@ -27,7 +27,7 @@ from antigravity_guard.hooks import (
     handle_stop_hook_cli,
     is_direct_push_to_main,
 )
-from antigravity_guard.issue_audit import extract_closed_issue_numbers, handle_stop_hook, verify_issue_audits
+from antigravity_guard.issue_audit import handle_stop_hook, verify_issue_audits
 from antigravity_guard.issue_lint import lint_issue, lint_issues_batch, parse_issue_spec
 from antigravity_guard.plugin_sync import (
     find_agy,
@@ -43,6 +43,7 @@ from antigravity_guard.telemetry import (
     RECEIPT_END,
     RECEIPT_START,
     calc_usd_cost,
+    commit_message_text,
     extract_session_ids_from_text,
     generate_and_post_telemetry,
     get_session_telemetry,
@@ -148,7 +149,12 @@ def _add_gate_commands(subparsers: argparse._SubParsersAction[argparse.ArgumentP
     p_issue.add_argument("--cwd", type=Path, default=None, help="Target repository directory")
     p_issue.add_argument("--issue", type=int, default=None, help="Specific issue number to verify")
     p_issue.add_argument("--mode", choices=("commit", "strict"), default="commit", help="Enforcement mode")
-    p_issue.add_argument("--commit-msg", type=str, default="", help="Commit message or Closes #N text")
+    p_issue.add_argument(
+        "--commit-msg",
+        type=str,
+        default="",
+        help="Commit message or any text carrying Closes #N (passed as closing_text)",
+    )
     p_issue.add_argument("--transcript-path", type=Path, default=None, help="Parent Antigravity transcriptPath JSONL")
     p_issue.add_argument(
         "--no-verify-transcripts", action="store_true", help="Skip local ~/.gemini transcript checks (CI)"
@@ -285,18 +291,11 @@ def _verify_pr_issue_audits(args: argparse.Namespace) -> tuple[bool, str]:
     try:
         body = get_pr_body(args.pr, args.repo, timeout=args.timeout)
         commits, _ = get_all_pr_commits_and_head(args.pr, args.repo, timeout=args.timeout)
-    except (RuntimeError, OSError) as exc:
+    except (RuntimeError, OSError, ValueError) as exc:
         return False, f"Could not inspect PR #{args.pr} body/commits for issue audit enforcement: {exc}"
-    messages = [f"{c.get('messageHeadline', '')}\n{c.get('messageBody', '')}" for c in commits]
+    messages = [commit_message_text(c) for c in commits]
     closing_text = "\n".join([body, *messages])
-    # Closing keywords add targets; they must not narrow the strict scan of every open or dirty ledger.
-    ok_all, msg_all = verify_issue_audits(Path.cwd(), mode="strict", verify_transcripts=False)
-    if not extract_closed_issue_numbers(closing_text):
-        return ok_all, msg_all
-    ok_closed, msg_closed = verify_issue_audits(
-        Path.cwd(), mode="strict", verify_transcripts=False, commit_msg=closing_text
-    )
-    return ok_closed and ok_all, "\n".join(dict.fromkeys([msg_closed, msg_all]))
+    return verify_issue_audits(Path.cwd(), mode="strict", verify_transcripts=False, closing_text=closing_text)
 
 
 def _run_verify(args: argparse.Namespace) -> int:
@@ -352,7 +351,7 @@ def _run_verify_issue(args: argparse.Namespace) -> int:
         args.cwd,
         issue_num=args.issue,
         mode=args.mode,
-        commit_msg=args.commit_msg,
+        closing_text=args.commit_msg,
         transcript_path=args.transcript_path,
         verify_transcripts=not args.no_verify_transcripts,
     )
