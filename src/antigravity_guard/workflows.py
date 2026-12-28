@@ -687,7 +687,7 @@ def format_skill_review_markdown(
         findings = item.get("findings") or []
         cid = str(item.get("conversation_id") or "—")[:8]
         lines.append(
-            f"| `{item['skill']}` | {item.get('enforcement', 'gate')} | "
+            f"| `{item.get('skill', '?')}` | {item.get('enforcement', 'gate')} | "
             f"{item.get('model', 'inherit')} | {item.get('verdict', 'unknown')} | "
             f"{len(findings)} | `{cid}` |"
         )
@@ -696,7 +696,7 @@ def format_skill_review_markdown(
         if not findings:
             continue
         lines.append("")
-        lines.append(f"**Findings from `{item['skill']}`:**")
+        lines.append(f"**Findings from `{item.get('skill', '?')}`:**")
         for finding in findings:
             loc = finding.get("file", "?")
             if finding.get("line"):

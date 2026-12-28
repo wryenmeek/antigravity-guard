@@ -315,7 +315,8 @@ class WorkflowSession:
                     "suggested_fix": "Re-run this skill review.",
                 }
                 verdict = "changes_requested" if review.get("verdict") == "changes_requested" else "error"
-                findings = [f for f in review.get("findings") or [] if isinstance(f, dict)]
+                raw_findings = review.get("findings")
+                findings = [f for f in raw_findings if isinstance(f, dict)] if isinstance(raw_findings, list) else []
                 checked.append({**review, "verdict": verdict, "findings": [*findings, finding]})
         return checked
 

@@ -227,6 +227,22 @@ def test_issue_implement_keeps_the_run_when_the_pr_step_fails(repo: Path) -> Non
     assert [p["verify_prior_outcome"] for p in action["pending"]] == [True]
 
 
+def test_issue_implement_blocks_when_a_skill_review_is_rejected(repo: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    class RejectedReview(ImplementRun):
+        def _reply(self, role: str, prompt: str) -> dict[str, Any]:
+            reply = super()._reply(role, prompt)
+            if role == "Review (tdd)":
+                return {"verdict": "pass", "findings": 123}
+            return reply
+
+    run = RejectedReview(repo)
+    run.execute()
+    out = capsys.readouterr().out
+    assert run.gh_calls == []
+    assert "needs_attention" in out and "Errored skill reviews" in out
+    assert len(run.run_files) == 1
+
+
 @pytest.mark.parametrize("args", [{"unknown": 1}, {"max_fix_rounds": 9}, {"draft": "yes"}])
 def test_issue_implement_rejects_invalid_arguments_before_any_work(repo: Path, args: dict[str, Any]) -> None:
     run = ImplementRun(repo)

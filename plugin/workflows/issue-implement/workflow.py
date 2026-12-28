@@ -531,7 +531,8 @@ else:
                         or m["skill"] not in reviewers
                         or updated_diffs[m["skill"]] != initial_diffs.get(m["skill"])
                     ]
-                    by_skill = {r["skill"]: r for r in skill_results}
+                    by_skill = {r["skill"]: r for r in skill_results if r.get("skill")}
+                    unkeyed_skills = [r for r in skill_results if not r.get("skill")]
 
                     async def reverify_unit(
                         unit: tuple[str, Any],
@@ -571,21 +572,36 @@ else:
                     re_outputs = await parallel(re_units, reverify_unit)
                     ac_result = next(val for kind, val in re_outputs if kind == "audit")
                     for val in session.record_reviews(run_id, [val for kind, val in re_outputs if kind == "skill"]):
-                        by_skill[val["skill"]] = val
-                    skill_results = [by_skill[m["skill"]] for m in updated_matched if m["skill"] in by_skill]
+                        if val.get("skill"):
+                            by_skill[val["skill"]] = val
+                        else:
+                            unkeyed_skills.append(val)
+                    skill_results = [
+                        *(by_skill[m["skill"]] for m in updated_matched if m["skill"] in by_skill),
+                        *unkeyed_skills,
+                    ]
                     blocking_skills, ac_blockers = _collect_blocking_items(skill_results, ac_result)
 
                 auditor_cid = auditor.conversation_id or ""
                 reviewers.clear()
                 del implementer
 
-                if failed_precheck is not None or blocking_skills or ac_blockers or ac_result.get("verdict") != "pass":
+                errored_skills = [r for r in skill_results if r.get("verdict") not in {"pass", "changes_requested"}]
+                if (
+                    failed_precheck is not None
+                    or blocking_skills
+                    or errored_skills
+                    or ac_blockers
+                    or ac_result.get("verdict") != "pass"
+                ):
                     del auditor
                     err_parts: list[str] = []
                     if failed_precheck is not None:
                         err_parts.append(f"Pre-check failed: `{failed_precheck['command']}`")
                     if blocking_skills:
-                        err_parts.append(f"Unresolved skill reviews: {[r['skill'] for r in blocking_skills]}")
+                        err_parts.append(f"Unresolved skill reviews: {[r.get('skill', '?') for r in blocking_skills]}")
+                    if errored_skills:
+                        err_parts.append(f"Errored skill reviews: {[r.get('skill', '?') for r in errored_skills]}")
                     if ac_blockers or ac_result.get("verdict") != "pass":
                         err_parts.append(f"AC audit not passing ({len(ac_blockers)} blocker(s))")
                     print(

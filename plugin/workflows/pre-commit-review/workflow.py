@@ -226,7 +226,8 @@ else:
                     or updated_diffs[m["skill"]] != initial_diffs.get(m["skill"])
                 ]
                 log(f"Re-verifying {len(to_reverify)} skill(s): {[m['skill'] for m in to_reverify]}")
-                by_skill = {r["skill"]: r for r in results}
+                by_skill = {r["skill"]: r for r in results if r.get("skill")}
+                unkeyed_skills = [r for r in results if not r.get("skill")]
 
                 async def reverify_spec(spec: dict[str, Any]) -> dict[str, Any]:
                     skill_name = spec["skill"]
@@ -271,8 +272,11 @@ else:
                 reverified = session.record_reviews(run_id, reverified)
                 session.advance(run_id)  # completes the run and removes its state file
                 for upd in reverified:
-                    by_skill[upd["skill"]] = upd
-                results = [by_skill[m["skill"]] for m in updated_matched if m["skill"] in by_skill]
+                    if upd.get("skill"):
+                        by_skill[upd["skill"]] = upd
+                    else:
+                        unkeyed_skills.append(upd)
+                results = [*(by_skill[m["skill"]] for m in updated_matched if m["skill"] in by_skill), *unkeyed_skills]
                 reviewers.clear()
                 print(wf.format_skill_review_markdown(prechecks, results))
         else:

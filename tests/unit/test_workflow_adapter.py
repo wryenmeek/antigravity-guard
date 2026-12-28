@@ -227,17 +227,22 @@ def test_record_reviews_never_turns_a_rejected_review_into_a_pass(repo):
     session.advance(run)
     finding = {"severity": "high", "file": "a.py", "issue": "bug", "suggested_fix": ""}
     review = {"skill": "tdd", "enforcement": "gate", "conversation_id": str(uuid.uuid4())}
-    blocking, unknown, passed = session.record_reviews(
+    blocking, unknown, numeric_findings, passed = session.record_reviews(
         run,
         [
             {**review, "verdict": "changes_requested", "findings": [finding]},
             {**review, "verdict": "pass", "findings": "none"},
+            {**review, "verdict": "pass", "findings": 123},
             {**review, "verdict": "pass", "findings": []},
         ],
     )
     assert blocking["verdict"] == "changes_requested" and blocking["findings"][0] == finding
     assert "suggested_fix" in blocking["findings"][1]["issue"]
     assert unknown["verdict"] == "error" and "findings must be an array" in unknown["findings"][-1]["issue"]
+    assert (
+        numeric_findings["verdict"] == "error"
+        and "findings must be an array" in numeric_findings["findings"][-1]["issue"]
+    )
     assert passed["verdict"] == "pass"
     assert [r.payload["verdict"] for r in session.load(run).results] == ["pass"]
 
