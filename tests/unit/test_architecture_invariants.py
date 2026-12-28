@@ -18,10 +18,6 @@ import pytest
 from antigravity_guard import _git
 from tests.unit import architecture_ratchets as ar
 
-SRC_ROOT = ar.SRC_ROOT
-PLUGIN_WORKFLOWS = ar.PLUGIN_WORKFLOWS
-TESTS_ROOT = ar.TESTS_ROOT
-
 
 def _lines(violations: list[str]) -> list[int]:
     """The line number of each `rel/path.py:LINE: message` violation."""
@@ -39,7 +35,7 @@ def _write(root: Path, name: str, text: str) -> Path:
 
 
 def test_git_gh_and_duplicate_helpers_clean_on_repo() -> None:
-    assert ar.find_architecture_violations(SRC_ROOT) == []
+    assert ar.find_architecture_violations(ar.SRC_ROOT) == []
 
 
 def test_git_gh_and_duplicate_helpers_flags_synthetic(tmp_path: Path) -> None:
@@ -161,7 +157,7 @@ def test_github_get_pr_body_fails_closed_on_faults() -> None:
 
 def test_bundled_issue_implement_workflow_avoids_raw_gh_calls() -> None:
     """The bundled `issue-implement` workflow delegates GitHub calls to shared helpers."""
-    wf_path = PLUGIN_WORKFLOWS / "issue-implement" / "workflow.py"
+    wf_path = ar.PLUGIN_WORKFLOWS / "issue-implement" / "workflow.py"
     tree = ast.parse(wf_path.read_text(encoding="utf-8"), filename=str(wf_path))
     raw_gh = [n.lineno for n in ast.walk(tree) if isinstance(n, ast.Call) and ar.is_gh_subprocess_call(n)]
     assert raw_gh == [], f"Raw subprocess.run(['gh', ...]) in {wf_path.name} at lines {raw_gh}"
@@ -193,7 +189,7 @@ def test_modified_files_have_no_raw_gh_subprocess_calls() -> None:
 
 
 def test_commit_message_join_clean_on_repo() -> None:
-    assert ar.find_commit_message_join_violations(SRC_ROOT, PLUGIN_WORKFLOWS) == []
+    assert ar.find_commit_message_join_violations(ar.SRC_ROOT, ar.PLUGIN_WORKFLOWS) == []
 
 
 def test_commit_message_join_flags_synthetic(tmp_path: Path) -> None:
@@ -242,7 +238,7 @@ def test_commit_message_join_exempts_only_the_owner(tmp_path: Path) -> None:
 
 
 def test_untrusted_wording_clean_on_repo() -> None:
-    assert ar.find_untrusted_wording_violations(SRC_ROOT, PLUGIN_WORKFLOWS) == []
+    assert ar.find_untrusted_wording_violations(ar.SRC_ROOT, ar.PLUGIN_WORKFLOWS) == []
 
 
 def test_untrusted_wording_flags_synthetic(tmp_path: Path) -> None:
@@ -286,8 +282,10 @@ def test_untrusted_wording_counts_nested_function_inside_owner_as_owner(tmp_path
 
 
 def test_verify_issue_audits_calls_clean_on_repo() -> None:
-    assert ar.find_verify_issue_audits_call_violations(SRC_ROOT, PLUGIN_WORKFLOWS, require_closing_text=True) == []
-    assert ar.find_verify_issue_audits_call_violations(TESTS_ROOT) == []
+    assert (
+        ar.find_verify_issue_audits_call_violations(ar.SRC_ROOT, ar.PLUGIN_WORKFLOWS, require_closing_text=True) == []
+    )
+    assert ar.find_verify_issue_audits_call_violations(ar.TESTS_ROOT) == []
 
 
 def test_verify_issue_audits_calls_accepts_allowed_shapes(tmp_path: Path) -> None:
@@ -344,7 +342,7 @@ def test_verify_issue_audits_calls_follow_aliased_import(tmp_path: Path) -> None
 
 
 def test_subprocess_json_clean_on_repo() -> None:
-    assert ar.find_subprocess_json_violations(SRC_ROOT, PLUGIN_WORKFLOWS) == []
+    assert ar.find_subprocess_json_violations(ar.SRC_ROOT, ar.PLUGIN_WORKFLOWS) == []
 
 
 def test_subprocess_json_flags_synthetic(tmp_path: Path) -> None:
@@ -390,7 +388,7 @@ def test_subprocess_json_budget_only_shrinks(tmp_path: Path) -> None:
 
 
 def test_workflow_args_clean_on_repo() -> None:
-    assert ar.find_workflow_arg_violations(PLUGIN_WORKFLOWS, SRC_ROOT / "workflow_engine.py") == []
+    assert ar.find_workflow_arg_violations(ar.PLUGIN_WORKFLOWS, ar.SRC_ROOT / "workflow_engine.py") == []
 
 
 def test_workflow_args_flags_synthetic(tmp_path: Path) -> None:
@@ -424,7 +422,7 @@ def test_workflow_args_pr_triage_must_match_engine(tmp_path: Path) -> None:
 
 
 def test_issue_comment_blocks_clean_on_repo() -> None:
-    assert ar.find_ad_hoc_comment_format_violations(PLUGIN_WORKFLOWS) == []
+    assert ar.find_ad_hoc_comment_format_violations(ar.PLUGIN_WORKFLOWS) == []
 
 
 def test_issue_comment_blocks_flags_synthetic(tmp_path: Path) -> None:
@@ -449,7 +447,7 @@ _PRIVATE_CALLS = (
 
 def test_private_helper_test_calls_clean_on_repo() -> None:
     assert (
-        ar.find_private_helper_test_violations(TESTS_ROOT, ar.src_module_names(), ar.load_private_helper_baseline())
+        ar.find_private_helper_test_violations(ar.TESTS_ROOT, ar.src_module_names(), ar.load_private_helper_baseline())
         == []
     )
 

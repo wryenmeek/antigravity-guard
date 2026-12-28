@@ -118,9 +118,7 @@ def find_owner_only(
     return unique(found)
 
 
-def check_budget(
-    sites: Mapping[str, list[int]], budget: Mapping[str, int], message: str, *, hint: str = "lower it"
-) -> list[str]:
+def check_budget(sites: Mapping[str, list[int]], budget: Mapping[str, int], message: str) -> list[str]:
     """Shrink-only budgets: more sites than budgeted fail, and so does a budget above the real count."""
     found: list[str] = []
     for key, lines in sites.items():
@@ -131,7 +129,7 @@ def check_budget(
     for key, allowed in budget.items():
         actual = len(sites.get(key, []))
         if actual < allowed:
-            found.append(f"{key}: budget {allowed} exceeds actual {actual}; {hint} (budgets only shrink)")
+            found.append(f"{key}: budget {allowed} exceeds actual {actual}; lower it (budgets only shrink)")
     return found
 
 
@@ -176,8 +174,8 @@ def _sites(roots: tuple[Path, ...], is_site: Callable[[ast.AST], bool]) -> dict[
 def find_architecture_violations(
     src_dir: Path,
     *,
-    cli_mod_budget: Mapping[str, int] | None = None,
-    gh_budget: Mapping[str, int] | None = None,
+    cli_mod_budget: Mapping[str, int] = CLI_MOD_BUDGET,
+    gh_budget: Mapping[str, int] = GH_SUBPROCESS_BUDGET,
 ) -> list[str]:
     """`git-subprocess`, `gh-subprocess` and `duplicate-helpers` over `src_dir` (budgets default to the real ones)."""
     roots = (src_dir,)
@@ -195,12 +193,12 @@ def find_architecture_violations(
     )
     found += check_budget(
         _sites(roots, lambda n: isinstance(n, ast.FunctionDef) and n.name == "_cli_mod"),
-        CLI_MOD_BUDGET if cli_mod_budget is None else cli_mod_budget,
-        "duplicate `_cli_mod` definition outside budget",
+        cli_mod_budget,
+        "duplicate `_cli_mod` definition outside budget; reuse the module's existing `_cli_mod` (issue #55)",
     )
     found += check_budget(
         _sites(roots, lambda n: isinstance(n, ast.Call) and is_gh_subprocess_call(n)),
-        GH_SUBPROCESS_BUDGET if gh_budget is None else gh_budget,
+        gh_budget,
         "raw `subprocess.run(['gh', ...])` call outside budget; use `antigravity_guard.github.run_gh`",
     )
     return found
@@ -218,21 +216,33 @@ def _is_join_node(node: ast.AST) -> bool:
     return isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr in {"join", "format"}
 
 
-def _names_holding(fn: ast.AST | None, wanted: frozenset[str]) -> dict[str, set[str]]:
-    """Map local names to the `wanted` string keys their assigned value mentions (directly or through other names)."""
+def local_taint(fn: ast.AST | None, direct: Callable[[ast.AST], set[str]]) -> dict[str, set[str]]:
+    """Map local names to the markers `direct` finds in their assigned value, directly or through other names."""
     held: dict[str, set[str]] = {}
     if fn is None:
         return held
     assigns = [n for n in ast.walk(fn) if isinstance(n, ast.Assign)]
     for _ in range(3):  # short chains (`h = c[k]; s = h + ...`) settle in a pass or two
         for assign in assigns:
-            keys = set(string_constants(assign.value) & wanted)
+            markers = direct(assign.value)
             for name in (n.id for n in ast.walk(assign.value) if isinstance(n, ast.Name)):
-                keys |= held.get(name, set())
+                markers |= held.get(name, set())
             for target in assign.targets:
-                if isinstance(target, ast.Name) and keys:
-                    held.setdefault(target.id, set()).update(keys)
+                if isinstance(target, ast.Name) and markers:
+                    held.setdefault(target.id, set()).update(markers)
     return held
+
+
+def markers_in(node: ast.AST, held: Mapping[str, set[str]], direct: Callable[[ast.AST], set[str]]) -> set[str]:
+    """Markers `node` mentions directly or through names in `held`."""
+    found = direct(node)
+    for name in (n.id for n in ast.walk(node) if isinstance(n, ast.Name)):
+        found |= held.get(name, set())
+    return found
+
+
+def _commit_keys_in(node: ast.AST) -> set[str]:
+    return string_constants(node) & _COMMIT_KEYS
 
 
 def find_commit_message_join_violations(*roots: Path) -> list[str]:
@@ -243,11 +253,9 @@ def find_commit_message_join_violations(*roots: Path) -> list[str]:
         if not _is_join_node(node):
             return False
         fn = scope[-1] if scope else None
-        held = cache.setdefault(id(fn), _names_holding(fn, _COMMIT_KEYS))
-        keys = set(string_constants(node) & _COMMIT_KEYS)
-        for name in (n.id for n in ast.walk(node) if isinstance(n, ast.Name)):
-            keys |= held.get(name, set())
-        return keys == _COMMIT_KEYS
+        if id(fn) not in cache:
+            cache[id(fn)] = local_taint(fn, _commit_keys_in)
+        return markers_in(node, cache[id(fn)], _commit_keys_in) == _COMMIT_KEYS
 
     return find_owner_only(
         roots,
@@ -314,9 +322,21 @@ def find_verify_issue_audits_call_violations(*roots: Path, require_closing_text:
                 continue
             kwargs = {kw.arg: kw.value for kw in node.keywords if kw.arg}
             if "commit_msg" in kwargs:
-                found.append(violation(rel, node, "`commit_msg=` was renamed; pass `closing_text=`"))
+                found.append(
+                    violation(
+                        rel,
+                        node,
+                        "`commit_msg=` was renamed; call `antigravity_guard.issue_audit.verify_issue_audits` with `closing_text=`",
+                    )
+                )
             if any(kw.arg is None for kw in node.keywords) or any(isinstance(a, ast.Starred) for a in node.args):
-                found.append(violation(rel, node, "no `*`/`**` splats into verify_issue_audits; pass keywords"))
+                found.append(
+                    violation(
+                        rel,
+                        node,
+                        "no `*`/`**` splats into `antigravity_guard.issue_audit.verify_issue_audits`; pass keywords",
+                    )
+                )
             mode = kwargs.get("mode")
             literal = mode.value if isinstance(mode, ast.Constant) and isinstance(mode.value, str) else None
             is_cli_mode = (
@@ -326,9 +346,21 @@ def find_verify_issue_audits_call_violations(*roots: Path, require_closing_text:
                 and mode.value.id == "args"
             )
             if mode is not None and literal is None and not is_cli_mode:
-                found.append(violation(rel, node, "`mode` must be a string literal (or the CLI's `args.mode`)"))
+                found.append(
+                    violation(
+                        rel,
+                        node,
+                        "`antigravity_guard.issue_audit.verify_issue_audits` `mode` must be a string literal (or the CLI's `args.mode`)",
+                    )
+                )
             if require_closing_text and (mode is None or literal == "commit") and "closing_text" not in kwargs:
-                found.append(violation(rel, node, "commit-mode call must pass `closing_text=`"))
+                found.append(
+                    violation(
+                        rel,
+                        node,
+                        "commit-mode call to `antigravity_guard.issue_audit.verify_issue_audits` must pass `closing_text=`",
+                    )
+                )
     return unique(found)
 
 
@@ -346,15 +378,14 @@ def _json_aliases(tree: ast.AST) -> tuple[set[str], set[str]]:
     return modules, loaders
 
 
-def _mentions_subprocess_output(expr: ast.AST, tainted: set[str]) -> bool:
+def _direct_subprocess_output(expr: ast.AST) -> set[str]:
+    """`{"out"}` when `expr` reads `.stdout` or calls `check_output`."""
     for n in ast.walk(expr):
-        if isinstance(n, ast.Attribute) and n.attr == "stdout":
-            return True
-        if isinstance(n, ast.Call) and call_name(n) == "check_output":
-            return True
-        if isinstance(n, ast.Name) and n.id in tainted:
-            return True
-    return False
+        if (isinstance(n, ast.Attribute) and n.attr == "stdout") or (
+            isinstance(n, ast.Call) and call_name(n) == "check_output"
+        ):
+            return {"out"}
+    return set()
 
 
 def _subprocess_json_sites(roots: tuple[Path, ...]) -> dict[str, list[int]]:
@@ -364,7 +395,7 @@ def _subprocess_json_sites(roots: tuple[Path, ...]) -> dict[str, list[int]]:
             continue
         tree = parse(path)
         modules, loaders = _json_aliases(tree)
-        tainted_by_scope: dict[int, set[str]] = {}
+        taint_by_scope: dict[int, dict[str, set[str]]] = {}
         lines: list[int] = []
         for node, scope in walk(tree):
             if not isinstance(node, ast.Call) or not node.args:
@@ -379,14 +410,9 @@ def _subprocess_json_sites(roots: tuple[Path, ...]) -> dict[str, list[int]]:
             if not is_loads:
                 continue
             fn = scope[-1] if scope else tree
-            if id(fn) not in tainted_by_scope:
-                tainted: set[str] = set()
-                for _ in range(3):
-                    for assign in (n for n in ast.walk(fn) if isinstance(n, ast.Assign)):
-                        if _mentions_subprocess_output(assign.value, tainted):
-                            tainted |= {t.id for t in assign.targets if isinstance(t, ast.Name)}
-                tainted_by_scope[id(fn)] = tainted
-            if _mentions_subprocess_output(node.args[0], tainted_by_scope[id(fn)]):
+            if id(fn) not in taint_by_scope:
+                taint_by_scope[id(fn)] = local_taint(fn, _direct_subprocess_output)
+            if markers_in(node.args[0], taint_by_scope[id(fn)], _direct_subprocess_output):
                 lines.append(node.lineno)
         if lines:
             sites[rel] = lines
@@ -399,7 +425,7 @@ def find_subprocess_json_violations(*roots: Path, budget: Mapping[str, int] | No
         _subprocess_json_sites(roots),
         SUBPROCESS_JSON_BUDGET if budget is None else budget,
         "`json.loads` of subprocess output outside github.py/workflows.py; "
-        "parse via `antigravity_guard.github._run_gh_json` (fails closed on malformed JSON)",
+        "run the command through `antigravity_guard.github._run_gh_json`, which fails closed on malformed JSON",
     )
 
 
@@ -531,5 +557,5 @@ def find_private_helper_test_violations(
     return check_budget(
         private_helper_calls(tests_root, src_modules),
         baseline,
-        "direct private-helper call; test through the public seam instead",
+        "direct call to a private helper; test it through the public function that uses it",
     )
