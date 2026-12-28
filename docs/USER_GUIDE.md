@@ -43,7 +43,8 @@ Running `antigravity-guard lint-issue` before labeling an issue `ready-for-agent
 - **Works before you publish:** Run `antigravity-guard lint-issue --file draft.md --strict` on a local draft, fix what it reports, then run `gh issue create --body-file draft.md`.
 - **Ignores files you only cite:** List context files under a `### Reference-only paths` heading and `lint-issue` does not ask for their skill criteria. It also ignores double-quoted fixture values such as `"README.md"` and existing tests that the issue only runs with `` `pytest <path>` ``. A path that is mentioned anywhere else still counts as a deliverable. See the [README](../README.md#pre-ready-for-agent-issue-linting-lint-issue) for the exact rules.
 - **Detects human-only work:** Flags `ready-for-agent` issues that mention manual curation, private uploads, or paid approvals (suggesting `ready-for-human`, or `<!-- lint-issue: allow-hitl -->` if intentional).
-- **Keeps dependency graphs honest:** Cross-checks `## Blocked by` links in the issue text against GitHub's native `blocked_by` edges and catches dependency cycles.
+- **Keeps dependency graphs honest:** Cross-checks `## Blocked by` links in the issue text against GitHub's native `blocked_by` edges and catches dependency cycles. It warns when a blocker is already closed. Add `--sync-blockers` to create the missing native edges on GitHub first; without that flag `lint-issue` never writes to GitHub.
+- **Questions "0 callers" claims:** `infigraph file-deps` can miss CommonJS `require()` and `sys.path.insert` imports. In a repository that uses them, a "0 callers" note must also cite `infigraph search-code`.
 - **Checks completeness:** Verifies blast-radius notes, documentation criteria, and parity between `### Skill Review Criteria` and `## Acceptance Criteria`. With `--strict`, also fails closed if `## Acceptance Criteria` lacks `- [ ]` checklist items or if no required skills match and no `### Skill Review Criteria` section is present (catching unsliced specs before `ready-for-agent`).
 
 ### 4. Confidence That Closed Issues Are Truly Complete (`verify-issue`)
@@ -81,7 +82,7 @@ Antigravity Guard is designed to work out of the box with minimal setup, but it 
 | Tool / Service | Required For | Optional? | Notes |
 | :--- | :--- | :--- | :--- |
 | **`git`** | All local hooks, receipts, worktree pruning | Required | Needs `git` on `PATH`. |
-| **`gh` (GitHub CLI)** | `post`, `verify`, `lint-issue` (`--issue` / `--issues` / `--all-ready`) | Required for GitHub features | Must be authenticated (`gh auth status`) with repo + `blocked_by` API access. Local-only commands (`verify-skills`, `audit-skills`, `discover-skills`, `lint-issue --file`) work without `gh`. |
+| **`gh` (GitHub CLI)** | `post`, `verify`, `lint-issue` (`--issue` / `--issues` / `--all-ready`) | Required for GitHub features | Must be authenticated (`gh auth status`) with repo + `blocked_by` API access (write access to issues for `lint-issue --sync-blockers`). Local-only commands (`verify-skills`, `audit-skills`, `discover-skills`, `lint-issue --file`) work without `gh`. |
 | **`infigraph`** | Blast-radius analysis (`index`, `file-deps`, `impact`) referenced in `AGENTS.md` | **Optional** | `antigravity-guard` **never shells out to `infigraph`**. `.infigraph/` is simply the directory convention used to store `reviews/issue_<N>_audit.json` ledgers and opt repos into `lint-issue`. Without `infigraph`, you still write blast-radius notes in issues and `.infigraph/reviews/issue_<N>_audit.json` when closing issues (`Closes #N`). |
 
 ### 2. Local Antigravity State & Skill Roots

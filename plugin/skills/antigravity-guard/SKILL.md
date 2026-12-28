@@ -26,7 +26,7 @@ antigravity-guard discover-skills [--cwd PATH] [--link-missing] [--json]
 antigravity-guard audit-skills [--cwd PATH] [--limit 30] [--check-promotion] [--strict] [--json]
 antigravity-guard init-skills [--cwd PATH] [--force] [--auto]
 antigravity-guard verify-issue [--cwd PATH] [--issue N] [--mode commit|strict] [--commit-msg MSG] [--transcript-path PATH] [--no-verify-transcripts]
-antigravity-guard lint-issue [--cwd PATH] (--issue N | --issues SPEC | --all-ready | --file PATH) [--repo owner/repo] [--strict] [--json]
+antigravity-guard lint-issue [--cwd PATH] (--issue N | --issues SPEC | --all-ready | --file PATH) [--repo owner/repo] [--strict] [--sync-blockers] [--json]
 ```
 
 #### Substantive Review & Findings Validation Lifecycle
@@ -34,7 +34,7 @@ antigravity-guard lint-issue [--cwd PATH] (--issue N | --issues SPEC | --all-rea
 2. For staged multi-skill reviews, prefer the `pre-commit-review` Bundled Workflow (`run_workflow`, see Section 6); for ad-hoc single-skill reviews, delegate via `invoke_subagent` (Claude Code: the `Agent`/`Task` tool). Both record corroborated receipts without bloating parent context.
 3. Evaluate both `gate` and `advisory` rules in `.github/required-skills.json` plus any issue `### Skill Review Criteria`, validate findings, and remediate 100% of verified defects before committing.
 4. Before publishing a new issue in opted-in repos, write the body to a file and run `antigravity-guard lint-issue --file <draft.md> --strict`; run `gh issue create --body-file <draft.md>` once it passes. List files the issue cites but will not edit under `### Reference-only paths`, and write real targets in backticks: `lint-issue` requires skill criteria for every other path, except whole double-quoted literals and existing tests that are only run in an inline `` `pytest <path>` ``.
-5. Before marking an issue `ready-for-agent` in opted-in repos, verify blast radius with `infigraph` and run `antigravity-guard lint-issue --issue <N>` (or `--issues` / `--all-ready --strict` for batches; use `<!-- lint-issue: allow-hitl -->` only for intentional HITL overrides).
+5. Before marking an issue `ready-for-agent` in opted-in repos, verify blast radius with `infigraph` and run `antigravity-guard lint-issue --issue <N>` (or `--issues` / `--all-ready --strict` for batches; use `<!-- lint-issue: allow-hitl -->` only for intentional HITL overrides). Add `--sync-blockers` to create the native `blocked_by` edges that `## Blocked by` lists but GitHub lacks; it writes to GitHub, so use it only on issues you are asked to maintain. In CommonJS repos and repos with `sys.path.insert` scripts, back every "0 callers" claim with `infigraph search-code` as well as `file-deps`.
 6. **Mixed-Tool Provenance:** Commits carrying `Claude-Session-ID:` or `External-Session-ID:` are attested alongside `Antigravity-Session-ID:` during `post` and `verify`.
 
 ### 4. Prune, Validate & Sync Local Plugin

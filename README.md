@@ -145,7 +145,7 @@ antigravity-guard discover-skills [--cwd PATH] [--link-missing] [--json]
 antigravity-guard audit-skills [--cwd PATH] [--limit 30] [--check-promotion] [--strict] [--json]
 antigravity-guard init-skills [--cwd PATH] [--force] [--auto]
 antigravity-guard verify-issue [--cwd PATH] [--issue N] [--mode commit|strict] [--commit-msg MSG] [--transcript-path PATH] [--no-verify-transcripts]
-antigravity-guard lint-issue [--cwd PATH] (--issue N | --issues SPEC | --all-ready | --file PATH) [--repo owner/repo] [--strict] [--json]
+antigravity-guard lint-issue [--cwd PATH] (--issue N | --issues SPEC | --all-ready | --file PATH) [--repo owner/repo] [--strict] [--sync-blockers] [--json]
 antigravity-guard prune [--cwd /path/to/repo] [--quiet]
 antigravity-guard validate-plugin [--repo-root PATH] [--strict] [--skip-agy]
 antigravity-guard sync-plugin [--repo-root PATH] [--clean-legacy]
@@ -203,14 +203,17 @@ antigravity-guard lint-issue --file draft.md --strict   # before `gh issue creat
 antigravity-guard lint-issue --issue 23
 antigravity-guard lint-issue --issues 23..25 --strict --json
 antigravity-guard lint-issue --all-ready
+antigravity-guard lint-issue --issue 23 --sync-blockers   # writes missing blocked_by edges to GitHub first
 ```
 
 Lint a new issue as a local draft first: write the body to a file, run `lint-issue --file <draft.md> --strict` until it passes, then publish that file. `--file` needs no network and catches missing skill criteria before the issue is public. It cannot check labels or native `blocked_by` edges, so run `lint-issue --issue <N> --strict` once the issue exists.
 
 What `lint-issue` enforces beyond raw file-glob matching:
-- **`blocked_by` DAG consistency & cycle detection:** Cross-checks `## Blocked by` markdown links against GitHub native `blocked_by` edges, running a bounded BFS (`depth <= 10`) for single issues and a subgraph 3-color DFS in batch mode.
+- **`blocked_by` DAG consistency & cycle detection:** Cross-checks `## Blocked by` markdown links against GitHub native `blocked_by` edges, running a bounded BFS (`depth <= 10`) for single issues and a subgraph 3-color DFS in batch mode. Warns when a native blocker is already closed.
+- **Blocker sync (`--sync-blockers`, writes to GitHub):** Creates the missing native `blocked_by` edge for each issue under `## Blocked by`, then runs the check above. It acts only with this flag and only adds edges, so a second run changes nothing. The output lists each edge that it created. It skips and reports pull requests, references to other repositories, and references inside HTML comments. It creates nothing when it cannot read the existing edges. It needs `--issue`, `--issues`, or `--all-ready`, and a `gh` login that can edit issues.
 - **HITL-vs-`ready-for-agent` guard:** Warns (or fails with `--strict`) when a `ready-for-agent` issue contains human-only prerequisites (manual curation, private Google Drive uploads, live paid approvals) unless relabeled `ready-for-human` or explicitly annotated with `<!-- lint-issue: allow-hitl -->`.
-- **`### Skill Review Criteria` parity:** Ensures every skill listed under `### Skill Review Criteria` also appears as an actionable check in `## Acceptance Criteria`, alongside `infigraph` blast-radius and documentation criteria.
+- **`### Skill Review Criteria` parity:** Ensures every skill listed under `### Skill Review Criteria` also appears as an actionable check in `## Acceptance Criteria`, alongside `infigraph` blast-radius and documentation criteria. The words `gate`, `advisory`, `strict`, `required`, and `optional` are not skill names, even in backticks, unless `.github/required-skills.json` configures a skill with that name.
+- **"0 callers" claims:** Warns (or fails with `--strict`) when a blast-radius note claims 0 callers from `infigraph file-deps`, `find-refs`, or `impact` without citing `infigraph search-code`, in a repository where those commands can miss imports. That is a repository whose root `package.json` has no `"type": "module"` (CommonJS `require()`), or one with tracked Python files that call `sys.path.insert` or `sys.path.append`.
 - **Reference-only paths:** A path in the issue is a deliverable, and its required skills must be in the acceptance criteria, unless every mention of it is one of the three below. Undeclared intent always counts as a deliverable.
   1. It is listed under a `### Reference-only paths` heading (level 2 to 6). The section ends at the next heading, horizontal rule, or `- [ ]` item. Put files there that the issue cites as context and will not edit.
   2. It is the whole of a double-quoted literal, such as `"README.md"` in a test fixture. Write real targets in backticks.

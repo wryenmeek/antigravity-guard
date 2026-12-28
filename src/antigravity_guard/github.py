@@ -417,8 +417,8 @@ def fetch_blocked_by_via_gh(
     repo_slug: str | None,
     *,
     timeout: int = 15,
-) -> set[int] | None:
-    """Fetches native GitHub `blocked_by` issue numbers via `gh api`, returning None if unavailable."""
+) -> dict[int, str] | None:
+    """Maps native GitHub `blocked_by` issue numbers to their lowercase state, returning None if unavailable."""
     if not repo_slug:
         return None
     try:
@@ -431,7 +431,37 @@ def fetch_blocked_by_via_gh(
         return None
     if not isinstance(items, list):
         return None
-    return {int(item["number"]) for item in items if isinstance(item, dict) and "number" in item}
+    return {
+        int(item["number"]): str(item.get("state") or "").lower()
+        for item in items
+        if isinstance(item, dict) and "number" in item
+    }
+
+
+def add_blocked_by_via_gh(
+    issue_num: int,
+    blocker_num: int,
+    repo_root: Path,
+    repo_slug: str,
+    *,
+    timeout: int = 15,
+) -> None:
+    """Creates the native edge "#issue_num is blocked by #blocker_num" in `repo_slug`.
+
+    GitHub wants the blocker's database ID, so the blocker is read first. Raises `RuntimeError` without writing when it
+    is a pull request, was moved to another repository, or cannot be read.
+    """
+    blocker = run_gh_json(["gh", "api", f"repos/{repo_slug}/issues/{blocker_num}"], cwd=repo_root, timeout=timeout)
+    if not isinstance(blocker, dict) or not isinstance(blocker.get("id"), int):
+        raise RuntimeError(f"unexpected payload for #{blocker_num}")
+    if blocker.get("pull_request"):
+        raise RuntimeError(f"#{blocker_num} is a pull request, not an issue")
+    if not str(blocker.get("repository_url") or "").lower().endswith(f"/repos/{repo_slug.lower()}"):
+        raise RuntimeError(f"#{blocker_num} is not in {repo_slug}")
+    endpoint = f"repos/{repo_slug}/issues/{issue_num}/dependencies/blocked_by"
+    run_gh_json(
+        ["gh", "api", "--method", "POST", endpoint, "-F", f"issue_id={blocker['id']}"], cwd=repo_root, timeout=timeout
+    )
 
 
 def fetch_all_ready_issue_numbers(

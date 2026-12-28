@@ -388,6 +388,39 @@ class TestAntigravityTelemetryCli(unittest.TestCase):
         output = json.loads(mock_stdout.getvalue())
         self.assertEqual(output["decision"], "allow")
 
+    @patch("sys.stdout", new_callable=io.StringIO)
+    def test_lint_issue_sync_blockers_calls_the_write_api_only_with_the_flag(self, _mock_stdout):
+        """`lint-issue --sync-blockers` reaches the dependencies API for --issue and --issues (#116)."""
+        from antigravity_guard import cli as guard_cli
+        from antigravity_guard import github
+
+        def fake_run_gh(args, **_kwargs):
+            if args[:2] == ["issue", "view"]:
+                payload = {"title": "T", "body": "## Blocked by\n- #6\n", "labels": []}
+            elif args[-1].endswith("/issues/6"):
+                payload = {"id": 1006, "number": 6, "repository_url": "https://api.github.com/repos/o/r"}
+            else:
+                payload = [{"number": 6, "state": "open"}] if writes else []
+                if "POST" in args:
+                    writes.append(args)
+            return subprocess.CompletedProcess(args, 0, json.dumps(payload), "")
+
+        edge = "repos/o/r/issues/5/dependencies/blocked_by"
+        for selector in (["--issue", "5"], ["--issues", "5"]):
+            for flag, expected in (([], []), (["--sync-blockers"], [edge])):
+                writes: list[list[str]] = []
+                argv = ["antigravity-guard", "lint-issue", "--cwd", tempfile.gettempdir(), "--repo", "o/r"]
+                with (
+                    self.subTest(selector=selector, flag=flag),
+                    patch("sys.argv", [*argv, *selector, *flag]),
+                    patch("sys.stderr", new_callable=io.StringIO),
+                    patch.object(github, "run_gh", side_effect=fake_run_gh),
+                    self.assertRaises(SystemExit) as ctx,
+                ):
+                    guard_cli.main()
+                self.assertEqual([args[3] for args in writes], expected)
+                self.assertEqual(ctx.exception.code, 0 if flag else 1)
+
 
 if __name__ == "__main__":
     unittest.main()

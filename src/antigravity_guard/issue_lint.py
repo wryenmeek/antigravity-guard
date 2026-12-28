@@ -9,7 +9,9 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
 
+from antigravity_guard import _git
 from antigravity_guard.github import (
+    add_blocked_by_via_gh,
     fetch_all_ready_issue_numbers,
     fetch_blocked_by_via_gh,
     fetch_issue_via_gh,
@@ -17,6 +19,7 @@ from antigravity_guard.github import (
 )
 from antigravity_guard.skill_receipts import (
     _pattern_matches,
+    _read_required_skills_config,
     _resolve_repo_root,
     validate_required_skills_config,
 )
@@ -52,6 +55,9 @@ _BLOCKED_BY_SECTION_RE = re.compile(
     re.DOTALL,
 )
 _ISSUE_REF_RE = re.compile(r"(?:#|/issues/)(\d+)\b")
+_HTML_COMMENT_RE = re.compile(r"<!--.*?(?:-->|\Z)", re.DOTALL)
+# `#12`, `owner/repo#12` or `.../owner/repo/issues/12`; group 1 is the repository when the reference names one.
+_QUALIFIED_ISSUE_REF_RE = re.compile(r"(?:(?<![\w.-])([\w.-]{1,39}/[\w.-]{1,100})(?:#|/issues/)|(?<![\w./&-])#)(\d+)\b")
 _SKILL_CRITERIA_SEC_RE = re.compile(
     r"(?im)^#{2,3}\s+skill\s+review\s+criteria\b(.*?)(?=^#{1,3}\s+|\Z)",
     re.DOTALL,
@@ -62,6 +68,11 @@ _AC_SEC_RE = re.compile(
 )
 _AC_CHECKLIST_RE = re.compile(r"(?m)^\s*-\s+\[\s*\]")
 _SKILL_TOKEN_RE = re.compile(r"`([a-zA-Z0-9][a-zA-Z0-9_-]{1,63})`")
+# Words that describe a rule in `### Skill Review Criteria`; they are skills only when a rule configures them.
+_GOVERNANCE_TERMS = frozenset({"gate", "advisory", "strict", "required", "optional"})
+_ZERO_CALLERS_RE = re.compile(r"(?<![\w.])(?:0|zero|no)[`*]*\s+(?:\w+\s+){0,2}callers?\b", re.IGNORECASE)
+_IMPORT_GRAPH_TOOL_RE = re.compile(r"\b(?:file[-_]deps|find[-_]refs|impact)\b", re.IGNORECASE)
+_SEARCH_CODE_RE = re.compile(r"\bsearch[-_]code\b", re.IGNORECASE)
 _HITL_INDICATOR_RE = re.compile(
     r"\b(?:manual\s+(?:human\s+)?curation|human\s+(?:curation|approval|upload|testing\s+only)"
     r"|private\s+google\s+drive|live\s+paid[- ]tier\s+approval|requires\s+human)\b",
@@ -167,21 +178,32 @@ def _extract_markdown_blocked_by(body: str) -> set[int]:
     return {int(n) for n in _ISSUE_REF_RE.findall(match.group(0))}
 
 
-def _extract_skill_review_criteria(body: str) -> list[str]:
-    """Extracts skill names listed under `### Skill Review Criteria`."""
+def _configured_skills(repo_root: Path) -> frozenset[str]:
+    """Normalized names of every skill that `.github/required-skills.json` configures."""
+    rules, _ = _read_required_skills_config(repo_root) or ([], [])
+    names = (rule.get("required_skills") for rule in rules)
+    return frozenset(_normalize_skill(str(s)) for skills in names if isinstance(skills, list) for s in skills)
+
+
+def _extract_skill_review_criteria(body: str, configured: frozenset[str] = frozenset()) -> list[str]:
+    """Extracts skill names listed under `### Skill Review Criteria`.
+
+    Skips governance words such as `gate` unless they are in `configured`. Any other token still counts as a skill, so
+    a skill that is not installed on this machine keeps its acceptance criterion.
+    """
     match = _SKILL_CRITERIA_SEC_RE.search(body)
     if not match:
         return []
     skills: list[str] = []
+    ignored = _GOVERNANCE_TERMS - configured
     for tok in _SKILL_TOKEN_RE.findall(match.group(1)):
-        if tok not in skills:
+        if tok not in skills and _normalize_skill(tok) not in ignored:
             skills.append(tok)
     return skills
 
 
-def _check_skill_ac_parity(body: str) -> list[str]:
-    """Ensures every skill in `### Skill Review Criteria` appears in `## Acceptance criteria`."""
-    listed = _extract_skill_review_criteria(body)
+def _check_skill_ac_parity(body: str, listed: list[str]) -> list[str]:
+    """Ensures every skill `listed` in `### Skill Review Criteria` appears in `## Acceptance criteria`."""
     if not listed:
         return []
     ac_match = _AC_SEC_RE.search(body)
@@ -208,7 +230,35 @@ def _check_hitl_mismatch(body: str, labels: list[str], *, strict: bool) -> tuple
     return ([msg], []) if strict else ([], [msg])
 
 
-def _check_strict_structure(body: str, matched_skills: list[str]) -> list[str]:
+def _hidden_import_style(repo_root: Path) -> str | None:
+    """Names the import style, if the repository has one, whose callers an import graph does not resolve."""
+    package = repo_root / "package.json"
+    if package.is_file():
+        try:
+            data = json.loads(package.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            data = None  # Node treats a package without a readable `"type": "module"` as CommonJS.
+        if not isinstance(data, dict) or data.get("type") != "module":
+            return "CommonJS `require()`"
+    res = _git.run_git(repo_root, "grep", "-qE", r"sys\.path\.(insert|append)", "--", "*.py")
+    return "`sys.path`-based Python" if res is not None and res.returncode == 0 else None
+
+
+def _check_zero_caller_claim(body: str, repo_root: Path, *, strict: bool) -> tuple[list[str], list[str]]:
+    """Flags a "0 callers" claim that cites only import-graph commands where they miss some imports."""
+    if not (_ZERO_CALLERS_RE.search(body) and _IMPORT_GRAPH_TOOL_RE.search(body)) or _SEARCH_CODE_RE.search(body):
+        return [], []
+    style = _hidden_import_style(repo_root)
+    if style is None:
+        return [], []
+    msg = (
+        f"Blast-radius note claims 0 callers, but `infigraph file-deps`, `find-refs`, and `impact` can miss {style} "
+        "imports in this repository. Run `infigraph search-code` as well and cite it."
+    )
+    return ([msg], []) if strict else ([], [msg])
+
+
+def _check_strict_structure(body: str, matched_skills: list[str], listed_skills: list[str]) -> list[str]:
     """Fails closed under `--strict` when AC checklist items or skill matches are missing."""
     errors: list[str] = []
     ac_match = _AC_SEC_RE.search(body)
@@ -219,7 +269,7 @@ def _check_strict_structure(body: str, matched_skills: list[str]) -> list[str]:
     elif not _AC_CHECKLIST_RE.search(ac_match.group(1)):
         errors.append("Strict mode requires at least one `- [ ]` checklist item inside `## Acceptance Criteria`.")
 
-    if not matched_skills and not _extract_skill_review_criteria(body):
+    if not matched_skills and not listed_skills:
         errors.append(
             "Strict mode requires at least one matched required skill (via concrete repo file paths) or an explicit "
             "`### Skill Review Criteria` section; keep unsliced specs in `ready-for-human` until sliced via `/to-issues`."
@@ -245,7 +295,7 @@ def _detect_single_cycle(start_num: int, direct_blockers: set[int], repo_root: P
         if curr in visited or depth >= 10:
             continue
         visited.add(curr)
-        upstream = fetch_blocked_by_via_gh(curr, repo_root, repo_slug) or set()
+        upstream = fetch_blocked_by_via_gh(curr, repo_root, repo_slug) or {}
         for nxt in upstream:
             queue.append((nxt, depth + 1))
     return False
@@ -297,6 +347,63 @@ def _check_blocked_by_consistency(
     return errors
 
 
+def _same_repo_blockers(body: str, repo_slug: str) -> set[int]:
+    """Issue numbers under `## Blocked by` that certainly name an issue in `repo_slug`.
+
+    Leaves out references in HTML comments, and any number that is also used with another repository's name.
+    """
+    match = _BLOCKED_BY_SECTION_RE.search(body)
+    refs = _QUALIFIED_ISSUE_REF_RE.findall(_HTML_COMMENT_RE.sub("", match.group(0))) if match else []
+    foreign = {num for slug, num in refs if slug and slug.lower() != repo_slug.lower()}
+    return {int(num) for _, num in refs if num not in foreign}
+
+
+def _sync_blockers(
+    issue_num: int, body: str, native: dict[int, str] | None, repo_root: Path, repo_slug: str | None
+) -> tuple[dict[int, str] | None, list[int], list[str]]:
+    """Creates the missing native edge for each `## Blocked by` reference, returning `(native, created, errors)`.
+
+    Writes nothing when the existing edges are unknown, and skips references that may point at another repository.
+    """
+    listed = _extract_markdown_blocked_by(body)
+    if not listed:
+        return native, [], []
+    if native is None or not repo_slug:
+        return native, [], ["`--sync-blockers` created nothing: could not read the existing blocked_by edges."]
+    missing = listed - native.keys()
+    linkable = _same_repo_blockers(body, repo_slug) - {issue_num}
+    errors = [
+        f"`--sync-blockers` skipped #{num}: not a reference to another issue in {repo_slug}."
+        for num in sorted(missing - linkable)
+    ]
+    created: list[int] = []
+    for num in sorted(missing & linkable):
+        try:
+            add_blocked_by_via_gh(issue_num, num, repo_root, repo_slug)
+        except RuntimeError as exc:
+            errors.append(f"`--sync-blockers` could not create the blocked_by edge to #{num}: {exc}")
+        else:
+            created.append(num)
+    if created:
+        native = fetch_blocked_by_via_gh(issue_num, repo_root, repo_slug) or {**native, **dict.fromkeys(created, "")}
+    return native, created, errors
+
+
+def _format_issue_refs(nums: list[int]) -> str:
+    return ", ".join(f"#{n}" for n in nums)
+
+
+def _blocker_notes(created: list[int], native: dict[int, str] | None) -> list[str]:
+    """Report lines for the edges that were created and for blockers that are already closed."""
+    notes = [f"Created native blocked_by edge(s): {_format_issue_refs(created)}."] if created else []
+    closed = sorted(num for num, state in (native or {}).items() if state == "closed")
+    if closed:
+        notes.append(
+            f"Warning: blocker(s) already closed: {_format_issue_refs(closed)}. Check that `## Blocked by` is current."
+        )
+    return notes
+
+
 def lint_issue_body(
     body: str,
     repo_root: Path,
@@ -320,25 +427,25 @@ def lint_issue_body(
     if missing_skills:
         errors.append(f"Missing acceptance criteria for matching required skill(s): {', '.join(missing_skills)}.")
 
-    errors.extend(_check_skill_ac_parity(body))
+    listed_skills = _extract_skill_review_criteria(body, _configured_skills(repo_root))
+    errors.extend(_check_skill_ac_parity(body, listed_skills))
     if not _DOC_CRITERION_RE.search(body):
         errors.append(
             "Missing documentation acceptance criterion (e.g. `CODING_STANDARDS.md`, `GLOSSARY.md`, `docs/`, `README.md`, or `N/A — no doc changes`)."
         )
 
     hitl_errs, hitl_warns = _check_hitl_mismatch(body, labels or [], strict=strict)
-    errors.extend(hitl_errs)
+    caller_errs, caller_warns = _check_zero_caller_claim(body, repo_root, strict=strict)
+    errors.extend(hitl_errs + caller_errs)
 
     lower_labels = {lbl.strip().lower() for lbl in (labels or [])}
     if strict and not ("ready-for-human" in lower_labels and "ready-for-agent" not in lower_labels):
-        errors.extend(_check_strict_structure(body, matched_skills))
+        errors.extend(_check_strict_structure(body, matched_skills, listed_skills))
 
     if errors:
         return False, "Pre-ready-for-agent lint failed:\n" + "\n".join(f"  - {e}" for e in errors)
     msg = f"Issue satisfies Pre-ready-for-agent governance gate (matched skills: {matched_skills or ['none']})."
-    if hitl_warns:
-        msg += "\n" + "\n".join(f"Warning: {w}" for w in hitl_warns)
-    return True, msg
+    return True, "\n".join([msg, *(f"Warning: {w}" for w in hitl_warns + caller_warns)])
 
 
 def _lint_single_remote_issue(
@@ -349,6 +456,7 @@ def _lint_single_remote_issue(
     *,
     strict: bool,
     check_single_cycle: bool,
+    sync_blockers: bool,
 ) -> dict[str, Any]:
     """Fetches and lints one remote GitHub issue, returning a structured result dict."""
     try:
@@ -360,10 +468,13 @@ def _lint_single_remote_issue(
     labels = [str(lbl.get("name", "")) for lbl in data.get("labels", []) if isinstance(lbl, dict)]
     ok, msg = lint_issue_body(body, repo_root, labels=labels, strict=strict)
     native_blockers = fetch_blocked_by_via_gh(issue_num, repo_root, repo_slug)
-    dag_errors = _check_blocked_by_consistency(
+    created, sync_errors = [], []
+    if sync_blockers:
+        native_blockers, created, sync_errors = _sync_blockers(issue_num, body, native_blockers, repo_root, repo_slug)
+    dag_errors = sync_errors + _check_blocked_by_consistency(
         issue_num,
         body,
-        native_blockers,
+        None if native_blockers is None else set(native_blockers),
         repo_root,
         repo_slug,
         check_single_cycle=check_single_cycle,
@@ -372,7 +483,8 @@ def _lint_single_remote_issue(
         ok = False
         prefix = "Pre-ready-for-agent lint failed:\n" if not msg.startswith("Pre-ready-for-agent") else msg + "\n"
         msg = prefix + "\n".join(f"  - {e}" for e in dag_errors)
-    return {"issue": issue_num, "passed": ok, "message": msg, "blockers": native_blockers or set()}
+    msg = "\n".join([msg, *_blocker_notes(created, native_blockers)])
+    return {"issue": issue_num, "passed": ok, "message": msg, "blockers": set(native_blockers or ())}
 
 
 def parse_issue_spec(spec: str) -> list[int]:
@@ -398,11 +510,11 @@ def parse_issue_spec(spec: str) -> list[int]:
     return sorted(nums)
 
 
-def _resolve_repo_slug(repo: str | None) -> str | None:
+def _resolve_repo_slug(repo: str | None, repo_root: Path) -> str | None:
     if repo:
         return repo
     try:
-        owner, name = get_repo_owner_and_name()
+        owner, name = get_repo_owner_and_name(cwd=str(repo_root))
         return f"{owner}/{name}" if owner and name else None
     except Exception:
         return None
@@ -415,10 +527,16 @@ def lint_issues_batch(
     all_ready: bool = False,
     repo: str | None = None,
     strict: bool = False,
+    sync_blockers: bool = False,
 ) -> tuple[bool, dict[str, Any]]:
-    """Lints a batch of GitHub issues concurrently using `ThreadPoolExecutor(max_workers=5)`."""
+    """Lints a batch of GitHub issues concurrently using `ThreadPoolExecutor(max_workers=5)`.
+
+    `sync_blockers` first creates missing native `blocked_by` edges on GitHub (see `_sync_blockers`).
+    """
     repo_root = _resolve_repo_root(cwd)
-    repo_slug = _resolve_repo_slug(repo)
+    repo_slug = _resolve_repo_slug(repo, repo_root)
+    if sync_blockers:
+        repo = repo_slug  # read issues from the repository that the edges are written to
     targets = fetch_all_ready_issue_numbers(repo_root, repo) if all_ready else sorted(set(issue_nums or []))
     if not targets:
         return True, {"passed": True, "results": [], "cycle_errors": []}
@@ -433,6 +551,7 @@ def lint_issues_batch(
                 repo_slug,
                 strict=strict,
                 check_single_cycle=False,
+                sync_blockers=sync_blockers,
             )
             for num in targets
         ]
@@ -451,10 +570,16 @@ def lint_issue(
     file_path: str | Path | None = None,
     repo: str | None = None,
     strict: bool = False,
+    sync_blockers: bool = False,
 ) -> tuple[bool, str]:
-    """Lints a GitHub issue (`--issue`) or local markdown file (`--file`) against governance rules."""
+    """Lints a GitHub issue (`--issue`) or local markdown file (`--file`) against governance rules.
+
+    `sync_blockers` first creates missing native `blocked_by` edges on GitHub (see `_sync_blockers`).
+    """
     repo_root = _resolve_repo_root(cwd)
     if file_path is not None:
+        if sync_blockers:
+            return False, "`--sync-blockers` needs a published issue; use it with --issue, --issues, or --all-ready."
         target = Path(file_path)
         if not target.is_file():
             return False, f"Issue markdown file not found: {target}"
@@ -462,12 +587,14 @@ def lint_issue(
 
     if issue_num is None:
         return False, "Specify either --issue <N>, --issues <SPEC>, --all-ready, or --file <PATH>."
+    repo_slug = _resolve_repo_slug(repo, repo_root)
     res = _lint_single_remote_issue(
         issue_num,
         repo_root,
-        repo,
-        _resolve_repo_slug(repo),
+        repo_slug if sync_blockers else repo,  # read the issue from the repository that the edges are written to
+        repo_slug,
         strict=strict,
         check_single_cycle=True,
+        sync_blockers=sync_blockers,
     )
     return bool(res["passed"]), str(res["message"])

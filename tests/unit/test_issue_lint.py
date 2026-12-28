@@ -548,3 +548,253 @@ def test_strict_file_lint_rejects_draft_that_only_cites_reference_paths(tmp_path
     ok, msg = issue_lint.lint_issue(tmp_path, file_path=draft, strict=True)
     assert not ok
     assert "Strict mode requires at least one matched required skill" in msg
+
+
+@pytest.mark.parametrize("word", ["gate", "advisory", "strict", "required", "optional", "Gate"])
+def test_governance_words_in_skill_criteria_are_not_skills(tmp_path: Path, word: str) -> None:
+    """Backticked enforcement words need no acceptance criterion, and alone they do not satisfy `--strict` (#116)."""
+    _write_required_skills(tmp_path)
+    body = f"### Skill Review Criteria\n- `tdd` (`{word}` on source)\n- [ ] x\n## Blast Radius\ninfigraph\n"
+    criteria = "## Acceptance Criteria\n- [ ] `tdd` done.\n- [ ] Documentation: N/A — no doc changes.\n"
+    ok, msg = issue_lint.lint_issue_body(body + criteria, tmp_path, strict=True)
+    assert ok, msg
+
+    ok_alone, msg_alone = issue_lint.lint_issue_body((body + criteria).replace("`tdd`", "tests"), tmp_path, strict=True)
+    assert not ok_alone
+    assert "Strict mode requires at least one matched required skill" in msg_alone
+
+
+def test_unknown_or_configured_skill_tokens_still_need_a_criterion(tmp_path: Path) -> None:
+    """Only governance words are dropped, and not when a rule configures a skill with that name (#116)."""
+    _write_required_skills(tmp_path)
+    body = "### Skill Review Criteria\n- `not-installed-here`, `gate`\n" + _FOOTER
+    _, msg = issue_lint.lint_issue_body(body, tmp_path)
+    assert "missing from `## Acceptance Criteria`: not-installed-here." in msg
+
+    rule = {"pattern": "src/**", "required_skills": ["gate"], "enforcement": "gate"}
+    (tmp_path / ".github" / "required-skills.json").write_text(json.dumps({"rules": [rule]}), encoding="utf-8")
+    _, msg_configured = issue_lint.lint_issue_body(body, tmp_path)
+    assert "missing from `## Acceptance Criteria`: not-installed-here, gate." in msg_configured
+
+
+def _write_import_style(repo: Path, style: str) -> None:
+    _write_required_skills(repo)
+    if style == "sys-path":
+        (repo / "run.py").write_text("import sys\nsys.path.insert(0, 'lib')\nimport build as b\n", encoding="utf-8")
+        for args in (["init", "-q"], ["add", "run.py"]):
+            subprocess.run(["git", "-C", str(repo), *args], check=True, capture_output=True, env=_clean_git_env())
+    elif style != "none":
+        (repo / "package.json").write_text(style, encoding="utf-8")
+
+
+@pytest.mark.parametrize("style", ["{}", '{"type": "commonjs"}', "{broken", "sys-path"])
+@pytest.mark.parametrize(
+    "claim",
+    [
+        "`infigraph file-deps` reports `0 callers`.",
+        "infigraph impact: zero direct callers.",
+        "**0** callers per `find-refs`.",
+        "No callers (file_deps).",
+    ],
+)
+def test_zero_caller_claim_needs_search_code_where_imports_are_hidden(tmp_path: Path, style: str, claim: str) -> None:
+    """Import-graph commands miss `require()` and `sys.path` imports, so "0 callers" needs `search-code` (#116)."""
+    _write_import_style(tmp_path, style)
+    ok, msg = issue_lint.lint_issue_body(claim + _FOOTER, tmp_path)
+    assert ok
+    assert "Warning: Blast-radius note claims 0 callers" in msg
+
+    ok_strict, msg_strict = issue_lint.lint_issue_body(claim + _FOOTER, tmp_path, strict=True)
+    assert not ok_strict
+    assert "  - Blast-radius note claims 0 callers" in msg_strict
+
+    _, msg_cited = issue_lint.lint_issue_body(claim + " `infigraph search-code` agrees." + _FOOTER, tmp_path)
+    assert "0 callers" not in msg_cited
+
+
+@pytest.mark.parametrize(
+    ("style", "note"),
+    [
+        ('{"type": "module"}', "`infigraph file-deps`: 0 callers."),
+        ("none", "`infigraph file-deps`: 0 callers."),
+        ("{}", "`infigraph file-deps`: 10 callers."),
+        ("{}", "`infigraph file-deps`: 3 callers."),
+    ],
+)
+def test_caller_notes_without_a_hidden_import_risk_are_accepted(tmp_path: Path, style: str, note: str) -> None:
+    _write_import_style(tmp_path, style)
+    ok, msg = issue_lint.lint_issue_body(note + _FOOTER, tmp_path)
+    assert ok
+    assert "Warning" not in msg
+
+
+class _FakeGitHub:
+    """In-memory issues and blocked_by edges behind `github.subprocess.run`; never calls the network."""
+
+    def __init__(self, bodies: dict[int, str], edges: dict[int, list[int]] | None = None) -> None:
+        self.bodies = bodies
+        self.edges = edges or {}
+        self.closed: set[int] = set()
+        self.pull_requests: set[int] = set()
+        self.moved: set[int] = set()
+        self.edges_readable = True
+        self.writes: list[tuple[int, int]] = []
+        self.commands: list[list[str]] = []
+
+    def issue(self, num: int) -> dict[str, object]:
+        repo = "o/elsewhere" if num in self.moved else "O/R"
+        found: dict[str, object] = {
+            "id": num + 1000,
+            "number": num,
+            "state": "closed" if num in self.closed else "open",
+            "repository_url": f"https://api.github.com/repos/{repo}",
+        }
+        if num in self.pull_requests:
+            found["pull_request"] = {"url": "x"}
+        return found
+
+    def run(self, cmd: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
+        assert cmd[0] == "gh"
+        self.commands.append(cmd)
+        payload = self._view(cmd) if cmd[1:3] == ["issue", "view"] else self._api(cmd)
+        return subprocess.CompletedProcess(cmd, 1 if payload is None else 0, json.dumps(payload), "HTTP 404")
+
+    def _view(self, cmd: list[str]) -> object:
+        return {"title": "T", "body": self.bodies[int(cmd[3])] + _FOOTER, "labels": []}
+
+    def _api(self, cmd: list[str]) -> object:
+        endpoint = next(arg for arg in cmd if arg.startswith("repos/")).split("?")[0].split("/")
+        assert endpoint[1:3] == ["o", "r"]
+        num = int(endpoint[4])
+        if "POST" in cmd:
+            blocker = int(cmd[-1].removeprefix("issue_id=")) - 1000
+            self.writes.append((num, blocker))
+            self.edges.setdefault(num, []).append(blocker)
+            return self.issue(num)
+        if endpoint[-1] == "blocked_by":
+            return [self.issue(n) for n in self.edges.get(num, [])] if self.edges_readable else None
+        return self.issue(num) if num < 900 else None
+
+
+def _lint_with(fake: _FakeGitHub, repo: Path, num: int = 5, *, sync: bool = True) -> tuple[bool, str]:
+    _write_required_skills(repo)
+    with (
+        patch.object(github, "run_gh", side_effect=lambda args, **kw: fake.run(["gh", *args], **kw)),
+        patch.object(issue_lint, "get_repo_owner_and_name", return_value=("o", "r")),
+    ):
+        return issue_lint.lint_issue(repo, issue_num=num, sync_blockers=sync)
+
+
+def test_sync_blockers_creates_only_missing_edges_and_is_idempotent(tmp_path: Path) -> None:
+    """Missing `## Blocked by` edges are created with the database ID before validation, once (#116)."""
+    body = "Mentions #77.\n## Blocked by\n- #6\n- o/r#7\n- https://github.com/O/r/issues/8\n"
+    fake = _FakeGitHub({5: body}, {5: [6]})
+    ok, msg = _lint_with(fake, tmp_path)
+    assert ok, msg
+    assert fake.writes == [(5, 7), (5, 8)]
+    assert "Created native blocked_by edge(s): #7, #8." in msg
+
+    ok_again, msg_again = _lint_with(fake, tmp_path)
+    assert ok_again
+    assert len(fake.writes) == 2
+    assert "Created" not in msg_again
+
+
+def test_lint_never_writes_without_the_flag(tmp_path: Path) -> None:
+    fake = _FakeGitHub({5: "## Blocked by\n- #6\n"})
+    ok, msg = _lint_with(fake, tmp_path, sync=False)
+    assert not ok
+    assert "missing from GitHub blocked_by edges" in msg
+    assert fake.writes == []
+    assert not any("POST" in cmd for cmd in fake.commands)
+
+
+@pytest.mark.parametrize(
+    "ref",
+    [
+        "#5",
+        "other/repo#9",
+        "https://github.com/other/repo/issues/9",
+        "[#9](https://github.com/other/repo/issues/9)",
+        "<!-- for example #9 -->",
+        "<!-- never closed #9",
+        "repo#9",
+    ],
+)
+def test_sync_blockers_skips_references_outside_this_repository(tmp_path: Path, ref: str) -> None:
+    """A reference that may not name another issue here is reported, never linked (#116)."""
+    fake = _FakeGitHub({5: f"## Blocked by\n- {ref}\n"})
+    ok, msg = _lint_with(fake, tmp_path)
+    assert not ok
+    assert fake.writes == []
+    assert "`--sync-blockers` skipped #" in msg
+
+
+@pytest.mark.parametrize(
+    ("kind", "blocker", "reason"),
+    [
+        ("pull_requests", 9, "#9 is a pull request"),
+        ("moved", 9, "#9 is not in o/r"),
+        ("", 901, "HTTP 404"),
+    ],
+)
+def test_sync_blockers_reports_blockers_it_cannot_link(tmp_path: Path, kind: str, blocker: int, reason: str) -> None:
+    """One bad reference fails the lint and does not stop the other edges (#116)."""
+    fake = _FakeGitHub({5: f"## Blocked by\n- #{blocker}\n- #6\n"})
+    if kind:
+        getattr(fake, kind).add(blocker)
+    ok, msg = _lint_with(fake, tmp_path)
+    assert not ok
+    assert fake.writes == [(5, 6)]
+    assert reason in msg
+    assert "Created native blocked_by edge(s): #6." in msg
+
+
+def test_sync_blockers_writes_nothing_when_existing_edges_are_unreadable(tmp_path: Path) -> None:
+    fake = _FakeGitHub({5: "## Blocked by\n- #6\n"})
+    fake.edges_readable = False
+    ok, msg = _lint_with(fake, tmp_path)
+    assert not ok
+    assert "could not read the existing blocked_by edges" in msg
+    assert fake.writes == []
+
+
+def test_sync_blockers_accepts_an_issue_without_blockers(tmp_path: Path) -> None:
+    fake = _FakeGitHub({5: "## Blocked by\nNone\n"})
+    ok, msg = _lint_with(fake, tmp_path)
+    assert ok, msg
+    assert fake.writes == []
+
+
+def test_sync_blockers_rejects_a_local_file(tmp_path: Path) -> None:
+    draft = tmp_path / "draft.md"
+    draft.write_text("## Blocked by\n- #6\n", encoding="utf-8")
+    ok, msg = issue_lint.lint_issue(tmp_path, file_path=draft, sync_blockers=True)
+    assert not ok
+    assert "`--sync-blockers` needs a published issue" in msg
+
+
+def test_closed_blocker_is_a_warning(tmp_path: Path) -> None:
+    """A closed native blocker does not fail the lint, but it is reported (#116)."""
+    fake = _FakeGitHub({5: "## Blocked by\n- #6\n- #7\n"}, {5: [6, 7]})
+    fake.closed = {6}
+    ok, msg = _lint_with(fake, tmp_path, sync=False)
+    assert ok, msg
+    assert "Warning: blocker(s) already closed: #6." in msg
+
+
+def test_repository_is_resolved_from_cwd_option(tmp_path: Path) -> None:
+    """Edges are read from and written to the repository in `--cwd`, not the process directory (#116)."""
+    fake = _FakeGitHub({5: "## Blocked by\n- #6\n"})
+    _write_required_skills(tmp_path)
+    with (
+        patch.object(github, "run_gh", side_effect=lambda args, **kw: fake.run(["gh", *args], **kw)),
+        patch.object(issue_lint, "get_repo_owner_and_name", return_value=("o", "r")) as resolve,
+    ):
+        issue_lint.lint_issue(tmp_path, issue_num=5, sync_blockers=True)
+        assert resolve.call_args.kwargs["cwd"] == str(tmp_path.resolve())
+        with patch.object(issue_lint, "fetch_all_ready_issue_numbers", return_value=[5]) as list_ready:
+            issue_lint.lint_issues_batch(tmp_path, all_ready=True, sync_blockers=True)
+    assert list_ready.call_args.args[1] == "o/r"
+    view = next(cmd for cmd in fake.commands if cmd[1:3] == ["issue", "view"])
+    assert view[-2:] == ["-R", "o/r"]
