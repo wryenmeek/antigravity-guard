@@ -3,7 +3,7 @@
 ## 1. Deterministic Commit Receipts & `--no-verify` Prohibition
 
 - Every git commit executed by an Antigravity agent or subagent must include `Antigravity-Session-ID: <session-conversation-uuid>` plus any fresh `validated-by:` footers recorded by `PostToolUse`.
-- `PreToolUse` denies `git commit --no-verify` (`-n`), validates `-F` commit-message files strictly inside `repo_root`, and auto-injects commit receipts.
+- `PreToolUse` denies `git commit --no-verify` (`-n`, also in a cluster such as `-nm`) and `core.hooksPath` overrides on a commit, validates `-F` commit-message files strictly inside `repo_root`, and auto-injects commit receipts.
 
 ## 2. Skill Receipts & Issue Audit Gate (3-Rule Activation)
 
@@ -12,7 +12,7 @@
 - **Substantive Review & Remediation Invariant:** Skill receipts must represent genuine reviews against the diff, explicit findings validation, and 100% remediation of validated defects prior to commit—never superficial timestamp-touching reads. Execute and stage formatters, static exports, and code edits *before* the final review pass.
 - **Advisory & Issue Skill Review Policy:** Files matched by `"enforcement": "advisory"` in `.github/required-skills.json` and architectural skills specified in an issue's `### Skill Review Criteria` are mandatory review obligations; evaluate changes against them and cite validation in commit receipts and audit logs.
 - **Token-Efficient Subagent Delegation:** Prefer `invoke_subagent` (Claude Code: the `Agent`/`Task` tool) for multi-skill reviews so `PostToolUse` captures receipts natively without bloating the parent orchestrator's context window, returning a compact digest of acceptance criteria and actionable findings.
-- Issue closure (`Closes|Fixes|Resolves #<N>` and the `close[sd]`/`fix(e[sd])`/`resolve[sd]` forms, in a commit message or the PR body), `gh pr merge`, and `Stop` (scoped to current-branch session commits) require `.infigraph/reviews/issue_<N>_audit.json` in `VERIFIED_COMPLETE` phase with parent-corroborated `subagent_conversation_id` (Antigravity UUIDv4) or harness-tagged `review_evidence` (e.g. 17-hex Claude agent ID), 100% adjudicated & remediated findings, and 100% `IMPLEMENTED` acceptance criteria (each naming an existing `artifact`) with matching SHA-256 hashes and AST symbols.
+- Issue closure (`Closes|Fixes|Resolves #<N>` and the `close[sd]`/`fix(e[sd])`/`resolve[sd]` forms, with an optional colon, `owner/repo#<N>` or an issue URL, in a commit message or the PR body), `gh pr merge`, and `Stop` (scoped to current-branch session commits) require `.infigraph/reviews/issue_<N>_audit.json` in `VERIFIED_COMPLETE` phase with parent-corroborated `subagent_conversation_id` (Antigravity UUIDv4) or harness-tagged `review_evidence` (e.g. 17-hex Claude agent ID), 100% adjudicated & remediated findings, and 100% `IMPLEMENTED` acceptance criteria (each naming an existing `artifact`) with matching SHA-256 hashes and AST symbols.
 
 ## 3. Worktree Merge Discipline & Protected Branch Push Prohibition
 

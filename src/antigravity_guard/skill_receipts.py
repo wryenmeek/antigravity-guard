@@ -49,6 +49,8 @@ SESSION_TRAILER_LABELS: tuple[str, ...] = get_args(SessionTrailerLabel)
 SESSION_TRAILER_ALTERNATION = "|".join(SESSION_TRAILER_LABELS)
 SESSION_ID_SAFE_RE = re.compile(r"[A-Za-z0-9._-]{4,128}")
 _UUID4_RE = re.compile(r"\b[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\b", re.IGNORECASE)
+# Keys of a tool-call entry that hold what the tool returned. Every other key, such as `args`, is written by the agent.
+_TOOL_OUTPUT_KEYS = ("result", "output", "content")
 _WORKFLOW_AGENT_DONE_RE = re.compile(
     r"-\s+\[agent:[^\]]+\][^\n]*?\bdone(?:,\s*turn\s+\d+)?\s+\(([0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12})\)",
     re.IGNORECASE,
@@ -419,15 +421,21 @@ def _parse_row_epoch(row: dict[str, Any]) -> float | None:
     return None
 
 
+def _tool_output_ids(call: dict[str, Any]) -> set[str]:
+    """Lowercase UUIDv4 IDs in the output of a tool call. The agent writes the arguments, so an ID there proves nothing."""
+    output = json.dumps([call.get(key) for key in _TOOL_OUTPUT_KEYS])
+    return {m.lower() for m in _UUID4_RE.findall(output)}
+
+
 def _entry_child_subagent_ids(entry: dict[str, Any]) -> set[str]:
     """Extracts lowercase UUIDv4 subagent and workflow child IDs from a non-error parent transcript entry."""
     found: set[str] = set()
     for tc in entry.get("tool_calls", []):
         if isinstance(tc, dict) and tc.get("name") == "invoke_subagent":
-            found.update(m.lower() for m in _UUID4_RE.findall(json.dumps(tc)))
+            found |= _tool_output_ids(tc)
     tool_name = entry.get("tool") or entry.get("name")
     if tool_name == "invoke_subagent" and "[ANTIGRAVITY ISSUE" not in str(entry.get("content", "")):
-        found.update(m.lower() for m in _UUID4_RE.findall(json.dumps(entry)))
+        found |= _tool_output_ids(entry)
     content = str(entry.get("content", ""))
     entry_type = str(entry.get("type", ""))
     if entry_type == "GENERIC" and "created the following subagent:" in content.lower():

@@ -25,23 +25,39 @@ from antigravity_guard.skill_receipts import (
 
 _UUID4_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$")
 _CLAUDE_AGENT_ID_RE = re.compile(r"^[0-9a-f]{17}$")
-_CLOSE_ISSUE_RE = re.compile(r"(?i)\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?)\s+#(\d+)\b")
+# `Closes #5`, `Closes: #5`, `Closes owner/repo#5` and `Closes https://<host>/owner/repo/issues/5`.
+_CLOSE_ISSUE_RE = re.compile(
+    r"(?i)\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?)(?:\s*:\s*|\s+)"
+    r"(?:#|(?:https?://[^\s/]+/)?(?P<slug>[\w.-]+/[\w.-]+)(?:#|/issues/))(?P<num>\d+)\b"
+)
 _BOOTSTRAP_PREFIXES = ("tests/", ".infigraph/", "docs/", "references/")
 _BOOTSTRAP_FILES = frozenset(
     {".github/required-skills.json", ".github/labeler.yml", "AGENTS.md", "README.md", "SKILL.md", "CONTRIBUTING.md"}
 )
 
 
-def extract_closed_issue_numbers(text: str) -> list[int]:
-    """Extracts unique integer issue IDs referenced by `Closes/Fixes/Resolves #<N>`."""
-    seen: set[int] = set()
+def _remote_paths(repo_root: Path) -> list[str]:
+    """Lowercase URLs of every git remote, without a trailing `.git`. Empty when git fails or there is no remote."""
+    out = _git.run_git_stdout(repo_root, "config", "--get-regexp", r"^remote\..*\.url$") or ""
+    urls = [line.split(maxsplit=1)[-1].strip().lower().rstrip("/") for line in out.splitlines() if line.strip()]
+    return [url.removesuffix(".git") for url in urls]
+
+
+def extract_closed_issue_numbers(text: str, repo_root: Path | None = None) -> list[int]:
+    """Extracts the unique issue IDs that a GitHub closing keyword in `text` closes, in order.
+
+    With `repo_root`, a reference that names another repository (`Closes other/repo#5`) is left out. It counts when the
+    remotes of `repo_root` are not known, so an unknown state never hides an issue of this repository.
+    """
+    matches = list(_CLOSE_ISSUE_RE.finditer(text))
+    remotes = _remote_paths(repo_root) if repo_root and any(m["slug"] for m in matches) else []
     nums: list[int] = []
-    for raw in _CLOSE_ISSUE_RE.findall(text):
-        num = int(raw)
-        if num not in seen:
-            seen.add(num)
-            nums.append(num)
-    return nums
+    for match in matches:
+        slug = (match["slug"] or "").lower()
+        if slug and remotes and not any(url.endswith((f"/{slug}", f":{slug}")) for url in remotes):
+            continue
+        nums.append(int(match["num"]))
+    return list(dict.fromkeys(nums))
 
 
 def is_bootstrap_only_paths(paths: list[str]) -> bool:
@@ -411,11 +427,11 @@ def verify_issue_audits(
     """Enforces `.infigraph/reviews/issue_<N>_audit.json` completeness per 3-rule activation.
 
     `closing_text` is any text that may carry GitHub closing keywords (a commit message, a PR body, or both).
-    Its `Closes|Fixes|Resolves #<N>` references add target ledgers, and in `commit` mode it also carries the
+    Its `Closes|Fixes|Resolves` references to issues of this repository add target ledgers, and in `commit` mode it also carries the
     `Gate-3-Red: true` bootstrap marker. In `strict` mode it never narrows the full active-ledger scan.
     """
     repo_root = _resolve_repo_root(cwd)
-    closed_ids = extract_closed_issue_numbers(closing_text)
+    closed_ids = extract_closed_issue_numbers(closing_text, repo_root)
     existing_ledgers = sorted((repo_root / ".infigraph" / "reviews").glob("issue_*_audit.json"))
 
     if mode != "strict" and issue_num is None and not existing_ledgers and not closed_ids:

@@ -93,7 +93,7 @@ The structured per-issue completion record attesting independent verification by
 _Avoid_: bare audit, completion ledger, review ledger
 
 **Closing Keyword**:
-A GitHub closing phrase (`close[sd]`, `fix(e[sd])`, `resolve[sd]` followed by `#<N>`) found in a commit message or PR body. It opts issue N in to its Issue Audit Ledger check and adds that ledger to the strict scan without narrowing it.
+A GitHub closing phrase (`close[sd]`, `fix(e[sd])`, `resolve[sd]` with an optional colon, followed by `#<N>`, `owner/repo#<N>` or an issue URL) found in a commit message or PR body. A reference to another repository does not count. It opts issue N in to its Issue Audit Ledger check and adds that ledger to the strict scan without narrowing it.
 _Avoid_: close marker, closing tag
 
 **Audit Phase**:

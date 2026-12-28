@@ -29,6 +29,15 @@ from antigravity_guard.skill_receipts import (
 )
 
 _NO_VERIFY_RE = re.compile(r"(?:^|\s)(?:--no-verify|-n)(?:\s|$)")
+# `git commit` short options whose value is the rest of the token, or the next token when nothing is attached.
+_COMMIT_SHORT_VALUE_FLAGS = frozenset("mFcCtU")
+# `git commit` short options whose optional value can only be attached.
+_COMMIT_SHORT_ATTACHED_FLAGS = frozenset("Su")
+# The shortest forms of `--no-verify` that git accepts start here; anything shorter is ambiguous with `--no-verbose`.
+_NO_VERIFY_MIN_PREFIX = "--no-veri"
+_GIT_CONFIG_FLAGS = frozenset({"-c", "--config-env"})
+_HOOKS_PATH_KEY = "core.hookspath"
+_HOOKS_PATH_ENV_RE = re.compile(r"(?i)\bGIT_CONFIG_(?:KEY_\d+|PARAMETERS)=\S*core\.hookspath")
 _DASH_F_RE = re.compile(r"(?:^|\s)-F\s+(?:\"([^\"]+)\"|'([^']+)'|([^\s]+))")
 _ENV_ASSIGN_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*=")
 # Shell reserved words that can prefix a command in the same segment (`{ cd x; ...; }`, `if cd x`, `then cd x`, `! cmd`).
@@ -62,7 +71,7 @@ _GATE_GH_TIMEOUT_SEC = 8
 # Total budget for a command that merges, however many merges, pages or git calls it needs. A PreToolUse hook that
 # outlives the manifest `timeout` (60s) is non-blocking (fail-open) in Claude Code, so the guard must deny before that.
 _MERGE_DEADLINE_SEC = 45
-_GIT_ARG_FLAGS = frozenset({"-C", "-c", "--git-dir", "--work-tree", "--namespace", "--super-prefix"})
+_GIT_ARG_FLAGS = frozenset({"-C", "-c", "--config-env", "--git-dir", "--work-tree", "--namespace", "--super-prefix"})
 # Upper bound on the directories to look up for one merge after `cd` segments; more than this denies.
 _MAX_MERGE_DIRS = 6
 _MERGE_ABORT_FLAGS = frozenset({"--abort", "--continue", "--quit"})
@@ -230,6 +239,56 @@ def _find_commit_segment(segments: list[list[str]]) -> list[str] | None:
     return None
 
 
+def _commit_args_skip_hooks(args: list[str]) -> bool:
+    """True when `git commit` args hold `--no-verify`, a short form that git accepts, or `-n` in a cluster (`-nm`)."""
+    idx = 0
+    while idx < len(args) and args[idx] != "--":
+        tok = args[idx]
+        idx += 1
+        if tok.startswith("--"):
+            if tok.startswith(_NO_VERIFY_MIN_PREFIX) and "--no-verify".startswith(tok):
+                return True
+        elif tok.startswith("-"):
+            for pos, flag in enumerate(tok[1:], start=2):
+                if flag == "n":
+                    return True
+                if flag in _COMMIT_SHORT_VALUE_FLAGS and pos == len(tok):
+                    idx += 1  # the next token is the value, for example the message of `-m`
+                if flag in _COMMIT_SHORT_VALUE_FLAGS | _COMMIT_SHORT_ATTACHED_FLAGS:
+                    break
+    return False
+
+
+def _git_options_set_hooks_path(seg: list[str]) -> bool:
+    """True when the options before the git subcommand set `core.hooksPath` (`-c <key>=...`, `--config-env`)."""
+    idx = 1
+    while idx < len(seg) and seg[idx].startswith("-"):
+        name, attached, value = _split_flag(seg[idx], _GIT_CONFIG_FLAGS)
+        if name in _GIT_CONFIG_FLAGS and not attached:
+            value = seg[idx + 1] if idx + 1 < len(seg) else ""
+        if name in _GIT_CONFIG_FLAGS and value.partition("=")[0].lower() == _HOOKS_PATH_KEY:
+            return True
+        idx += 2 if seg[idx] in _GIT_ARG_FLAGS else 1
+    return False
+
+
+def _commit_hook_bypass(cmd_line: str, segments: list[list[str]]) -> str | None:
+    """Names the way in which a command that commits skips the git hooks, or None."""
+    if _NO_VERIFY_RE.search(cmd_line):
+        return "`--no-verify` / `-n`"
+    if any(_HOOKS_PATH_ENV_RE.search(tok) for seg in _lex_segments(cmd_line) for tok in seg):
+        return "a `core.hooksPath` override"
+    for seg in segments:
+        sub = _git_subcommand(seg)
+        if not sub or sub[0] != "commit":
+            continue
+        if _commit_args_skip_hooks(sub[1]):
+            return "`--no-verify` / `-n`"
+        if _git_options_set_hooks_path(seg):
+            return "a `core.hooksPath` override"
+    return None
+
+
 def _has_push_segment(segments: list[list[str]]) -> bool:
     """Returns True if any command segment is a `git push` invocation."""
     return any((_git_subcommand(seg) or ("", []))[0] == "push" for seg in segments)
@@ -376,11 +435,12 @@ def _check_commit_gates(
     commit_args: list[str] | None = None,
     transcript_path: str | None = None,
 ) -> dict[str, Any] | None:
-    """Blocks `--no-verify` and validates opt-in skill receipts & issue audit gates on commit."""
-    if _NO_VERIFY_RE.search(cmd_line):
+    """Blocks commits that skip git hooks and validates opt-in skill receipts & issue audit gates on commit."""
+    bypass = _commit_hook_bypass(cmd_line, segments or [])
+    if bypass is not None:
         return {
             "decision": "deny",
-            "reason": "[ANTIGRAVITY COMMIT GUARD BLOCKED]\nBypassing git hooks via `--no-verify` / `-n` is prohibited.",
+            "reason": f"[ANTIGRAVITY COMMIT GUARD BLOCKED]\nBypassing git hooks via {bypass} is prohibited.",
         }
     commit_msg_text, path_denial = _resolve_commit_msg_text(cmd_line, commit_args, trusted_cwd)
     if path_denial is not None:
