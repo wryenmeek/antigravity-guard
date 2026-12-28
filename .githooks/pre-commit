@@ -11,6 +11,30 @@ while IFS= read -r file; do
   [[ -n "${file}" && -f "${file}" ]] && STAGED_PY+=("${file}")
 done < <(git diff --cached --name-only --diff-filter=ACMR -- '*.py')
 
+# Succeeds only when every staged change adds or modifies a Markdown file outside src/, tests/ and plugin/. All other
+# cases fail, so the full suite runs: no staged change, a deletion, a rename, or a list that git cannot read.
+staged_is_markdown_only() {
+  local status path found=1
+  while IFS= read -r -d '' status && IFS= read -r -d '' path; do
+    [[ "${status}" == [AM] && "${path}" == *.md ]] || return 1
+    [[ "${path}" == src/* || "${path}" == tests/* || "${path}" == plugin/* ]] && return 1
+    found=0
+  done < <(git diff-index --cached --name-status --no-renames -z HEAD -- || printf 'ERROR\0ERROR\0')
+  return "${found}"
+}
+
+PYTEST_ARGS=(--cov=antigravity_guard --cov-fail-under=90)
+PYTEST_SCOPE="pytest coverage"
+if staged_is_markdown_only; then
+  # The tests that read this repository's Markdown files (README.md, commands/*.md). CI runs the full suite.
+  PYTEST_ARGS=(
+    tests/unit/test_architecture_invariants.py
+    tests/unit/test_cli_doc_parity.py
+    tests/unit/test_release_workflow.py
+  )
+  PYTEST_SCOPE="the Markdown-related tests"
+fi
+
 # git exports GIT_DIR, GIT_INDEX_FILE, ... to hooks. Drop them now that the staged list is read, so that a git command
 # in a test or tool acts on the repository it names and not on this one.
 for var in $(compgen -e GIT_ || true); do
@@ -22,12 +46,12 @@ if [[ "${#STAGED_PY[@]}" -gt 0 ]]; then
   uv run --locked python -m py_compile "${STAGED_PY[@]}"
 fi
 
-echo "✨ [pre-commit] Running Ruff lint, Ruff format, ty, actionlint, pytest coverage, and validate-plugin..."
+echo "✨ [pre-commit] Running Ruff lint, Ruff format, ty, actionlint, ${PYTEST_SCOPE}, and validate-plugin..."
 uv run --locked ruff check .
 uv run --locked ruff format --check .
 uv run --locked ty check
 uv run --locked actionlint
-uv run --locked pytest -q --cov=antigravity_guard --cov-fail-under=90
+uv run --locked pytest -q "${PYTEST_ARGS[@]}"
 
 # The `agy` CLI is Antigravity-only; Claude-only contributors do not have it installed.
 VALIDATE_ARGS=(--strict)
