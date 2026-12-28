@@ -199,45 +199,11 @@ def normalize_pr_triage_arguments(value: Any) -> dict[str, Any]:
     }
 
 
-def new_pr_triage_state(repository_id: str, arguments: Any) -> WorkflowState:
-    canonical_args = normalize_pr_triage_arguments(arguments)
-    return WorkflowEngine.create_state(
-        repository_id=repository_id,
-        workflow_id=PR_TRIAGE_WORKFLOW_ID,
-        workflow_version=PR_TRIAGE_WORKFLOW_VERSION,
-        arguments=canonical_args,
-        phases=PR_TRIAGE_PHASES,
-    )
-
-
 def _normalize_pr_snapshot(value: Mapping[str, Any]) -> dict[str, Any]:
     snapshot = _json_object(dict(value), "PR snapshot")
     _string(snapshot.get("repo"), "PR snapshot repo")
     _bounded_integer(snapshot.get("number"), "PR snapshot number", 2**31 - 1)
     return snapshot
-
-
-def issue_pr_triage_request(state: WorkflowState, snapshot: Mapping[str, Any]) -> tuple[WorkflowState, WorkRequest]:
-    if state.workflow_id != PR_TRIAGE_WORKFLOW_ID or state.workflow_version != PR_TRIAGE_WORKFLOW_VERSION:
-        raise WorkflowProtocolError("workflow state is not a supported PR triage run")
-    normalized_snapshot = _normalize_pr_snapshot(snapshot)
-    return WorkflowEngine.issue_request(
-        state,
-        normalized_snapshot,
-        required_capabilities=("agent.research",),
-    )
-
-
-def accept_pr_triage_result(state: WorkflowState, result: WorkResult) -> WorkflowState:
-    request = next((item for item in state.requests if item.request_id == result.request_id), None)
-    if request is None:
-        raise WorkflowProtocolError("result has no matching PR triage request")
-    payload = validate_pr_triage_result(
-        result.payload,
-        expected_repo=request.payload["repo"],
-        expected_number=request.payload["number"],
-    )
-    return WorkflowEngine.accept_result(state, replace(result, payload=payload))
 
 
 def build_pr_triage_prompt(pr: Mapping[str, Any]) -> str:
@@ -450,7 +416,7 @@ def _validate_state_consistency(state: WorkflowState) -> None:
         raise WorkflowProtocolError("completed workflow state has unfinished work")
 
 
-def _pending_request_for_result(state: WorkflowState, result: WorkResult) -> WorkRequest:
+def pending_request_for_result(state: WorkflowState, result: WorkResult) -> WorkRequest:
     request = next((item for item in state.requests if item.request_id == result.request_id), None)
     if request is None:
         raise WorkflowProtocolError("result has no matching request correlation")
@@ -526,7 +492,7 @@ class WorkflowEngine:
     ) -> WorkflowState:
         _validate_state_consistency(state)
         result = WorkResult.from_dict(result.to_dict())
-        request = _pending_request_for_result(state, result)
+        request = pending_request_for_result(state, result)
         if state.status != "active" or request.phase_id != state.current_phase:
             raise WorkflowProtocolError("result does not match the active workflow phase")
         if not _same_request(result, request):
@@ -965,6 +931,21 @@ def resolve_required_capabilities(workflow_id: str, arguments: Any = None) -> tu
     return tuple(caps)
 
 
+def _validate_pr_triage_payload(payload: dict[str, Any], request: WorkRequest) -> dict[str, Any]:
+    return validate_pr_triage_result(
+        payload,
+        expected_repo=str(request.payload.get("repo")),
+        expected_number=int(request.payload.get("number") or 0),
+    )
+
+
+@dataclass(frozen=True)
+class Phase:
+    id: str
+    mutates: bool = False
+    validate: Callable[[dict[str, Any], WorkRequest], dict[str, Any]] | None = None
+
+
 @dataclass(frozen=True)
 class WorkflowSpec:
     workflow_id: str
@@ -975,6 +956,13 @@ class WorkflowSpec:
     result_schema: dict[str, Any]
     normalize_arguments: Callable[[Any], dict[str, Any]]
     host_scoped_reason: str | None = None
+    phase_specs: tuple[Phase, ...] = ()
+
+    def phase(self, phase_id: str) -> Phase:
+        for spec in self.phase_specs:
+            if spec.id == phase_id:
+                return spec
+        return Phase(id=phase_id)
 
 
 WORKFLOW_SPECS: dict[str, WorkflowSpec] = {
@@ -986,6 +974,7 @@ WORKFLOW_SPECS: dict[str, WorkflowSpec] = {
         harness_targets=("antigravity", "claude"),
         result_schema=PR_TRIAGE_SCHEMA,
         normalize_arguments=normalize_pr_triage_arguments,
+        phase_specs=(Phase(id="triage", validate=_validate_pr_triage_payload),),
     ),
     ISSUE_READINESS_WORKFLOW_ID: WorkflowSpec(
         workflow_id=ISSUE_READINESS_WORKFLOW_ID,
@@ -995,6 +984,7 @@ WORKFLOW_SPECS: dict[str, WorkflowSpec] = {
         harness_targets=("antigravity", "claude"),
         result_schema=ISSUE_READINESS_SCHEMA,
         normalize_arguments=normalize_issue_readiness_arguments,
+        phase_specs=(Phase(id="audit", validate=lambda p, _r: validate_issue_readiness_result(p)),),
     ),
     PRE_COMMIT_REVIEW_WORKFLOW_ID: WorkflowSpec(
         workflow_id=PRE_COMMIT_REVIEW_WORKFLOW_ID,
@@ -1004,6 +994,10 @@ WORKFLOW_SPECS: dict[str, WorkflowSpec] = {
         harness_targets=("antigravity", "claude"),
         result_schema=PRE_COMMIT_REVIEW_SCHEMA,
         normalize_arguments=normalize_pre_commit_review_arguments,
+        phase_specs=(
+            Phase(id="review", validate=lambda p, _r: validate_pre_commit_review_result(p)),
+            Phase(id="reverify", validate=lambda p, _r: validate_pre_commit_review_result(p)),
+        ),
     ),
     ISSUE_IMPLEMENT_WORKFLOW_ID: WorkflowSpec(
         workflow_id=ISSUE_IMPLEMENT_WORKFLOW_ID,
@@ -1013,6 +1007,12 @@ WORKFLOW_SPECS: dict[str, WorkflowSpec] = {
         harness_targets=("antigravity", "claude"),
         result_schema=ISSUE_IMPLEMENT_SCHEMA,
         normalize_arguments=normalize_issue_implement_arguments,
+        phase_specs=(
+            Phase(id="implement", validate=lambda p, _r: validate_issue_implement_result(p)),
+            Phase(id="commit", mutates=True),
+            Phase(id="push", mutates=True),
+            Phase(id="pr", mutates=True),
+        ),
     ),
 }
 
