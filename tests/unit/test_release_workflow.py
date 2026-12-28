@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 import shutil
 import subprocess
 import textwrap
@@ -10,6 +11,24 @@ from pathlib import Path
 import pytest
 
 RELEASE_YML = Path(__file__).resolve().parents[2] / ".github" / "workflows" / "release.yml"
+_RUN_KEY_RE = re.compile(r"^(?P<indent>\s*(?:-\s+)?)run:\s*(?P<inline>.*)$")
+
+
+def _run_scripts(workflow: str) -> list[tuple[int, str]]:
+    """Returns `(line number, script line)` for every inline or block `run:` value in a workflow."""
+    found: list[tuple[int, str]] = []
+    block_indent: int | None = None
+    for num, line in enumerate(workflow.splitlines(), start=1):
+        if block_indent is not None:
+            if not line.strip() or len(line) - len(line.lstrip()) > block_indent:
+                found.append((num, line))
+                continue
+            block_indent = None
+        match = _RUN_KEY_RE.match(line)
+        if match:
+            block_indent = len(match["indent"])
+            found.append((num, match["inline"]))
+    return found
 
 
 def _step_run_script(workflow: str, step_name: str) -> str:
@@ -83,3 +102,69 @@ def test_documentation_link_targets_exist() -> None:
     for rel in ("docs/USER_GUIDE.md", "README.md", "plugin/skills/antigravity-guard/SKILL.md", "CONTRIBUTING.md"):
         assert (root / rel).is_file(), rel
     assert "\n## CLI Reference\n" in (root / "README.md").read_text(encoding="utf-8")
+
+
+@pytest.mark.skipif(shutil.which("bash") is None, reason="bash is required to run the workflow step")
+def test_floating_tag_step_treats_the_tag_name_as_data(tmp_path: Path) -> None:
+    """#162: the step moves v1 and v2, and a tag name with shell syntax is not executed."""
+    script = _step_run_script(
+        RELEASE_YML.read_text(encoding="utf-8"), "Update floating major compatibility tags (v1 & v2)"
+    )
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    calls = tmp_path / "git-calls.txt"
+    stub = bin_dir / "git"
+    stub.write_text(f'#!/usr/bin/env bash\nprintf "%s\\n" "$*" >> "{calls}"\n', encoding="utf-8")
+    stub.chmod(0o755)
+    tag = "v2.$(touch${IFS}injected)"
+    res = subprocess.run(
+        ["bash", "-e", "-o", "pipefail", "-c", script],
+        cwd=tmp_path,
+        env={"PATH": f"{bin_dir}:/usr/bin:/bin", "TAG_NAME": tag},
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=30,
+    )
+    assert res.returncode == 0, res.stderr
+    assert not (tmp_path / "injected").exists()
+    assert calls.read_text(encoding="utf-8").splitlines()[-3:] == [
+        f"tag -fa v1 -m Update floating v1 compatibility tag to {tag}",
+        f"tag -fa v2 -m Update floating v2 compatibility tag to {tag}",
+        "push --force origin v1 v2",
+    ]
+
+
+def test_floating_tag_step_gets_the_tag_name_from_env() -> None:
+    """The step binds TAG_NAME in `env:`; without it the tag messages would be empty."""
+    step = RELEASE_YML.read_text(encoding="utf-8").split("- name: Update floating major compatibility tags", 1)[1]
+    header = step.split("run: |", 1)[0]
+    assert "TAG_NAME: ${{ github.ref_name }}" in header
+
+
+@pytest.mark.parametrize("workflow", sorted(RELEASE_YML.parent.glob("*.y*ml")), ids=lambda p: p.name)
+def test_run_scripts_do_not_interpolate_github_context(workflow: Path) -> None:
+    """`${{ github.* }}` in a `run:` script is shell injection; pass the value through `env:`."""
+    bad = [
+        f"{workflow.name}:{n}"
+        for n, line in _run_scripts(workflow.read_text(encoding="utf-8"))
+        if re.search(r"\$\{\{[^}]*\bgithub\.", line)
+    ]
+    assert not bad, f"move these expressions to env: {bad}"
+
+
+@pytest.mark.parametrize(
+    "snippet",
+    [
+        "      - run: echo ${{ github.ref_name }}\n",
+        "      - name: x\n        run: |\n          true\n\n          echo ${{ github.ref_name }}\n        env:\n          A: b\n",
+        "      - run: >-\n          echo ${{ format('{0}', github.ref_name) }}\n",
+    ],
+)
+def test_run_script_scan_finds_inline_and_block_scripts(snippet: str) -> None:
+    assert any("github.ref_name" in line for _, line in _run_scripts(snippet))
+
+
+def test_run_script_scan_ignores_env_values() -> None:
+    snippet = "      - run: |\n          echo hi\n        env:\n          TAG: ${{ github.ref_name }}\n"
+    assert not any("github." in line for _, line in _run_scripts(snippet))
