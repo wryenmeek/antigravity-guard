@@ -454,3 +454,14 @@ def test_workflow_specs_and_commands_stay_in_sync() -> None:
         assert phase_ids <= set(spec.phases), f"{workflow_id}: phase_specs {phase_ids} not subset of {spec.phases}"
     command_ids = {p.stem for p in (repo_root / "commands").glob("*.md")}
     assert command_ids == set(WORKFLOW_SPECS), f"commands/ {command_ids} != WORKFLOW_SPECS {set(WORKFLOW_SPECS)}"
+
+
+def test_only_agent_free_bundled_workflows_have_no_workflow_spec() -> None:
+    """A Bundled Workflow without a `WorkflowSpec` must be fully deterministic: it may not start an agent."""
+    from antigravity_guard.workflow_engine import WORKFLOW_SPECS
+
+    without_spec = {p.name: p for p in ar.PLUGIN_WORKFLOWS.iterdir() if p.is_dir() and p.name not in WORKFLOW_SPECS}
+    assert set(without_spec) == {"skill-catalog-audit"}
+    for name, wf_dir in without_spec.items():
+        names = {n.id for n in ast.walk(ar.parse(wf_dir / "workflow.py")) if isinstance(n, ast.Name)}
+        assert names.isdisjoint({"agent", "parallel"}), f"{name} starts an agent; add a WorkflowSpec and a command"

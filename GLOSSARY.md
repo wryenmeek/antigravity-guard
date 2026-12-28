@@ -19,7 +19,7 @@ A repository that has explicitly enabled repository-level governance capabilitie
 _Avoid_: managed repo, tracked repo, guarded repo
 
 **Bundled Workflow**:
-A plugin-shipped orchestration workflow that performs deterministic local pre-work before fanning out isolated child agents, keeping heavy read-only, review, or end-to-end implementation and shipping work out of the parent conversation context.
+A plugin-shipped orchestration workflow that performs deterministic local work, usually before fanning out isolated child agents, keeping heavy read-only, review, or end-to-end implementation and shipping work out of the parent conversation context.
 _Avoid_: bare workflow, legacy workflow, ad-hoc script
 
 **Single-Owner Seam**:

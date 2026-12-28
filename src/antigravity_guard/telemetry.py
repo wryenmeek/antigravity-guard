@@ -628,20 +628,26 @@ def _estimate_claude_sessions(external_sessions: list[dict[str, str]]) -> Claude
     return ClaudeSpend(found, source)
 
 
+def brain_roots(brain_dirs: tuple[str, ...] | None = None) -> tuple[Path, ...]:
+    """Antigravity brain directories: `brain_dirs`, else `$ANTIGRAVITY_BRAIN_DIR`, else the default homes."""
+    env_dir = os.getenv("ANTIGRAVITY_BRAIN_DIR", "").strip()
+    roots = brain_dirs or ((env_dir,) if env_dir else _DEFAULT_BRAIN_DIRS)
+    return tuple(Path(os.path.expanduser(root)) for root in roots)
+
+
 def _discover_child_sessions(
     direct_session_ids: set[str],
     brain_dirs: tuple[str, ...] | None = None,
 ) -> list[str]:
     """Discovers `invoke_subagent` and `run_workflow` child UUIDs from parent session transcripts."""
-    env_dir = os.getenv("ANTIGRAVITY_BRAIN_DIR", "").strip()
-    roots = brain_dirs or ((env_dir,) if env_dir else _DEFAULT_BRAIN_DIRS)
+    roots = brain_roots(brain_dirs)
     direct_lower = {cid.lower() for cid in direct_session_ids}
     discovered: set[str] = set()
     for cid in sorted(direct_lower):
         if not _UUID_SAFE_RE.match(cid):
             continue
         for root in roots:
-            transcript = Path(os.path.expanduser(root)) / cid / ".system_generated" / "logs" / "transcript.jsonl"
+            transcript = root / cid / ".system_generated" / "logs" / "transcript.jsonl"
             if transcript.is_file():
                 discovered.update(skill_receipts._extract_child_subagent_ids(transcript))
                 break

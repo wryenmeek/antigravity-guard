@@ -1,0 +1,27 @@
+{
+  "name": "skill-catalog-audit",
+  "description": "Measure the SKILL.md frontmatter that global skills add to every session, compare it with a token/skill budget and recent transcript use, and print a read-only plan for unused and duplicate skills (no LLM calls).",
+  "entry": "workflow.py",
+  "args": {
+    "type": "object",
+    "additionalProperties": false,
+    "properties": {
+      "token_budget": {
+        "type": "integer",
+        "minimum": 1,
+        "description": "Frontmatter token budget. Defaults to AGY_SKILL_TOKEN_BUDGET, then 4000."
+      },
+      "skill_budget": {
+        "type": "integer",
+        "minimum": 1,
+        "description": "Global skill count budget. Defaults to AGY_SKILL_COUNT_BUDGET, then 35."
+      },
+      "days": {
+        "type": "integer",
+        "minimum": 1,
+        "default": 30,
+        "description": "How many days of session transcripts to check for skill use."
+      }
+    }
+  }
+}

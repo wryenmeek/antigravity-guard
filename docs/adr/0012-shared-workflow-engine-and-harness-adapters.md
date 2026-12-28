@@ -26,6 +26,8 @@ The shared engine (`workflow_engine`) owns the versioned request/result protocol
 
 Host-scoped exceptions are declared per workflow via `WorkflowSpec.host_scoped_reason`; none of the four current workflows needs one. Support claims in the matrix (`antigravity-guard workflow matrix`) are capability declarations, not certification: real installed-host certification per Claude mode and workflow remains tracked under #75 and has not been inferred from these tests.
 
+A Bundled Workflow with no agent phase has no `WorkflowSpec` and no `commands/` entry, because the engine exists to exchange and validate agent work. `skill-catalog-audit` is the only one. An architecture test fails if a workflow without a spec starts an agent.
+
 ## Consequences
 
 - Bundled Workflow policy and deterministic phase transitions have one executable owner; Harness adapters are narrow translation and execution boundaries.

@@ -21,7 +21,7 @@
 3. **Adversarial Issue Completion Audits & Triage Linting (`verify-issue` + `lint-issue` + `Stop`)**: Validates `.infigraph/reviews/issue_<N>_audit.json` (`VERIFIED_COMPLETE`, strict UUIDv4 (Antigravity) or harness-tagged `review_evidence` (`harness: "claude"` + 17-hex agent ID) + parent `transcriptPath` subagent link, 100% findings adjudicated `VERIFIED`/`REJECTED` with `VERIFIED` findings `REMEDIATED`, 100% Acceptance Criteria `IMPLEMENTED` (SHA-256 hash and AST symbol checks apply to criteria that name an `artifact`); `Stop` scopes session commit checks to current-branch changes) and enforces pre-`ready-for-agent` readiness (DAG `blocked_by` consistency, HITL-vs-AFK checks, skill-AC parity, and bounded parallel batch linting).
 4. **Ground-Truth & Mixed-Tool Telemetry (`post` + `verify`)**: Reads protobuf varint turn records from `~/.gemini/antigravity/conversations/*.db` factoring Antigravity's 75% cached prompt discount ($\text{Uncached} + 0.25 \times \text{Cached} + \text{Output}$), and attests `Claude-Session-ID:` / `External-Session-ID:` commits in mixed-tool PRs.
 5. **Fail-Closed Pre-Merge & Push Guards**: Blocks direct pushes to `main`/`master`, blocks `git merge` / `gh pr merge` run from inside any linked git worktree (including `.worktrees/` and Claude Code's `.claude/worktrees/`; `git merge --abort` is exempt), and verifies 100% session provenance + resolved review threads via GraphQL pagination.
-6. **Bundled Workflows (`plugin/workflows/`)**: Ships `run_workflow` orchestration scripts (`pr-triage`, `pre-commit-review`, `issue-readiness-audit`, `issue-implement`) backed by stdlib Python helpers (`antigravity_guard.workflows`) to isolate heavy fan-out, multi-skill reviews, and ready-for-agent issue implementation from parent conversation context and prompt caches.
+6. **Bundled Workflows (`plugin/workflows/`)**: Ships `run_workflow` orchestration scripts (`pr-triage`, `pre-commit-review`, `issue-readiness-audit`, `issue-implement`, `skill-catalog-audit`) backed by stdlib Python helpers (`antigravity_guard.workflows`) to isolate heavy fan-out, multi-skill reviews, and ready-for-agent issue implementation from parent conversation context and prompt caches.
 
 ---
 
@@ -163,6 +163,15 @@ Opt a repository into skill receipt verification and `audit-skills` governance b
 antigravity-guard discover-skills --link-missing   # Inventory 5 local roots & symlink ~/.agents/skills clusters
 antigravity-guard init-skills --auto --cwd /path/to/repo
 ```
+
+**Global skill budget:** every skill in `~/.gemini/config/skills/` and in the enabled plugins under `~/.gemini/config/plugins/` adds its `SKILL.md` frontmatter to every session. `discover-skills` estimates that cost (`ceil(len(frontmatter) / 4)` tokens for each skill), reports it with `--json` as `estimated_frontmatter_tokens` and `budget_exceeded`, and prints a warning when it is over the budget. The warning never changes the exit code (`0`).
+
+| Limit | Default | Environment variable | `skill-catalog-audit` argument |
+| :--- | :--- | :--- | :--- |
+| Frontmatter tokens | `4000` | `AGY_SKILL_TOKEN_BUDGET` | `token_budget` |
+| Global skills | `35` | `AGY_SKILL_COUNT_BUDGET` | `skill_budget` |
+
+An argument wins over the variable, and the variable wins over the default. A variable that is not a positive integer is ignored. To see which skills to remove, run the `skill-catalog-audit` Bundled Workflow: it compares the catalog with the Antigravity session transcripts of the last `days` (default `30`) and lists unused and duplicate skills. It calls no model and changes nothing.
 
 Schema:
 

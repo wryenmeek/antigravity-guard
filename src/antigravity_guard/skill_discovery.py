@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+import json
+import math
 import os
 import re
 from collections import deque
+from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple
 
 from antigravity_guard.skill_receipts import _normalize_skill_name
 
@@ -48,6 +51,27 @@ _REFINEMENT_CUES: tuple[tuple[int, re.Pattern[str]], ...] = tuple(
     )
 )
 _REFINEMENT_THRESHOLD = 2
+
+DEFAULT_SKILL_TOKEN_BUDGET = 4000
+DEFAULT_SKILL_COUNT_BUDGET = 35
+
+
+class SkillBudget(NamedTuple):
+    """Limits for the frontmatter that global skills add to every session."""
+
+    tokens: int
+    skills: int
+
+
+@dataclass(frozen=True)
+class GlobalSkill:
+    """One `SKILL.md` whose frontmatter Antigravity loads into every session."""
+
+    name: str
+    description: str
+    path: Path  # the skill directory
+    plugin: str | None  # None for a standalone skill in `~/.gemini/config/skills/`
+    tokens: int
 
 
 def _skill_roots(repo_root: Path | None, home: Path | None = None) -> list[tuple[str, Path]]:
@@ -245,6 +269,91 @@ def _merge_skill_file(source: str, skill_dir: Path, skill_md: Path, entries: dic
         entry["status"] = "unlinked"
 
 
+def require_positive_int(value: Any, name: str) -> int:
+    """Returns `value` when it is a positive integer, else raises `ValueError` naming the argument."""
+    if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+        raise ValueError(f"{name} must be a positive integer, got {value!r}")
+    return value
+
+
+def _env_budget(name: str, default: int) -> int:
+    """Reads a positive integer from the environment; an unset or unusable value gives the default."""
+    try:
+        value = int(os.getenv(name, ""))
+    except ValueError:
+        return default
+    return value if value > 0 else default
+
+
+def resolve_skill_budget(token_budget: int | None = None, skill_budget: int | None = None) -> SkillBudget:
+    """Resolves each limit from the argument, then the environment, then the default."""
+    return SkillBudget(
+        tokens=_env_budget("AGY_SKILL_TOKEN_BUDGET", DEFAULT_SKILL_TOKEN_BUDGET)
+        if token_budget is None
+        else require_positive_int(token_budget, "token_budget"),
+        skills=_env_budget("AGY_SKILL_COUNT_BUDGET", DEFAULT_SKILL_COUNT_BUDGET)
+        if skill_budget is None
+        else require_positive_int(skill_budget, "skill_budget"),
+    )
+
+
+def estimate_frontmatter_tokens(skill_text: str) -> int:
+    """Estimates the always-loaded cost of a `SKILL.md`: `ceil(len(frontmatter_text) / 4)`."""
+    match = _FRONTMATTER_RE.match(skill_text)
+    return math.ceil(len(match.group(1)) / 4) if match else 0
+
+
+def _plugin_disabled(plugin_dir: Path) -> bool:
+    """True when `plugin.json` sets `"disabled": true`, so that Antigravity does not load the plugin's skills."""
+    try:
+        manifest = json.loads((plugin_dir / "plugin.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False
+    return isinstance(manifest, dict) and manifest.get("disabled") is True
+
+
+def scan_global_skills(home: Path | None = None) -> list[GlobalSkill]:
+    """Lists each always-loaded skill under `~/.gemini/config/skills/` and the enabled `~/.gemini/config/plugins/`.
+
+    A skill that is installed twice is listed twice, because each copy adds its frontmatter.
+    """
+    found: list[GlobalSkill] = []
+    for source, root in _skill_roots(None, home=home):
+        plugin = root.parent if source == "plugin" else None
+        if source not in {"config", "plugin"} or (plugin is not None and _plugin_disabled(plugin)):
+            continue
+        for skill_md in sorted(root.glob("*/SKILL.md")):
+            if skill_md.parent.name.startswith("."):
+                continue
+            try:
+                text = skill_md.read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                continue
+            meta, _ = _parse_frontmatter(text)
+            found.append(
+                GlobalSkill(
+                    name=str(meta.get("name") or skill_md.parent.name).strip(),
+                    description=str(meta.get("description") or ""),
+                    path=skill_md.parent,
+                    plugin=plugin.name if plugin is not None else None,
+                    tokens=estimate_frontmatter_tokens(text),
+                )
+            )
+    return found
+
+
+def budget_summary(skills: list[GlobalSkill], budget: SkillBudget) -> dict[str, Any]:
+    """Compares the global skills with the budget; `budget_exceeded` is true when either limit is passed."""
+    tokens = sum(s.tokens for s in skills)
+    return {
+        "global_skills": len(skills),
+        "estimated_frontmatter_tokens": tokens,
+        "token_budget": budget.tokens,
+        "skill_budget": budget.skills,
+        "budget_exceeded": tokens > budget.tokens or len(skills) > budget.skills,
+    }
+
+
 def _compute_transitive_deps(sid: str, direct_map: dict[str, list[str]]) -> list[str]:
     """Resolves transitive skill dependencies in deterministic order, safely handling cycles."""
     visited: set[str] = set()
@@ -317,6 +426,7 @@ def discover_skills(
         "broken_symlinks": [s["id"] for s in skills_list if s["status"] == "broken_symlink"],
         "unlinked": [s["id"] for s in skills_list if s["status"] == "unlinked"],
         "suggested_refinement_skills": _suggest_refinement_skills(skills_list),
+        **budget_summary(scan_global_skills(home), resolve_skill_budget()),
         "skills": skills_list,
     }
 
@@ -366,6 +476,13 @@ def format_discovery_report(catalog: dict[str, Any]) -> str:
     ]
     if catalog["linked_now"]:
         lines.append(f"Linked now: {', '.join(catalog['linked_now'])}")
+    if catalog["budget_exceeded"]:
+        lines.append(
+            f"WARNING: global SKILL.md frontmatter adds ~{catalog['estimated_frontmatter_tokens']:,} tokens from "
+            f"{catalog['global_skills']} skill(s) to every session, over the budget of {catalog['token_budget']:,} tokens / "
+            f"{catalog['skill_budget']} skills (AGY_SKILL_TOKEN_BUDGET, AGY_SKILL_COUNT_BUDGET). "
+            "Run the `skill-catalog-audit` Bundled Workflow for a reduction plan."
+        )
     if catalog["suggested_refinement_skills"]:
         lines.append(refinement_suggestion_note(catalog["suggested_refinement_skills"]))
     for skill in catalog["skills"]:

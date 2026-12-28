@@ -7,6 +7,7 @@ cache TTL), and strictly aligned with Antigravity Guard schemas.
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
 import os
@@ -15,12 +16,15 @@ import shlex
 import shutil
 import subprocess
 import tempfile
+import time
+from collections import Counter
+from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple
 
-from antigravity_guard import _git, github, issue_audit, issue_lint, skill_receipts
+from antigravity_guard import _git, github, issue_audit, issue_lint, skill_discovery, skill_receipts, telemetry
 
 LIGHT_REVIEW_SKILLS: frozenset[str] = frozenset(
     {
@@ -623,6 +627,304 @@ def format_issue_audit_markdown(results: list[dict[str, Any]]) -> str:
         lint_label = "pass" if item.get("lint_passed") else "fail/n-a"
         landed = "yes" if item.get("already_landed") else "no"
         lines.append(f"| #{item['number']} | {item.get('readiness', '?')} | {lint_label} | {landed} | {gaps} |")
+    return "\n".join(lines)
+
+
+# --- skill-catalog-audit -------------------------------------------------------------------------------------------
+
+DEFAULT_USAGE_DAYS = 30
+_CATALOG_TOP_SKILLS = 15
+_SKILL_FILE_RE = re.compile(r"[/\\]([\w.-]+)[/\\]SKILL\.md\b")
+_INVOKE_SKILL_RE = re.compile(r"invoke-skill\.sh\W+([a-zA-Z0-9][\w-]*)")
+# A skill asked for by name: `/name`, a name in backticks, or "name skill".
+_SKILL_MENTION_RE = re.compile(
+    r"(?<![\w./\\-])/([a-zA-Z0-9][\w-]*)(?![\w/\\-]|\.\w)|`/?([a-zA-Z0-9][\w-]*)`|(?<![\w-])([a-zA-Z0-9][\w-]*) skill\b"
+)
+_READ_TOOLS = frozenset({"view_file", "read_file", "Read", "run_command", "Bash"})
+_DELEGATION_TOOLS = frozenset({"invoke_subagent", "Agent", "Task"})
+_USAGE_LINE_TOKENS = (
+    "SKILL.md",
+    "invoke-skill",
+    "USER_INPUT",
+    "truncated_fields",
+    *(f'"{t}"' for t in _DELEGATION_TOOLS),
+    '"Skill"',
+)
+_NON_SKILL_PLUGIN_PARTS = ("hooks.json", "rules", "workflows", "agents", "commands", "mcp_config.json")
+
+
+class SkillUsage(NamedTuple):
+    """How many sessions in the window used each skill (keys are normalized skill or directory names)."""
+
+    sessions: int
+    by_skill: Counter[str]
+    skipped_lines: int
+
+
+def _text_values(value: Any) -> Iterator[str]:
+    """Yields every string inside a decoded JSON value."""
+    if isinstance(value, str):
+        yield value
+    elif isinstance(value, dict | list):
+        for item in value.values() if isinstance(value, dict) else value:
+            yield from _text_values(item)
+
+
+def _mentioned_skills(text: str) -> set[str]:
+    return {name for groups in _SKILL_MENTION_RE.findall(text) for name in groups if name}
+
+
+def _call_skills(call: dict[str, Any]) -> set[str]:
+    """Names the skills that one tool call reads, runs, or passes to a child agent. Edits to a skill are not use."""
+    tool, args = str(call.get("name") or call.get("tool")), call.get("args")
+    if tool == "Skill" and isinstance(args, dict):
+        return {str(args.get("skill") or "").rpartition(":")[2]}
+    found: set[str] = set()
+    if tool in _READ_TOOLS or tool in _DELEGATION_TOOLS:
+        for text in _text_values(args):
+            found.update(_SKILL_FILE_RE.findall(text), _INVOKE_SKILL_RE.findall(text))
+            if tool in _DELEGATION_TOOLS:
+                found |= _mentioned_skills(text)
+    return found
+
+
+def _entry_skills(entry: dict[str, Any]) -> set[str]:
+    """Names the skills that one transcript entry shows in use. A catalog listing or tool output shows nothing."""
+    if entry.get("type") == "USER_INPUT":
+        text = str(entry.get("content") or "")
+        return {*_mentioned_skills(text), *_SKILL_FILE_RE.findall(text)}
+    calls = entry.get("tool_calls")
+    found: set[str] = set()
+    for call in [*(calls if isinstance(calls, list) else []), entry]:
+        if isinstance(call, dict):
+            found |= _call_skills(call)
+    return found
+
+
+def _hides_usage(entry: dict[str, Any]) -> bool:
+    """True when a compact entry was cut in a field that can name a skill; cut tool output does not matter."""
+    cut = entry.get("truncated_fields")
+    if not isinstance(cut, list) or not cut:
+        return False
+    return entry.get("type") == "USER_INPUT" or any(field not in ("content", "thinking") for field in cut)
+
+
+def _scan_usage(path: Path, cutoff: float) -> tuple[set[str], int, bool]:
+    """Streams one transcript file; returns `(skills, unreadable lines, needs the full transcript)`."""
+    found: set[str] = set()
+    skipped, incomplete = 0, False
+    try:
+        with path.open(encoding="utf-8", errors="replace") as fh:
+            for line in fh:
+                text = line.strip()
+                # A line without a closing brace was cut, so it can hide a skill even when no token is left in it.
+                if not text or (text.endswith("}") and not any(token in text for token in _USAGE_LINE_TOKENS)):
+                    continue
+                try:
+                    entry = json.loads(text)
+                except (ValueError, RecursionError):
+                    skipped += 1
+                    continue
+                if not isinstance(entry, dict) or str(entry.get("status", "")).upper() == "ERROR":
+                    continue
+                created = skill_receipts._parse_iso_epoch(str(entry.get("created_at") or ""))
+                if created is None or created >= cutoff:
+                    found |= _entry_skills(entry)
+                    incomplete = incomplete or _hides_usage(entry)
+    except OSError:
+        skipped += 1
+    return found, skipped, incomplete or skipped > 0
+
+
+def _session_usage(logs: Path, cutoff: float) -> tuple[set[str], int] | None:
+    """Reads one session's skill use, or None when it has no transcript from inside the window."""
+    recent: list[Path] = []
+    for name in ("transcript.jsonl", "transcript_full.jsonl"):
+        with contextlib.suppress(OSError):
+            if (logs / name).stat().st_mtime >= cutoff:
+                recent.append(logs / name)
+    found: set[str] = set()
+    skipped = 0
+    for path in recent:
+        skills, skipped, incomplete = _scan_usage(path, cutoff)
+        found |= skills
+        if not incomplete:
+            break
+    return (found, skipped) if recent else None
+
+
+def collect_skill_usage(
+    days: int = DEFAULT_USAGE_DAYS, *, brain_dirs: tuple[str, ...] | None = None, now: float | None = None
+) -> SkillUsage:
+    """Counts the sessions of the last `days` days that used each skill, from the Antigravity transcripts.
+
+    Missing directories, unreadable files, and cut or corrupt lines are skipped. `transcript_full.jsonl` is read
+    only when the compact transcript is absent or is cut where it could name a skill.
+    """
+    cutoff = (time.time() if now is None else now) - skill_discovery.require_positive_int(days, "days") * 86400
+    sessions = skipped_total = 0
+    by_skill: Counter[str] = Counter()
+    for root in telemetry.brain_roots(brain_dirs):
+        for logs in sorted(root.glob("*/.system_generated/logs")):
+            usage = _session_usage(logs, cutoff)
+            if usage is None:
+                continue
+            sessions += 1
+            by_skill.update({skill_receipts._normalize_skill_name(name) for name in usage[0]})
+            skipped_total += usage[1]
+    return SkillUsage(sessions, by_skill, skipped_total)
+
+
+def _find_duplicate_skills(skills: list[skill_discovery.GlobalSkill]) -> list[dict[str, Any]]:
+    """Groups skills that share a name, and differently named skills that share a description."""
+    by_name: dict[str, list[skill_discovery.GlobalSkill]] = {}
+    by_description: dict[str, list[skill_discovery.GlobalSkill]] = {}
+    for skill in skills:
+        by_name.setdefault(skill_receipts._normalize_skill_name(skill.name), []).append(skill)
+        if description := " ".join(skill.description.lower().split()):
+            by_description.setdefault(description, []).append(skill)
+    groups = [("name", group) for group in by_name.values() if len(group) > 1]
+    groups += [
+        ("description", group)
+        for group in by_description.values()
+        if len({skill_receipts._normalize_skill_name(s.name) for s in group}) > 1
+    ]
+    return [
+        {"match": match, "skills": sorted({s.name for s in group}), "paths": [str(s.path) for s in group]}
+        for match, group in groups
+    ]
+
+
+def _plan_zero_use(unused: list[skill_discovery.GlobalSkill], used: set[str | None]) -> list[dict[str, Any]]:
+    """Clusters unused skills by plugin and recommends one action for each cluster, largest saving first."""
+    clusters: dict[str | None, list[skill_discovery.GlobalSkill]] = {}
+    for skill in unused:
+        clusters.setdefault(skill.plugin, []).append(skill)
+    plan: list[dict[str, Any]] = []
+    for plugin, group in clusters.items():
+        plugin_dir = group[0].path.parent.parent
+        other_parts = [part for part in _NON_SKILL_PLUGIN_PARTS if plugin and (plugin_dir / part).exists()]
+        if plugin is None:
+            action = "prune-or-group"
+        elif plugin in used:
+            action = "prune-from-plugin"
+        else:
+            action = "review-plugin" if other_parts else "disable-plugin"
+        plan.append(
+            {
+                "action": action,
+                "plugin": plugin,
+                "skills": sorted(s.name for s in group),
+                "tokens": sum(s.tokens for s in group),
+                "other_parts": other_parts,
+            }
+        )
+    return sorted(plan, key=lambda item: (-item["tokens"], item["plugin"] or ""))
+
+
+def audit_skill_catalog(
+    *,
+    token_budget: int | None = None,
+    skill_budget: int | None = None,
+    days: int = DEFAULT_USAGE_DAYS,
+    home: Path | None = None,
+    brain_dirs: tuple[str, ...] | None = None,
+    now: float | None = None,
+) -> dict[str, Any]:
+    """Measures always-loaded global skill frontmatter against the budget and recent use. It changes nothing.
+
+    With no transcript in the window, use is unknown: `sessions_used` is None and `zero_use` stays empty.
+    """
+    budget = skill_discovery.resolve_skill_budget(token_budget, skill_budget)
+    usage = collect_skill_usage(days, brain_dirs=brain_dirs, now=now)
+    skills = skill_discovery.scan_global_skills(home)
+
+    def sessions_used(skill: skill_discovery.GlobalSkill) -> int:
+        return max(usage.by_skill[skill_receipts._normalize_skill_name(n)] for n in (skill.name, skill.path.name))
+
+    unused = [s for s in skills if usage.sessions and not sessions_used(s)]
+    return {
+        **skill_discovery.budget_summary(skills, budget),
+        "days": days,
+        "sessions_scanned": usage.sessions,
+        "skipped_lines": usage.skipped_lines,
+        "skills": [
+            {
+                "name": s.name,
+                "plugin": s.plugin,
+                "path": str(s.path),
+                "tokens": s.tokens,
+                "sessions_used": sessions_used(s) if usage.sessions else None,
+            }
+            for s in sorted(skills, key=lambda s: (-s.tokens, s.name, str(s.path)))
+        ],
+        "duplicates": _find_duplicate_skills(skills),
+        "zero_use": _plan_zero_use(unused, {s.plugin for s in skills if s not in unused}),
+    }
+
+
+def _md_text(value: Any) -> str:
+    """Puts skill metadata on one line and escapes the characters that would break a Markdown table cell."""
+    return " ".join(str(value).split()).replace("|", "\\|").replace("`", "'")
+
+
+def _zero_use_line(item: dict[str, Any], days: int) -> str:
+    names = ", ".join(_md_text(name) for name in item["skills"])
+    plugin = _md_text(item["plugin"])
+    if item["action"] == "prune-or-group":
+        advice = (
+            'Standalone skills: remove the ones you do not need, or move them into one plugin with `"disabled": true` '
+            "in its `plugin.json`"
+        )
+    elif item["action"] == "disable-plugin":
+        advice = f'Plugin `{plugin}`: no skill was used in {days} days. Set `"disabled": true` in its `plugin.json`'
+    elif item["action"] == "review-plugin":
+        advice = (
+            f"Plugin `{plugin}`: it also ships {', '.join(item['other_parts'])}, so check those before you disable it"
+        )
+    else:
+        advice = f"Plugin `{plugin}`: other skills in it are in use, so remove only the unused ones"
+    return f"- {advice} (~{item['tokens']:,} tokens): {names}"
+
+
+def _usage_lines(report: dict[str, Any]) -> list[str]:
+    """Renders the zero-use plan, or says why use is unknown."""
+    days = report["days"]
+    if not report["sessions_scanned"]:
+        return [f"No session transcript from the last {days} days was found, so skill use is unknown."]
+    lines = [_zero_use_line(item, days) for item in report["zero_use"]] or ["Every global skill was used."]
+    if report["skipped_lines"]:
+        lines.append(f"- {report['skipped_lines']} transcript line(s) could not be read, so some use may be missing.")
+    return lines
+
+
+def format_skill_catalog_markdown(report: dict[str, Any]) -> str:
+    """Formats an `audit_skill_catalog` report as compact Markdown with a recommendation plan."""
+    verdict = "OVER BUDGET" if report["budget_exceeded"] else "within budget"
+    lines = [
+        "### Global Skill Catalog Audit",
+        "",
+        f"**{verdict}:** ~{report['estimated_frontmatter_tokens']:,} / {report['token_budget']:,} tokens, "
+        f"{report['global_skills']} / {report['skill_budget']} skills "
+        f"({report['sessions_scanned']} session(s) in the last {report['days']} days).",
+        "",
+        "| Skill | Source | Tokens | Sessions |",
+        "|---|---|---:|---:|",
+    ]
+    for skill in report["skills"][:_CATALOG_TOP_SKILLS]:
+        used = "unknown" if skill["sessions_used"] is None else skill["sessions_used"]
+        source = _md_text(skill["plugin"] or "standalone")
+        lines.append(f"| {_md_text(skill['name'])} | {source} | {skill['tokens']:,} | {used} |")
+    hidden = len(report["skills"]) - _CATALOG_TOP_SKILLS
+    if hidden > 0:
+        lines.append(f"\n{hidden} smaller skill(s) not shown.")
+    lines += ["", "#### Zero-use plan", "", *_usage_lines(report), "", "#### Duplicates", ""]
+    lines += [
+        f"- Same {dup['match']}: {', '.join(_md_text(n) for n in dup['skills'])} "
+        f"({', '.join(_md_text(p) for p in dup['paths'])})"
+        for dup in report["duplicates"]
+    ] or ["None."]
+    lines += ["", "This is a recommendation only. Nothing was changed."]
     return "\n".join(lines)
 
 
