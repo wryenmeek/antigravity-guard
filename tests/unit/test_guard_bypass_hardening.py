@@ -162,7 +162,7 @@ def _merge_env(monkeypatch: pytest.MonkeyPatch, *, telemetry_ok: bool, resolved:
             return telemetry_ok, "no telemetry report", 0, 0
 
         @staticmethod
-        def get_repo_owner_and_name(cwd: str | None = None, timeout: int = 5) -> tuple[str, str]:
+        def get_repo_owner_and_name(cwd: str | None = None, timeout: int = 5, use_env: bool = True) -> tuple[str, str]:
             return "o", "r"
 
     monkeypatch.setattr(hooks, "_cli_mod", lambda: _Cli)
