@@ -129,7 +129,7 @@ Antigravity Guard is designed to work out of the box with minimal setup, but it 
 | `git commit --no-verify` / `-n` | Denied, with the reason |
 | `git commit` | Allowed; a `Claude-Session-ID:` trailer is added through `updatedInput`, plus `validated-by:` footers when required skills have fresh receipts |
 | Commit staged files covered by a `gate` rule without a fresh Skill Receipt | Denied until the skill is read or invoked |
-| `gh pr merge` when the guard cannot tell which repository it acts on, for example after `cd` into a different repository or with `GH_REPO=` in the command | Denied; name the repository with `--repo <owner>/<repo>` in each merge |
+| `gh pr merge` when the guard cannot tell which repository it acts on, for example after `cd` into a different repository or with `GH_REPO=` in the command | Denied; name the repository with `--repo <owner>/<repo>` in each merge (`GITHUB_REPOSITORY` is intentionally ignored, matching `gh`) |
 | `gh pr merge` after `cd` or `env -C` into a linked worktree, or into a directory that the guard cannot read from the command, for example `cd "$DIR"` | Denied, also with `--repo`; run the merge from the primary repository root |
 | Commands inside `eval` and `bash -c` | Checked like direct commands; denied when they are nested more than 4 levels deep |
 | `git push` to `main` / `master`; `git merge` / `gh pr merge` in a linked worktree (except `git merge --abort`) | Denied |
