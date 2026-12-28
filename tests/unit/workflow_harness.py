@@ -7,6 +7,7 @@ script itself are real.
 from __future__ import annotations
 
 import asyncio
+import shutil
 import subprocess
 from collections.abc import Callable
 from pathlib import Path
@@ -17,6 +18,7 @@ from antigravity_guard._git import clean_env
 
 PLUGIN_WORKFLOWS = Path(__file__).resolve().parents[2] / "plugin" / "workflows"
 PARENT_SESSION = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee"
+_REAL_WHICH = shutil.which
 _ALLOW_TOP_LEVEL_AWAIT = 0x2000  # ast.PyCF_ALLOW_TOP_LEVEL_AWAIT
 
 
@@ -39,6 +41,11 @@ def make_repo(tmp_path: Path) -> Path:
     git(repo, "commit", "-q", "-m", "init")
     git(repo, "push", "-q", "-u", "origin", "main")
     return repo
+
+
+def _which(name: str, **_kwargs: Any) -> str | None:
+    """Hide the installed guard CLI, so a script never posts telemetry from a test."""
+    return None if name == "antigravity-guard" else _REAL_WHICH(name)
 
 
 class FakeAgent:
@@ -106,7 +113,7 @@ class WorkflowRun:
             "agent": self._agent,
             "parallel": parallel,
         }
-        with patch("subprocess.run", side_effect=fake_run), patch("shutil.which", return_value=None):
+        with patch("subprocess.run", side_effect=fake_run), patch("shutil.which", side_effect=_which):
             coro = eval(code, namespace)  # noqa: S307
             if coro is not None:
                 asyncio.run(coro)

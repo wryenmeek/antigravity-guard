@@ -259,6 +259,8 @@ else:
         branch_name = str(wt_info["branch"])
         resolved_base = str(wt_info["base_branch"])
         log(f"Worktree ready at `{worktree_path}` on branch `{branch_name}` (base `{resolved_base}`).")
+        format_check = wf.detect_format_check(worktree_path)
+        log(f"Automatic format check for Python changes: {format_check or 'none'}")
 
         phase("Stateful Implementation")
         implementer_standing = (
@@ -277,7 +279,8 @@ else:
             model=heavy_model,
         )
 
-        precheck_hint = "\n".join(f"- `{c}`" for c in pre_check_cmds) or "- (none configured)"
+        all_checks = [*pre_check_cmds, *([format_check] if format_check else [])]
+        precheck_hint = "\n".join(f"- `{c}`" for c in all_checks) or "- (none configured)"
         impl_prompt = (
             f"Implement {repo_slug}#{num}: {title}\n\n"
             f"Worktree path: `{worktree_path}`\n"
@@ -294,7 +297,7 @@ else:
         impl_res = await implementer(impl_prompt, IMPLEMENT_SCHEMA)
         summary_bullets: list[str] = list(impl_res.get("summary_bullets") or [])
 
-        prechecks = wf.run_pre_review_checks(worktree_path, pre_check_cmds)
+        prechecks = wf.run_pre_review_checks(worktree_path, pre_check_cmds, format_check=format_check)
         failed_precheck = next((c for c in prechecks if not c["ok"]), None)
         precheck_round = 0
         while failed_precheck is not None and precheck_round < max_fix_rounds:
@@ -308,7 +311,7 @@ else:
             impl_res = await implementer(fix_prompt, IMPLEMENT_SCHEMA)
             if impl_res.get("summary_bullets"):
                 summary_bullets = list(impl_res["summary_bullets"])
-            prechecks = wf.run_pre_review_checks(worktree_path, pre_check_cmds)
+            prechecks = wf.run_pre_review_checks(worktree_path, pre_check_cmds, format_check=format_check)
             failed_precheck = next((c for c in prechecks if not c["ok"]), None)
 
         if failed_precheck is not None:
@@ -508,7 +511,7 @@ else:
                     if impl_res.get("summary_bullets"):
                         summary_bullets = list(impl_res["summary_bullets"])
 
-                    prechecks = wf.run_pre_review_checks(worktree_path, pre_check_cmds)
+                    prechecks = wf.run_pre_review_checks(worktree_path, pre_check_cmds, format_check=format_check)
                     failed_precheck = next((c for c in prechecks if not c["ok"]), None)
                     if failed_precheck is not None:
                         log(f"Post-fix pre-check failed: `{failed_precheck['command']}`")

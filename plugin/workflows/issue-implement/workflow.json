@@ -36,7 +36,7 @@
         "type": "array",
         "items": { "type": "string" },
         "default": [],
-        "description": "Deterministic commands (formatters, linters, typecheck, tests) run before LLM reviews and before commit."
+        "description": "Deterministic commands (formatters, linters, typecheck, tests) run before LLM reviews and before commit. When the change has Python files, `ruff format --check .` also runs automatically if the repository configures ruff and its base branch passes that check."
       },
       "extra_skills": {
         "type": "array",

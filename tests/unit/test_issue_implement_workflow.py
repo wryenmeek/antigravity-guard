@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import json
+import os
 import re
+import sys
 from pathlib import Path
 from typing import Any
 from unittest.mock import patch
@@ -58,7 +60,7 @@ class ImplementRun(WorkflowRun):
         (self.worktree / "app.py").write_text("def run() -> int:\n    return 2\n", encoding="utf-8")
         git(self.worktree, "add", "app.py")
 
-    def _reply(self, role: str, _prompt: str) -> dict[str, Any]:
+    def _reply(self, role: str, prompt: str) -> dict[str, Any]:
         if role.startswith("Implement"):
             self.implement()
             return {"summary_bullets": ["Closes #42 by returning 2"], "files_changed": ["app.py"], "tests_run": []}
@@ -151,3 +153,35 @@ def test_ledger_repair_of_a_complete_audit_still_closes(repo: Path) -> None:
     assert "Closes #42" in run.pr_body
     ledger = git(repo, "show", "feat/issue-42-fixes-9-return-2:.infigraph/reviews/issue_42_audit.json")
     assert json.loads(ledger)["audit_phase"] == "VERIFIED_COMPLETE"
+
+
+def test_unformatted_python_goes_back_to_the_implementer_before_review(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("PATH", str(Path(sys.executable).parent), prepend=os.pathsep)
+    repo = make_repo(tmp_path)
+    (repo / "pyproject.toml").write_text("[tool.ruff]\n", encoding="utf-8")
+    git(repo, "add", ".")
+    git(repo, "commit", "-q", "-m", "configure ruff")
+    git(repo, "push", "-q", "origin", "main")
+
+    prompts: list[str] = []
+
+    class Unformatted(ImplementRun):
+        def _reply(self, role: str, prompt: str) -> dict[str, Any]:
+            if role.startswith("Implement"):
+                prompts.append(prompt)
+            return super()._reply(role, prompt)
+
+        def implement(self) -> None:
+            super().implement()
+            if len(prompts) == 1:
+                (self.worktree / "app.py").write_text("def run( ): return 2\n", encoding="utf-8")
+                git(self.worktree, "add", "app.py")
+
+    run = Unformatted(repo)
+    run.execute()
+    assert len(prompts) == 2
+    assert "- `ruff format --check .`" in prompts[0]
+    assert "`ruff format --check .` failed" in prompts[1]
+    assert "Closes #42" in run.pr_body

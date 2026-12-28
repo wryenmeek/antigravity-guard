@@ -15,6 +15,8 @@ import shlex
 import shutil
 import subprocess
 import tempfile
+import time
+import tomllib
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime
 from pathlib import Path
@@ -380,13 +382,59 @@ def _run_single_precheck(repo_path: Path, cmd: str, timeout_sec: int) -> dict[st
     return {"command": cmd, "ok": proc.returncode == 0, "exit_code": proc.returncode, "output_tail": tail}
 
 
+def _configures_ruff(repo_path: Path) -> bool:
+    if any((repo_path / name).is_file() for name in ("ruff.toml", ".ruff.toml")):
+        return True
+    try:
+        pyproject = tomllib.loads((repo_path / "pyproject.toml").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False
+    tool = pyproject.get("tool")
+    return isinstance(tool, dict) and "ruff" in tool
+
+
+def _locks_ruff(repo_path: Path) -> bool:
+    try:
+        return 'name = "ruff"' in (repo_path / "uv.lock").read_text(encoding="utf-8")
+    except (OSError, UnicodeError):
+        return False
+
+
+def detect_format_check(repo_path: Path, *, timeout_sec: int = 120) -> str | None:
+    """Return the `ruff format --check .` command for a repository that configures ruff and keeps its files formatted.
+
+    Call it on the untouched worktree. The command must pass there: in a repository that does not use the formatter,
+    it would fail on files the change does not touch. The ruff version pinned in `uv.lock` comes before one on `PATH`.
+    """
+    if not _configures_ruff(repo_path):
+        return None
+    if _locks_ruff(repo_path) and shutil.which("uv"):
+        cmd = "uv run --locked ruff format --check ."
+    elif shutil.which("ruff"):
+        cmd = "ruff format --check ."
+    else:
+        return None
+    baseline = _run_single_precheck(repo_path, cmd, timeout_sec)
+    return cmd if baseline is not None and baseline["ok"] else None
+
+
+def _has_staged_python(repo_path: Path) -> bool:
+    return any(f.endswith((".py", ".pyi")) for f in skill_receipts._git_files(repo_path, staged_only=True) or ())
+
+
 def run_pre_review_checks(
     repo_path: Path,
     commands: list[str],
     *,
+    format_check: str | None = None,
     timeout_sec: int = 120,
 ) -> list[dict[str, Any]]:
-    """Run deterministic pre-review commands (no `shell=True`), failing fast on first error."""
+    """Run deterministic pre-review commands (no `shell=True`), failing fast on first error.
+
+    `format_check` (from `detect_format_check`) runs first, and only when a Python file is staged.
+    """
+    if format_check and _has_staged_python(repo_path):
+        commands = [format_check, *commands]
     results: list[dict[str, Any]] = []
     for cmd in commands:
         item = _run_single_precheck(repo_path, cmd, timeout_sec)
@@ -805,6 +853,30 @@ def _run_git_cmd(repo_path: Path, *git_args: str, timeout_sec: int = 30) -> subp
     return proc
 
 
+_CONFIG_LOCK_ERROR = "could not lock config file"
+_WORKTREE_LOCK_RETRY_DELAYS = (0.2, 0.4, 0.8, 1.6)
+
+
+def _add_issue_worktree(repo_path: Path, wt_path: Path, branch_name: str, start_point: str, timeout_sec: int) -> None:
+    """Run `git worktree add`, waiting for another process that holds `.git/config.lock`.
+
+    Git creates the branch before it fails on the lock, so each try looks again if the branch exists.
+    """
+    for delay in (*_WORKTREE_LOCK_RETRY_DELAYS, None):
+        branch_ref = f"refs/heads/{branch_name}"
+        if _run_git_cmd(repo_path, "rev-parse", "--verify", branch_ref, timeout_sec=10).returncode == 0:
+            add_args: tuple[str, ...] = (str(wt_path), branch_name)
+        else:
+            add_args = ("-b", branch_name, str(wt_path), start_point)
+        proc = _run_git_cmd(repo_path, "worktree", "add", *add_args, timeout_sec=timeout_sec)
+        if proc.returncode == 0:
+            return
+        detail = (proc.stderr or proc.stdout).strip()
+        if delay is None or _CONFIG_LOCK_ERROR not in detail:
+            raise RuntimeError(f"git worktree add failed: {detail}")
+        time.sleep(delay)
+
+
 def prepare_issue_worktree(
     repo_path: Path,
     issue_num: int,
@@ -835,18 +907,13 @@ def prepare_issue_worktree(
     branch_exists = (
         _run_git_cmd(repo_path, "rev-parse", "--verify", f"refs/heads/{branch_name}", timeout_sec=10).returncode == 0
     )
-    if branch_exists:
-        add_args: tuple[str, ...] = ("worktree", "add", str(wt_path), branch_name)
-    else:
+    start_point = resolved_base
+    if not branch_exists:
         _run_git_cmd(repo_path, "fetch", "origin", resolved_base, timeout_sec=timeout_sec)
         origin_ref = f"origin/{resolved_base}"
         has_origin = _run_git_cmd(repo_path, "rev-parse", "--verify", origin_ref, timeout_sec=10).returncode == 0
         start_point = origin_ref if has_origin else resolved_base
-        add_args = ("worktree", "add", "-b", branch_name, str(wt_path), start_point)
-
-    proc = _run_git_cmd(repo_path, *add_args, timeout_sec=timeout_sec)
-    if proc.returncode != 0:
-        raise RuntimeError(f"git worktree add failed: {(proc.stderr or proc.stdout).strip()}")
+    _add_issue_worktree(repo_path, wt_path, branch_name, start_point, timeout_sec)
     return {
         "worktree_path": str(wt_path),
         "branch": branch_name,
