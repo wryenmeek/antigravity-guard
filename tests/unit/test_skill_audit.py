@@ -6,8 +6,12 @@ import json
 import subprocess
 import sys
 from pathlib import Path
+from typing import Any
 
-from antigravity_guard import skill_audit, skill_receipts
+import pytest
+from pytest import MonkeyPatch
+
+from antigravity_guard import issue_lint, skill_audit, skill_receipts
 from tests.conftest import GitWorktreeFixture, _clean_git_env
 
 
@@ -199,3 +203,92 @@ def test_required_skills_cover_every_plugin_manifest_and_hook_file() -> None:
     ]
     uncovered = [f for f in plugin_files if not any(_pattern_matches(f, r["pattern"]) for r in rules)]
     assert uncovered == []
+
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+PLUGIN_SKILLS = ("agy-customizations", "plugin", "write-a-skill")
+PLUGIN_RULE_MATCHES = (
+    "plugin/plugin.json",
+    "plugin/hooks.json",
+    "plugin/rules/AGENTS.md",
+    "plugin/skills/antigravity-guard/SKILL.md",
+    "plugin/skills/antigravity-guard-retro/phases/01-harvest.md",
+    "plugin/skills/antigravity-guard-retro/references/templates.md",
+)
+PLUGIN_RULE_NON_MATCHES = ("plugin/assets/logo.svg", "src/antigravity_guard/cli.py")
+
+
+def _shipped_rules() -> list[dict[str, Any]]:
+    """The rules in this repository's own `.github/required-skills.json`."""
+    return json.loads((REPO_ROOT / ".github" / "required-skills.json").read_text(encoding="utf-8"))["rules"]
+
+
+def _plugin_rule() -> dict[str, Any]:
+    """The one shipped rule that requires the plugin-authoring skills."""
+    [rule] = [r for r in _shipped_rules() if tuple(r["required_skills"]) == PLUGIN_SKILLS]
+    return rule
+
+
+def _opted_in_repo(root: Path, rules: list[dict[str, Any]], *staged: str) -> Path:
+    """Creates a git repo with `rules` configured and each `staged` path added to the index."""
+    subprocess.run(["git", "init", "-b", "main", str(root)], check=True, capture_output=True, env=_clean_git_env())
+    cfg = root / ".github" / "required-skills.json"
+    cfg.parent.mkdir(parents=True)
+    cfg.write_text(json.dumps({"rules": rules}), encoding="utf-8")
+    for rel in staged:
+        target = root / rel
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text("x\n", encoding="utf-8")
+        _git(root, "add", rel)
+    return root
+
+
+def test_shipped_required_skills_config_is_valid_with_nested_plugin_glob() -> None:
+    """The shipped config validates and its plugin rule stays advisory with the depth-1-safe nested glob (#79)."""
+    assert skill_receipts.validate_required_skills_config(REPO_ROOT) == []
+    rule = _plugin_rule()
+    assert rule["pattern"] == "plugin/{plugin.json,hooks.json,rules/**,skills/**}"
+    assert rule["enforcement"] == "advisory"
+
+
+@pytest.mark.parametrize("rel", PLUGIN_RULE_MATCHES)
+def test_plugin_rule_requires_receipts_for_plugin_paths(tmp_path: Path, monkeypatch: MonkeyPatch, rel: str) -> None:
+    """`verify_skills` asks for the plugin skills on depth-1 and nested paths when the shipped glob is a gate."""
+    monkeypatch.delenv("PLUGIN_DATA", raising=False)
+    monkeypatch.delenv("CLAUDE_PLUGIN_DATA", raising=False)
+    repo = _opted_in_repo(tmp_path / "repo", [{**_plugin_rule(), "enforcement": "gate"}], rel)
+    ok, msg = skill_receipts.verify_skills(repo, staged_only=True)
+    assert not ok
+    assert all(skill in msg for skill in PLUGIN_SKILLS), msg
+
+
+@pytest.mark.parametrize("rel", PLUGIN_RULE_NON_MATCHES)
+def test_plugin_rule_ignores_paths_outside_its_glob(tmp_path: Path, rel: str) -> None:
+    """`verify_skills` does not apply the plugin rule to plugin assets or Python source."""
+    repo = _opted_in_repo(tmp_path / "repo", [{**_plugin_rule(), "enforcement": "gate"}], rel)
+    ok, msg = skill_receipts.verify_skills(repo, staged_only=True)
+    assert ok, msg
+    assert "No staged files require" in msg
+
+
+@pytest.mark.parametrize(
+    ("rel", "matched"), [(p, True) for p in PLUGIN_RULE_MATCHES] + [(p, False) for p in PLUGIN_RULE_NON_MATCHES]
+)
+def test_lint_issue_body_maps_paths_through_the_plugin_rule(tmp_path: Path, rel: str, matched: bool) -> None:
+    """`lint_issue_body` demands the plugin skills only for issue bodies that name a path the glob covers."""
+    repo = _opted_in_repo(tmp_path / "repo", [_plugin_rule()])
+    body = f"## Blast Radius\n- `{rel}`\n\n## Acceptance criteria\n- [ ] Documentation: N/A — no doc changes.\n"
+    ok, msg = issue_lint.lint_issue_body(body, repo)
+    assert ok is not matched, msg
+    assert ("missing acceptance criteria for matching required skill(s)" in msg.lower()) is matched
+
+
+def test_shipped_rules_stay_clean_under_strict_audit_with_nested_skill_files(tmp_path: Path) -> None:
+    """Nested skill Markdown matches both `*.md` and the plugin rule without strict overlap or breadth drift."""
+    nested = [p for p in PLUGIN_RULE_MATCHES if "/skills/" in p]
+    others = ["GLOSSARY.md", "action.yml", "tests/unit/test_a.py", "src/antigravity_guard/cli.py", "hooks/hooks.json"]
+    repo = _opted_in_repo(tmp_path / "repo", _shipped_rules(), *nested, *others, ".github/workflows/ci.yml")
+    ok, report = skill_audit.audit_skills(repo, strict=True, home=tmp_path / "home")
+    drift = report["drift"]
+    assert ok, drift
+    assert drift["overlapping_rules"] == drift["broad_wildcards"] == drift["dead_globs"] == []
