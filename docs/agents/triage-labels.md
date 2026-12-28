@@ -7,6 +7,7 @@ Canonical roles map directly to these GitHub labels:
 | Needs evaluation | needs-triage |
 | Waiting on reporter | needs-info |
 | Ready for agent implementation | ready-for-agent |
+| Actively being worked on | in-progress |
 | Requires human implementation | ready-for-human |
 | Will not be actioned | wontfix |
 
