@@ -111,7 +111,7 @@ def test_malformed_stale_duplicate_and_mismatched_results_cannot_advance(repo):
     with pytest.raises(WorkflowProtocolError, match="cannot advance while requests are pending"):
         session.advance(state.run_id)
     session.submit(state.run_id, _result(request))
-    with pytest.raises(WorkflowProtocolError, match="duplicate"):
+    with pytest.raises(WorkflowProtocolError, match="already accepted"):
         session.submit(state.run_id, _result(request))
 
 
@@ -196,5 +196,5 @@ def test_antigravity_manifests_remain_compatible_with_canonical_arguments():
         manifest = json.loads((root / workflow_id / "workflow.json").read_text(encoding="utf-8"))
         assert manifest["name"] == workflow_id
         assert manifest["entry"] == "workflow.py"
-        canonical = spec.normalize_arguments({} if workflow_id != "issue-implement" else {})
+        canonical = spec.normalize_arguments({})
         assert set(canonical) <= set(manifest["args"]["properties"])

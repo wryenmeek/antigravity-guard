@@ -439,6 +439,11 @@ def test_workflow_engine_guards(tmp_path):
 
 def test_pr_triage_workflow_script_execution(tmp_path, capsys):
     import asyncio
+    import subprocess
+
+    from antigravity_guard._git import clean_env
+
+    subprocess.run(["git", "init", "-q", str(tmp_path)], check=True, env=clean_env())
 
     workflow_path = Path(__file__).resolve().parents[2] / "plugin" / "workflows" / "pr-triage" / "workflow.py"
     source = workflow_path.read_text(encoding="utf-8")

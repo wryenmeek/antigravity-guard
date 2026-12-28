@@ -10,17 +10,13 @@ from __future__ import annotations
 
 import json
 import re
-from collections.abc import Callable, Mapping
+from collections.abc import Mapping
 from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
 from antigravity_guard.issue_audit import _validate_review_evidence, _verify_subagent_transcript
 from antigravity_guard.workflow_engine import (
-    ISSUE_IMPLEMENT_WORKFLOW_ID,
-    ISSUE_READINESS_WORKFLOW_ID,
-    PR_TRIAGE_WORKFLOW_ID,
-    PRE_COMMIT_REVIEW_WORKFLOW_ID,
     WORKFLOW_SPECS,
     WorkflowEngine,
     WorkflowProtocolError,
@@ -31,11 +27,8 @@ from antigravity_guard.workflow_engine import (
     build_workflow_state,
     check_adapter_capabilities,
     get_workflow_spec,
+    pending_request_for_result,
     resolve_required_capabilities,
-    validate_issue_implement_result,
-    validate_issue_readiness_result,
-    validate_pr_triage_result,
-    validate_pre_commit_review_result,
 )
 
 _ALL_CAPABILITIES = ("agent.research", "agent.review", "agent.edit", "host.git_mutation")
@@ -52,30 +45,7 @@ ADAPTER_CAPABILITIES: dict[tuple[str, str], frozenset[str]] = {
     ("claude", "noninteractive"): frozenset(_ALL_CAPABILITIES) - {"host.git_mutation"},
 }
 
-# Phases that perform externally visible mutations; recovery must verify before repeating.
-MUTATION_PHASES: dict[str, frozenset[str]] = {
-    ISSUE_IMPLEMENT_WORKFLOW_ID: frozenset({"commit", "push", "pr"}),
-}
 _MUTATION_OUTCOMES = frozenset({"completed", "already_completed"})
-_CLAUDE_MODES = ("terminal", "ide", "noninteractive")
-
-# Phases whose agent results are schema-validated (others are deterministic or mutation-only).
-_PayloadValidator = Callable[[dict[str, Any], WorkRequest], dict[str, Any]]
-
-
-def _validate_pr_triage(payload: dict[str, Any], request: WorkRequest) -> dict[str, Any]:
-    return validate_pr_triage_result(
-        payload, expected_repo=str(request.payload.get("repo")), expected_number=int(request.payload.get("number") or 0)
-    )
-
-
-_PHASE_VALIDATORS: dict[tuple[str, str], _PayloadValidator] = {
-    (PR_TRIAGE_WORKFLOW_ID, "triage"): _validate_pr_triage,
-    (ISSUE_READINESS_WORKFLOW_ID, "audit"): lambda p, _r: validate_issue_readiness_result(p),
-    (PRE_COMMIT_REVIEW_WORKFLOW_ID, "review"): lambda p, _r: validate_pre_commit_review_result(p),
-    (PRE_COMMIT_REVIEW_WORKFLOW_ID, "reverify"): lambda p, _r: validate_pre_commit_review_result(p),
-    (ISSUE_IMPLEMENT_WORKFLOW_ID, "implement"): lambda p, _r: validate_issue_implement_result(p),
-}
 
 
 def adapter_capabilities(harness: str, mode: str, granted: tuple[str, ...] | list[str] = ()) -> frozenset[str]:
@@ -106,8 +76,8 @@ def support_matrix() -> dict[str, dict[str, Any]]:
     return matrix
 
 
-def _mutation_phase(state: WorkflowState) -> bool:
-    return state.current_phase in MUTATION_PHASES.get(state.workflow_id, frozenset())
+def _mutation_phase(workflow_id: str, phase_id: str) -> bool:
+    return get_workflow_spec(workflow_id).phase(phase_id).mutates
 
 
 def _corroborate(
@@ -186,7 +156,7 @@ class WorkflowSession:
                 {
                     "request": r.to_dict(),
                     # Never repeat a completed external effect: check its outcome first.
-                    "verify_prior_outcome": r.phase_id in MUTATION_PHASES.get(state.workflow_id, frozenset()),
+                    "verify_prior_outcome": _mutation_phase(state.workflow_id, r.phase_id),
                 }
                 for r in pending
             ],
@@ -201,7 +171,9 @@ class WorkflowSession:
             if existing.phase_id == state.current_phase and existing.request_id not in done:
                 # Resume path: hand back the outstanding request instead of duplicating it.
                 return existing
-        if _mutation_phase(state) and any(r.phase_id == state.current_phase for r in state.requests):
+        if _mutation_phase(state.workflow_id, state.current_phase) and any(
+            r.phase_id == state.current_phase for r in state.requests
+        ):
             raise WorkflowProtocolError("mutation phase already has a completed request; advance the run")
         spec = get_workflow_spec(state.workflow_id)
         caps = required_capabilities if required_capabilities is not None else spec.required_capabilities
@@ -220,28 +192,24 @@ class WorkflowSession:
     ) -> dict[str, Any]:
         state = self.load(run_id)
         result = WorkResult.from_dict(result_value)
-        if any(r.request_id == result.request_id for r in state.results):
-            raise WorkflowProtocolError("duplicate result for an already completed request")
+        request = pending_request_for_result(state, result)
         _corroborate(
             result,
             declared_harness=self.harness,
             verify_transcripts=verify_transcripts,
             parent_transcript=parent_transcript,
         )
-        request = next((r for r in state.requests if r.request_id == result.request_id), None)
-        if request is None:
-            raise WorkflowProtocolError("result has no matching request")
+        phase_spec = get_workflow_spec(state.workflow_id).phase(request.phase_id)
         payload = dict(result.payload)
-        if request.phase_id in MUTATION_PHASES.get(state.workflow_id, frozenset()) and (
+        if phase_spec.mutates and (
             payload.get("outcome") not in _MUTATION_OUTCOMES or payload.get("verified") is not True
         ):
             raise WorkflowProtocolError(
                 "mutation result needs outcome 'completed'|'already_completed' with verified=true"
             )
-        validator = _PHASE_VALIDATORS.get((state.workflow_id, request.phase_id))
-        if validator is not None:
+        if phase_spec.validate is not None:
             try:
-                payload = validator(payload, request)
+                payload = phase_spec.validate(payload, request)
             except WorkflowProtocolError as exc:
                 raise WorkflowProtocolError(f"result payload failed validation: {exc}") from exc
         updated = WorkflowEngine.accept_result(state, replace(result, payload=payload))

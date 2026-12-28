@@ -450,7 +450,7 @@ def _validate_state_consistency(state: WorkflowState) -> None:
         raise WorkflowProtocolError("completed workflow state has unfinished work")
 
 
-def _pending_request_for_result(state: WorkflowState, result: WorkResult) -> WorkRequest:
+def pending_request_for_result(state: WorkflowState, result: WorkResult) -> WorkRequest:
     request = next((item for item in state.requests if item.request_id == result.request_id), None)
     if request is None:
         raise WorkflowProtocolError("result has no matching request correlation")
@@ -526,7 +526,7 @@ class WorkflowEngine:
     ) -> WorkflowState:
         _validate_state_consistency(state)
         result = WorkResult.from_dict(result.to_dict())
-        request = _pending_request_for_result(state, result)
+        request = pending_request_for_result(state, result)
         if state.status != "active" or request.phase_id != state.current_phase:
             raise WorkflowProtocolError("result does not match the active workflow phase")
         if not _same_request(result, request):
@@ -965,6 +965,21 @@ def resolve_required_capabilities(workflow_id: str, arguments: Any = None) -> tu
     return tuple(caps)
 
 
+def _validate_pr_triage_payload(payload: dict[str, Any], request: WorkRequest) -> dict[str, Any]:
+    return validate_pr_triage_result(
+        payload,
+        expected_repo=str(request.payload.get("repo")),
+        expected_number=int(request.payload.get("number") or 0),
+    )
+
+
+@dataclass(frozen=True)
+class Phase:
+    id: str
+    mutates: bool = False
+    validate: Callable[[dict[str, Any], WorkRequest], dict[str, Any]] | None = None
+
+
 @dataclass(frozen=True)
 class WorkflowSpec:
     workflow_id: str
@@ -975,6 +990,13 @@ class WorkflowSpec:
     result_schema: dict[str, Any]
     normalize_arguments: Callable[[Any], dict[str, Any]]
     host_scoped_reason: str | None = None
+    phase_specs: tuple[Phase, ...] = ()
+
+    def phase(self, phase_id: str) -> Phase:
+        for spec in self.phase_specs:
+            if spec.id == phase_id:
+                return spec
+        return Phase(id=phase_id)
 
 
 WORKFLOW_SPECS: dict[str, WorkflowSpec] = {
@@ -986,6 +1008,7 @@ WORKFLOW_SPECS: dict[str, WorkflowSpec] = {
         harness_targets=("antigravity", "claude"),
         result_schema=PR_TRIAGE_SCHEMA,
         normalize_arguments=normalize_pr_triage_arguments,
+        phase_specs=(Phase(id="triage", validate=_validate_pr_triage_payload),),
     ),
     ISSUE_READINESS_WORKFLOW_ID: WorkflowSpec(
         workflow_id=ISSUE_READINESS_WORKFLOW_ID,
@@ -995,6 +1018,7 @@ WORKFLOW_SPECS: dict[str, WorkflowSpec] = {
         harness_targets=("antigravity", "claude"),
         result_schema=ISSUE_READINESS_SCHEMA,
         normalize_arguments=normalize_issue_readiness_arguments,
+        phase_specs=(Phase(id="audit", validate=lambda p, _r: validate_issue_readiness_result(p)),),
     ),
     PRE_COMMIT_REVIEW_WORKFLOW_ID: WorkflowSpec(
         workflow_id=PRE_COMMIT_REVIEW_WORKFLOW_ID,
@@ -1004,6 +1028,10 @@ WORKFLOW_SPECS: dict[str, WorkflowSpec] = {
         harness_targets=("antigravity", "claude"),
         result_schema=PRE_COMMIT_REVIEW_SCHEMA,
         normalize_arguments=normalize_pre_commit_review_arguments,
+        phase_specs=(
+            Phase(id="review", validate=lambda p, _r: validate_pre_commit_review_result(p)),
+            Phase(id="reverify", validate=lambda p, _r: validate_pre_commit_review_result(p)),
+        ),
     ),
     ISSUE_IMPLEMENT_WORKFLOW_ID: WorkflowSpec(
         workflow_id=ISSUE_IMPLEMENT_WORKFLOW_ID,
@@ -1013,6 +1041,12 @@ WORKFLOW_SPECS: dict[str, WorkflowSpec] = {
         harness_targets=("antigravity", "claude"),
         result_schema=ISSUE_IMPLEMENT_SCHEMA,
         normalize_arguments=normalize_issue_implement_arguments,
+        phase_specs=(
+            Phase(id="implement", validate=lambda p, _r: validate_issue_implement_result(p)),
+            Phase(id="commit", mutates=True),
+            Phase(id="push", mutates=True),
+            Phase(id="pr", mutates=True),
+        ),
     ),
 }
 

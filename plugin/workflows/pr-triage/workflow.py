@@ -45,8 +45,10 @@ def _ensure_ag_importable() -> None:
 
 _ensure_ag_importable()
 from antigravity_guard import workflows as wf
+from antigravity_guard.workflow_adapter import WorkflowSession
 from antigravity_guard.workflow_engine import (
     PR_TRIAGE_SCHEMA,
+    PR_TRIAGE_WORKFLOW_ID,
     build_pr_triage_prompt,
     normalize_pr_triage_arguments,
     validate_pr_triage_result,
@@ -134,24 +136,31 @@ else:
 
     phase("Parallel 1-Turn PR Triage")
 
+    session = WorkflowSession(Path(WORKSPACES[0]), harness="antigravity", mode="run_workflow") if WORKSPACES else None
+    run_id: str | None = None
+    if session is not None:
+        state = session.start(PR_TRIAGE_WORKFLOW_ID, workflow_args)
+        session.advance(state.run_id)
+        run_id = state.run_id
+
     async def triage_one(pr: dict[str, Any]) -> dict[str, Any]:
         try:
-            prompt = build_pr_triage_prompt(
-                {
-                    "repo": pr["repo"],
-                    "number": pr["number"],
-                    "title": pr["title"],
-                    "branch": f"{pr['head']} -> {pr['base']}",
-                    "is_draft": pr["is_draft"],
-                    "ci_status": pr["ci_status"],
-                    "failed_checks": pr.get("failed_checks") or [],
-                    "review_decision": pr["review_decision"],
-                    "merge_state": pr["merge_state"],
-                    "files": pr.get("files") or [],
-                    "reviews": pr.get("reviews") or [],
-                    "recent_comments": pr.get("recent_comments") or [],
-                }
-            )
+            snapshot = {
+                "repo": pr["repo"],
+                "number": pr["number"],
+                "title": pr["title"],
+                "branch": f"{pr['head']} -> {pr['base']}",
+                "is_draft": pr["is_draft"],
+                "ci_status": pr["ci_status"],
+                "failed_checks": pr.get("failed_checks") or [],
+                "review_decision": pr["review_decision"],
+                "merge_state": pr["merge_state"],
+                "files": pr.get("files") or [],
+                "reviews": pr.get("reviews") or [],
+                "recent_comments": pr.get("recent_comments") or [],
+            }
+            request = session.issue_request(run_id, snapshot) if (session is not None and run_id is not None) else None
+            prompt = build_pr_triage_prompt(snapshot)
             res = await agent(
                 prompt,
                 schema=PR_TRIAGE_SCHEMA,
@@ -160,6 +169,23 @@ else:
                 model=model_tier,
             )
             validated = validate_pr_triage_result(res, expected_repo=pr["repo"], expected_number=pr["number"])
+            if session is not None and run_id is not None and request is not None:
+                agent_id = str(res.get("agent_id") or "")
+                if agent_id:
+                    session.submit(
+                        run_id,
+                        {
+                            "request_id": request.request_id,
+                            "run_id": run_id,
+                            "workflow_id": PR_TRIAGE_WORKFLOW_ID,
+                            "workflow_version": request.workflow_version,
+                            "phase_id": request.phase_id,
+                            "harness": "antigravity",
+                            "agent_id": agent_id,
+                            "evidence": {"harness": "antigravity", "agent_id": agent_id},
+                            "payload": validated,
+                        },
+                    )
             validated["ok"] = True
             return validated
         except Exception as exc:
