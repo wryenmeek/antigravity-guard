@@ -212,16 +212,24 @@ def _verify_finding(finding: dict[str, Any], repo_root: Path) -> list[str]:
     return errors
 
 
-def _verify_acceptance_criterion(ac: dict[str, Any], repo_root: Path) -> list[str]:
-    """Validates every acceptance criterion is IMPLEMENTED with fresh hash and existing AST symbols."""
+def _verify_criterion_claim(ac: dict[str, Any]) -> list[str]:
+    """Validates what a ledger says about a criterion, without the repository files: IMPLEMENTED, with an artifact."""
     ac_id = ac.get("id", "AC")
     status = str(ac.get("status") or "").upper()
     if status != "IMPLEMENTED":
         return [f"Acceptance criterion {ac_id} is not IMPLEMENTED (status={status!r})"]
-
-    rel_artifact = str(ac.get("artifact") or "").strip()
-    if not rel_artifact:
+    if not str(ac.get("artifact") or "").strip():
         return [f"AC {ac_id} is IMPLEMENTED but names no artifact to verify"]
+    return []
+
+
+def _verify_acceptance_criterion(ac: dict[str, Any], repo_root: Path) -> list[str]:
+    """Validates every acceptance criterion is IMPLEMENTED with fresh hash and existing AST symbols."""
+    claim_errors = _verify_criterion_claim(ac)
+    if claim_errors:
+        return claim_errors
+    ac_id = ac.get("id", "AC")
+    rel_artifact = str(ac["artifact"]).strip()
     artifact = (repo_root.resolve() / rel_artifact).resolve()
     if not artifact.is_relative_to(repo_root.resolve()) or not artifact.is_file():
         return [f"AC {ac_id} references missing artifact: {rel_artifact}"]
@@ -261,13 +269,17 @@ def _validate_subagent_field(
     return errors
 
 
-def _validate_ledger_entries(ledger_name: str, data: dict[str, Any], repo_root: Path) -> list[str]:
+def _validate_ledger_entries(
+    ledger_name: str, data: dict[str, Any], repo_root: Path, *, claims_only: bool = False
+) -> list[str]:
+    """Validates findings and criteria; `claims_only` skips every check that reads repository files."""
     errors: list[str] = []
     findings = data.get("findings", [])
     if isinstance(findings, list):
         for finding in findings:
             if isinstance(finding, dict):
-                errors.extend(_verify_finding(finding, repo_root))
+                checked = {**finding, "regression_test": ""} if claims_only else finding
+                errors.extend(_verify_finding(checked, repo_root))
 
     criteria = data.get("acceptance_criteria", [])
     if not isinstance(criteria, list) or not criteria:
@@ -275,8 +287,45 @@ def _validate_ledger_entries(ledger_name: str, data: dict[str, Any], repo_root: 
     else:
         for ac in criteria:
             if isinstance(ac, dict):
-                errors.extend(_verify_acceptance_criterion(ac, repo_root))
+                errors.extend(
+                    _verify_criterion_claim(ac) if claims_only else _verify_acceptance_criterion(ac, repo_root)
+                )
     return errors
+
+
+def _load_ledger(name: str, text: str, *, allow_seeded: bool) -> tuple[dict[str, Any] | None, list[str]]:
+    """Parses a ledger and checks its phase; the data is None when nothing is left to validate."""
+    try:
+        data = json.loads(text)
+    except json.JSONDecodeError as exc:
+        return None, [f"Malformed JSON in {name}: {exc}"]
+    if not isinstance(data, dict):
+        return None, [f"Audit ledger {name} must be a JSON object"]
+
+    phase = str(data.get("audit_phase") or "VERIFIED_COMPLETE").upper()
+    if phase == "SEEDED_OPEN":
+        return None, [] if allow_seeded else [f"{name} is still in `SEEDED_OPEN` phase"]
+    if phase != "VERIFIED_COMPLETE":
+        return None, [f"{name} has unknown audit_phase: {phase!r}"]
+    return data, []
+
+
+def _validate_committed_ledger(ledger_path: Path, repo_root: Path, pr_head: str | None) -> list[str]:
+    """Validates a ledger that is not in the checkout but may be in `pr_head`, the head commit of a pull request.
+
+    The checkout does not hold the pull request's files, so the checks that read files or transcripts are left out.
+    """
+    rel = ledger_path.relative_to(repo_root).as_posix()
+    text = _git.run_git_stdout(repo_root, "show", f"{pr_head}:{rel}") if pr_head else None
+    if text is None:
+        return [f"Missing issue audit ledger: {rel}"]
+    data, errors = _load_ledger(ledger_path.name, text, allow_seeded=False)
+    if data is None:
+        return errors
+    return [
+        *_validate_subagent_field(ledger_path.name, data, False, None),
+        *_validate_ledger_entries(ledger_path.name, data, repo_root, claims_only=True),
+    ]
 
 
 def validate_audit_ledger(
@@ -286,22 +335,14 @@ def validate_audit_ledger(
     allow_seeded: bool,
     verify_transcripts: bool,
     parent_transcript: Path | None,
+    pr_head: str | None = None,
 ) -> list[str]:
-    """Validates one `.infigraph/reviews/issue_<N>_audit.json` ledger file."""
+    """Validates one `.infigraph/reviews/issue_<N>_audit.json` ledger file, or its copy in commit `pr_head`."""
     if not ledger_path.is_file():
-        return [f"Missing issue audit ledger: {ledger_path.relative_to(repo_root)}"]
-    try:
-        data = json.loads(ledger_path.read_text(encoding="utf-8"))
-    except json.JSONDecodeError as exc:
-        return [f"Malformed JSON in {ledger_path.name}: {exc}"]
-    if not isinstance(data, dict):
-        return [f"Audit ledger {ledger_path.name} must be a JSON object"]
-
-    phase = str(data.get("audit_phase") or "VERIFIED_COMPLETE").upper()
-    if phase == "SEEDED_OPEN":
-        return [] if allow_seeded else [f"{ledger_path.name} is still in `SEEDED_OPEN` phase"]
-    if phase != "VERIFIED_COMPLETE":
-        return [f"{ledger_path.name} has unknown audit_phase: {phase!r}"]
+        return _validate_committed_ledger(ledger_path, repo_root, pr_head)
+    data, errors = _load_ledger(ledger_path.name, ledger_path.read_text(encoding="utf-8"), allow_seeded=allow_seeded)
+    if data is None:
+        return errors
 
     return [
         *_validate_subagent_field(ledger_path.name, data, verify_transcripts, parent_transcript),
@@ -349,26 +390,55 @@ def _read_ledger_phase(ledger: Path) -> str:
     return "UNKNOWN"
 
 
-def _select_target_ledgers(
-    repo_root: Path, issue_num: int | None, closed_ids: list[int], *, mode: str = "commit"
+def _is_active_ledger(repo_root: Path, ledger: Path) -> bool:
+    """True unless the ledger is a historical one: committed, clean and `VERIFIED_COMPLETE`."""
+    return _read_ledger_phase(ledger) != "VERIFIED_COMPLETE" or _is_ledger_dirty_or_branch_changed(repo_root, ledger)
+
+
+def _ledgers_of_pr(
+    repo_root: Path, ledgers: list[Path], pr_head: str, closing_text: str, *, closes_issues: bool
 ) -> list[Path]:
-    """Picks ledgers to verify. Closing keywords add targets; in strict mode they never narrow the full scan."""
+    """Keeps the local ledgers that can belong to the pull request with head commit `pr_head`.
+
+    Those are the ledgers that its commits change. Open ledgers also stay when one of them can be the unfinished audit
+    of this pull request: each one if it closes no issue, else those whose issue number is in `closing_text`. A
+    `pr_head` that is not in the local object store changes no ledger here; a git call that cannot run keeps every
+    ledger.
+    """
+    base = _find_default_merge_base(repo_root) or "HEAD"
+    diff = _git.run_git(repo_root, "diff", "--name-only", f"{base}...{pr_head}", "--", ".infigraph/reviews", timeout=5)
+    if diff is None:
+        return ledgers
+    changed = set(diff.stdout.splitlines()) if diff.returncode == 0 else set()
+    named = {f"issue_{num}_audit.json" for num in re.findall(r"\d+", closing_text)}
+    return [
+        ledger
+        for ledger in ledgers
+        if ledger.relative_to(repo_root).as_posix() in changed
+        or ((not closes_issues or ledger.name in named) and _read_ledger_phase(ledger) != "VERIFIED_COMPLETE")
+    ]
+
+
+def _select_target_ledgers(
+    repo_root: Path,
+    issue_num: int | None,
+    closed_ids: list[int],
+    *,
+    mode: str = "commit",
+    pr_head: str | None = None,
+    closing_text: str = "",
+) -> list[Path]:
+    """Picks ledgers to verify. Closing keywords add targets; in strict mode only `pr_head` narrows the full scan."""
     reviews_dir = repo_root / ".infigraph" / "reviews"
     if issue_num is not None:
         return [reviews_dir / f"issue_{issue_num}_audit.json"]
     closed = [reviews_dir / f"issue_{num}_audit.json" for num in closed_ids]
     if closed and mode != "strict":
         return closed
-    active = (
-        [
-            ledger
-            for ledger in sorted(reviews_dir.glob("issue_*_audit.json"))
-            if _read_ledger_phase(ledger) != "VERIFIED_COMPLETE"
-            or _is_ledger_dirty_or_branch_changed(repo_root, ledger)
-        ]
-        if reviews_dir.is_dir()
-        else []
-    )
+    ledgers = sorted(reviews_dir.glob("issue_*_audit.json"))
+    if pr_head is not None:
+        ledgers = _ledgers_of_pr(repo_root, ledgers, pr_head, closing_text, closes_issues=bool(closed))
+    active = [ledger for ledger in ledgers if _is_active_ledger(repo_root, ledger)]
     return list(dict.fromkeys([*active, *closed]))
 
 
@@ -395,6 +465,7 @@ def verify_issue_audits(
     transcript_path: str | Path | None = None,
     verify_transcripts: bool = True,
     extra_staged_paths: list[str] | None = None,
+    pr_head: str | None = None,
 ) -> tuple[bool, str]: ...
 
 
@@ -407,12 +478,17 @@ def verify_issue_audits(
     transcript_path: str | Path | None = None,
     verify_transcripts: bool = True,
     extra_staged_paths: list[str] | None = None,
+    pr_head: str | None = None,
 ) -> tuple[bool, str]:
     """Enforces `.infigraph/reviews/issue_<N>_audit.json` completeness per 3-rule activation.
 
     `closing_text` is any text that may carry GitHub closing keywords (a commit message, a PR body, or both).
     Its `Closes|Fixes|Resolves #<N>` references add target ledgers, and in `commit` mode it also carries the
     `Gate-3-Red: true` bootstrap marker. In `strict` mode it never narrows the full active-ledger scan.
+
+    `pr_head` (`strict` mode only) is the head commit of one pull request whose text is in `closing_text`. It limits
+    the scan to the ledgers of that pull request: see `_ledgers_of_pr`. A closed issue's ledger that is not in the
+    checkout is then read from that commit.
     """
     repo_root = _resolve_repo_root(cwd)
     closed_ids = extract_closed_issue_numbers(closing_text)
@@ -431,7 +507,9 @@ def verify_issue_audits(
         return True, "Bootstrap / Gate-3-Red commit allowed without closing issue audits."
 
     allow_seeded = mode == "commit" and not closed_ids and issue_num is None
-    targets = _select_target_ledgers(repo_root, issue_num, closed_ids, mode=mode)
+    targets = _select_target_ledgers(
+        repo_root, issue_num, closed_ids, mode=mode, pr_head=pr_head, closing_text=closing_text
+    )
     if not targets:
         if existing_ledgers and issue_num is None and not closed_ids:
             return True, "All active issue audit ledgers verified (clean historical ledgers skipped)."
@@ -447,6 +525,7 @@ def verify_issue_audits(
                 allow_seeded=allow_seeded,
                 verify_transcripts=verify_transcripts,
                 parent_transcript=parent_log,
+                pr_head=pr_head,
             )
         )
 

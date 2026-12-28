@@ -11,3 +11,7 @@ Pure git hooks cannot observe `read_file` or `invoke_subagent` tool calls needed
 ## Amendment: closing-keyword scope (#169)
 
 The `Closes|Fixes|Resolves #<N>` opt-in marker is read as GitHub reads it: the verbs also match `close[sd]`, `fix(e[sd])` and `resolve[sd]`. In `verify --pr --verify-issue-audits` the marker is read from the PR body as well as commit messages, and it adds target ledgers to the full strict scan without narrowing it. This widens the marker's reach and leaves the layered opt-in model unchanged.
+
+## Amendment: merge guard scope (#201)
+
+In a checkout with ledgers, the `PreToolUse` merge guard checks the ledgers of the pull request being merged: those of the issues it closes and those its commits change. The full strict scan blocked unrelated pull requests on a stale ledger from another session. The guard keeps the full scan where it cannot tell which ledgers are related: `git merge`, a pull request of a different repository, or an unknown head commit. A pull request that closes no issue is still denied while a ledger is open, and one that cannot be read is denied. The markers, the `verify` scan and the `Stop` hook are unchanged.
