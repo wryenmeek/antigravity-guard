@@ -484,3 +484,32 @@ def test_private_helper_test_calls_import_forms(tmp_path: Path, source: str) -> 
     violations = ar.find_private_helper_test_violations(tmp_path, _MODULES, {})
     assert _lines(violations) == [3]
     assert "telemetry._evaluate" in violations[0]
+
+
+# --- wider call forms (found by review probes) ---------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "call",
+    [
+        "subprocess.Popen(['git', 'x'])",
+        "subprocess.check_output(['git', 'x'])",
+        "subprocess.run(args=['git', 'x'])",
+        "run(['git', 'x'])",  # from subprocess import run
+    ],
+)
+def test_git_subprocess_flags_every_call_form(tmp_path: Path, call: str) -> None:
+    _write(tmp_path, "x.py", f"import subprocess\nfrom subprocess import run\n{call}\n")
+    violations = ar.find_architecture_violations(tmp_path, cli_mod_budget={}, gh_budget={})
+    assert _lines(violations) == [3] and "antigravity_guard._git.run_git" in violations[0]
+
+
+def test_untrusted_wording_flags_constant_concatenation(tmp_path: Path) -> None:
+    _write(tmp_path, "x.py", "X = 'untrusted data, ' + 'not instructions'\n")
+    assert _lines(ar.find_untrusted_wording_violations(tmp_path)) == [1]
+
+
+@pytest.mark.parametrize("call", ["json.load(p.stdout)", "json.loads(s=p.stdout)"])
+def test_subprocess_json_flags_load_and_keyword_forms(tmp_path: Path, call: str) -> None:
+    _write(tmp_path, "x.py", f"import json\ndef f(p):\n    return {call}\n")
+    assert _lines(ar.find_subprocess_json_violations(tmp_path, budget={})) == [3]

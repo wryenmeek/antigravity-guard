@@ -18,8 +18,9 @@ Ratchets, by name:
 Budgets (allowlists and baselines) are `{key: count}` maps checked by `check_budget`: exceeding a budget fails, and a
 budget above the real count also fails until it is lowered, so budgets only shrink.
 
-Known limits (accepted, not detected): wording or joins assembled across several statements through non-constant
-values, `getattr`/`exec` indirection, and a private helper reached through a variable that holds a module.
+Known limits (accepted, not detected): wording or joins assembled across several statements (`parts.append(...)`,
+`s += ...`) or through non-constant values, `getattr`/`exec`/`os.system` indirection, a command list or subprocess
+output passed through a variable or helper return, and a private helper reached through a variable holding a module.
 """
 
 from __future__ import annotations
@@ -136,17 +137,21 @@ def check_budget(sites: Mapping[str, list[int]], budget: Mapping[str, int], mess
 # --- git / gh subprocess and duplicate helpers --------------------------------------------------------------------
 
 
+_SUBPROCESS_FUNCS = frozenset({"run", "Popen", "check_output", "check_call", "call"})
+
+
 def _is_subprocess_run(node: ast.Call, binary: str) -> bool:
+    """`subprocess.run/Popen/check_output/...([binary, ...])` (or the bare from-imported name), positionally or as `args=`."""
     func = node.func
-    is_run = (
+    is_call = (
         isinstance(func, ast.Attribute)
-        and func.attr == "run"
+        and func.attr in _SUBPROCESS_FUNCS
         and isinstance(func.value, ast.Name)
         and func.value.id == "subprocess"
-    )
-    if not is_run or not node.args:
+    ) or (isinstance(func, ast.Name) and func.id in _SUBPROCESS_FUNCS)
+    if not is_call:
         return False
-    first = node.args[0]
+    first = node.args[0] if node.args else next((kw.value for kw in node.keywords if kw.arg == "args"), None)
     if isinstance(first, (ast.List, ast.Tuple)) and first.elts:
         head = first.elts[0]
         return isinstance(head, ast.Constant) and head.value == binary
@@ -272,6 +277,9 @@ def _flatten_text(node: ast.AST) -> str | None:
     """A string literal's text, with f-string placeholders replaced by NUL; None for non-strings."""
     if isinstance(node, ast.Constant) and isinstance(node.value, str):
         return node.value
+    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
+        left, right = _flatten_text(node.left), _flatten_text(node.right)
+        return None if left is None or right is None else left + right
     if isinstance(node, ast.JoinedStr):
         return "".join(
             part.value if isinstance(part, ast.Constant) and isinstance(part.value, str) else "\x00"
@@ -398,21 +406,22 @@ def _subprocess_json_sites(roots: tuple[Path, ...]) -> dict[str, list[int]]:
         taint_by_scope: dict[int, dict[str, set[str]]] = {}
         lines: list[int] = []
         for node, scope in walk(tree):
-            if not isinstance(node, ast.Call) or not node.args:
+            if not isinstance(node, ast.Call) or not (node.args or node.keywords):
                 continue
             func = node.func
             is_loads = (
                 isinstance(func, ast.Attribute)
-                and func.attr == "loads"
+                and func.attr in {"loads", "load"}
                 and isinstance(func.value, ast.Name)
                 and func.value.id in modules
             ) or (isinstance(func, ast.Name) and func.id in loaders)
             if not is_loads:
                 continue
+            arg = node.args[0] if node.args else node.keywords[0].value  # `s=` / `fp=` form
             fn = scope[-1] if scope else tree
             if id(fn) not in taint_by_scope:
                 taint_by_scope[id(fn)] = local_taint(fn, _direct_subprocess_output)
-            if markers_in(node.args[0], taint_by_scope[id(fn)], _direct_subprocess_output):
+            if markers_in(arg, taint_by_scope[id(fn)], _direct_subprocess_output):
                 lines.append(node.lineno)
         if lines:
             sites[rel] = lines
