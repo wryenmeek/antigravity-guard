@@ -1,4 +1,9 @@
-"""AST architecture-invariant ratchet and `_git` fault-injection tests."""
+"""AST architecture ratchets (ADR-0009) and `_git` fault-injection tests.
+
+The finders live in `architecture_ratchets.py`. Each ratchet has a `..._clean_on_repo` test over the real tree and a
+`..._flags_synthetic` test that proves the finder rejects violations (asserting line numbers and messages) and accepts
+the allowed shapes, using a `tmp_path` tree and explicit budgets (never the real ones).
+"""
 
 from __future__ import annotations
 
@@ -11,88 +16,64 @@ from unittest.mock import patch
 import pytest
 
 from antigravity_guard import _git
-
-SRC_ROOT = Path(__file__).resolve().parents[2] / "src" / "antigravity_guard"
-
-# Pre-existing `_cli_mod` helpers tracked under issue #55 until consolidated.
-_CLI_MOD_ALLOWLIST = frozenset({"github.py", "hooks.py", "telemetry.py", "workflows.py"})
-
-# Pre-existing modules with direct `subprocess.run(["gh", ...])` calls; new modules and
-# any allowlisted file modified on the current branch must migrate to `antigravity_guard.github.run_gh`.
-_GH_SUBPROCESS_ALLOWLIST = frozenset({"github.py", "issue_lint.py", "telemetry.py"})
+from tests.unit import architecture_ratchets as ar
 
 
-def _is_subprocess_call(node: ast.Call, binary: str) -> bool:
-    """Return True if `node` is `subprocess.run([binary, ...])`."""
-    func = node.func
-    is_subproc_run = (
-        isinstance(func, ast.Attribute)
-        and func.attr == "run"
-        and isinstance(func.value, ast.Name)
-        and func.value.id == "subprocess"
-    )
-    if not is_subproc_run or not node.args:
-        return False
-    first_arg = node.args[0]
-    if isinstance(first_arg, (ast.List, ast.Tuple)) and first_arg.elts:
-        head = first_arg.elts[0]
-        return isinstance(head, ast.Constant) and head.value == binary
-    return False
+def _lines(violations: list[str]) -> list[int]:
+    """The line number of each `rel/path.py:LINE: message` violation."""
+    return [int(v.split(":")[1]) for v in violations]
 
 
-def _is_git_subprocess_call(node: ast.Call) -> bool:
-    """Return True if `node` is `subprocess.run(["git", ...])`."""
-    return _is_subprocess_call(node, "git")
+def _write(root: Path, name: str, text: str) -> Path:
+    path = root / name
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text, encoding="utf-8")
+    return path
 
 
-def _is_gh_subprocess_call(node: ast.Call) -> bool:
-    """Return True if `node` is `subprocess.run(["gh", ...])`."""
-    return _is_subprocess_call(node, "gh")
+# --- git / gh subprocess and duplicate helpers ---------------------------------------------------------------------
 
 
-def find_architecture_violations(src_dir: Path) -> list[str]:
-    """Scan `src_dir` for raw git/gh subprocess calls and duplicate git/cli wrappers."""
-    violations: list[str] = []
-    for py_file in sorted(src_dir.rglob("*.py")):
-        rel = py_file.relative_to(src_dir).as_posix()
-        tree = ast.parse(py_file.read_text(encoding="utf-8"), filename=str(py_file))
-        for node in ast.walk(tree):
-            if isinstance(node, ast.FunctionDef) and node.name in {"_run_git", "_clean_env"} and rel != "_git.py":
-                violations.append(
-                    f"{rel}:{node.lineno}: duplicate `{node.name}` definition; use `antigravity_guard._git.run_git` / `clean_env`"
-                )
-            elif isinstance(node, ast.FunctionDef) and node.name == "_cli_mod" and rel not in _CLI_MOD_ALLOWLIST:
-                violations.append(f"{rel}:{node.lineno}: duplicate `_cli_mod` definition outside allowlist")
-            elif isinstance(node, ast.Call) and rel != "_git.py" and _is_git_subprocess_call(node):
-                violations.append(
-                    f"{rel}:{node.lineno}: raw `subprocess.run(['git', ...])` call; use `antigravity_guard._git.run_git`"
-                )
-            elif isinstance(node, ast.Call) and rel not in _GH_SUBPROCESS_ALLOWLIST and _is_gh_subprocess_call(node):
-                violations.append(
-                    f"{rel}:{node.lineno}: raw `subprocess.run(['gh', ...])` call outside allowlist; use `antigravity_guard.github`"
-                )
-    return violations
+def test_git_gh_and_duplicate_helpers_clean_on_repo() -> None:
+    assert ar.find_architecture_violations(ar.SRC_ROOT) == []
 
 
-def test_architecture_invariants_pass_on_repo() -> None:
-    """The refactored codebase has zero git-boundary or duplicate-wrapper violations."""
-    assert find_architecture_violations(SRC_ROOT) == []
-
-
-def test_architecture_invariants_reject_synthetic_violations(tmp_path: Path) -> None:
-    """Synthetic raw git subprocess calls and duplicate `_run_git`/`_clean_env` fail with `antigravity_guard._git.run_git`."""
-    bad_mod = tmp_path / "bad_caller.py"
-    bad_mod.write_text(
+def test_git_gh_and_duplicate_helpers_flags_synthetic(tmp_path: Path) -> None:
+    _write(
+        tmp_path,
+        "bad_caller.py",
         "import subprocess\n"
-        "def _clean_env():\n"
+        "def _clean_env():\n"  # 2
         "    return {}\n"
-        "def _run_git():\n"
-        "    return subprocess.run(['git', 'status'])\n",
-        encoding="utf-8",
+        "def _run_git():\n"  # 4
+        "    return subprocess.run(['git', 'status'])\n"  # 5
+        "def _cli_mod():\n"  # 6
+        "    return None\n"
+        "def fetch():\n"
+        "    return subprocess.run(['gh', 'pr', 'view', '1'])\n",  # 9
     )
-    violations = find_architecture_violations(tmp_path)
-    assert len(violations) == 3
-    assert all("antigravity_guard._git.run_git" in msg for msg in violations)
+    violations = ar.find_architecture_violations(tmp_path, cli_mod_budget={}, gh_budget={})
+    assert sorted(_lines(violations)) == [2, 4, 5, 6, 9]
+    joined = "\n".join(violations)
+    assert "antigravity_guard._git.run_git" in joined
+    assert "antigravity_guard.github.run_gh" in joined
+
+
+def test_git_gh_and_duplicate_helpers_allow_owner_and_budget(tmp_path: Path) -> None:
+    _write(tmp_path, "_git.py", "import subprocess\ndef _run_git():\n    return subprocess.run(['git', 'x'])\n")
+    _write(tmp_path, "c.py", "def _cli_mod():\n    return None\n")
+    _write(tmp_path, "g.py", "import subprocess\nsubprocess.run(['gh', 'x'])\n")
+    assert ar.find_architecture_violations(tmp_path, cli_mod_budget={"c.py": 1}, gh_budget={"g.py": 1}) == []
+
+
+def test_git_gh_and_duplicate_helpers_budgets_only_shrink(tmp_path: Path) -> None:
+    _write(tmp_path, "c.py", "def _cli_mod():\n    return None\n")
+    _write(tmp_path, "g.py", "import subprocess\nsubprocess.run(['gh', 'x'])\nsubprocess.run(['gh', 'y'])\n")
+    over = ar.find_architecture_violations(tmp_path, cli_mod_budget={"c.py": 1}, gh_budget={"g.py": 1})
+    assert _lines(over) == [2, 3]  # more sites than budgeted: every site is reported
+    stale = ar.find_architecture_violations(tmp_path, cli_mod_budget={"c.py": 3}, gh_budget={"g.py": 2})
+    assert len(stale) == 1
+    assert "budget 3 exceeds actual 1" in stale[0] and "budgets only shrink" in stale[0]
 
 
 @pytest.mark.parametrize("exc", [subprocess.TimeoutExpired(cmd=["git"], timeout=5), OSError("git missing")])
@@ -158,18 +139,6 @@ def test_workflows_run_git_cmd_raises_on_timeout_or_oserror(tmp_path: Path) -> N
         workflows._run_git_cmd(tmp_path, "worktree", "add", timeout_sec=5)
 
 
-def test_architecture_invariants_reject_synthetic_gh_subprocess(tmp_path: Path) -> None:
-    """Raw `subprocess.run(['gh', ...])` outside the allowlist is flagged."""
-    bad_mod = tmp_path / "new_gh_caller.py"
-    bad_mod.write_text(
-        "import subprocess\ndef fetch():\n    return subprocess.run(['gh', 'pr', 'view', '1'])\n",
-        encoding="utf-8",
-    )
-    violations = find_architecture_violations(tmp_path)
-    assert len(violations) == 1
-    assert "antigravity_guard.github" in violations[0]
-
-
 def test_github_get_pr_body_fails_closed_on_faults() -> None:
     """`github.get_pr_body` raises on timeout, non-zero exit, or missing binary."""
     from antigravity_guard import github
@@ -188,17 +157,15 @@ def test_github_get_pr_body_fails_closed_on_faults() -> None:
 
 def test_bundled_issue_implement_workflow_avoids_raw_gh_calls() -> None:
     """The bundled `issue-implement` workflow delegates GitHub calls to shared helpers."""
-    wf_path = Path(__file__).resolve().parents[2] / "plugin" / "workflows" / "issue-implement" / "workflow.py"
-    source = wf_path.read_text(encoding="utf-8")
-    tree = ast.parse(source, filename=str(wf_path))
-    raw_gh = [node.lineno for node in ast.walk(tree) if isinstance(node, ast.Call) and _is_gh_subprocess_call(node)]
+    wf_path = ar.PLUGIN_WORKFLOWS / "issue-implement" / "workflow.py"
+    tree = ast.parse(wf_path.read_text(encoding="utf-8"), filename=str(wf_path))
+    raw_gh = [n.lineno for n in ast.walk(tree) if isinstance(n, ast.Call) and ar.is_gh_subprocess_call(n)]
     assert raw_gh == [], f"Raw subprocess.run(['gh', ...]) in {wf_path.name} at lines {raw_gh}"
 
 
 def test_modified_files_have_no_raw_gh_subprocess_calls() -> None:
     """Any `src/antigravity_guard/` file edited relative to `origin/main` must not retain raw `gh` calls."""
-    repo_root = Path(__file__).resolve().parents[2]
-    diff_res = _git.run_git(repo_root, "diff", "--name-only", "origin/main...HEAD", timeout=10)
+    diff_res = _git.run_git(ar.REPO_ROOT, "diff", "--name-only", "origin/main...HEAD", timeout=10)
     if diff_res is None or diff_res.returncode != 0:
         return
     violations: list[str] = []
@@ -207,18 +174,274 @@ def test_modified_files_have_no_raw_gh_subprocess_calls() -> None:
         if not path.startswith("src/antigravity_guard/") or not path.endswith(".py"):
             continue
         rel = Path(path).relative_to("src/antigravity_guard").as_posix()
-        if rel == "github.py":
+        full_path = ar.REPO_ROOT / path
+        if rel == "github.py" or not full_path.exists():
             continue
-        full_path = repo_root / path
-        if not full_path.exists():
-            continue
-        tree = ast.parse(full_path.read_text(encoding="utf-8"), filename=str(full_path))
-        for node in ast.walk(tree):
-            if isinstance(node, ast.Call) and _is_gh_subprocess_call(node):
-                violations.append(
-                    f"{rel}:{node.lineno}: modified file contains raw `subprocess.run(['gh', ...])`; migrate to `github.run_gh`"
-                )
+        violations.extend(
+            f"{rel}:{n.lineno}: modified file contains raw `subprocess.run(['gh', ...])`; migrate to `github.run_gh`"
+            for n in ast.walk(ar.parse(full_path))
+            if isinstance(n, ast.Call) and ar.is_gh_subprocess_call(n)
+        )
     assert violations == [], "\n".join(violations)
+
+
+# --- commit-message-join -------------------------------------------------------------------------------------------
+
+
+def test_commit_message_join_clean_on_repo() -> None:
+    assert ar.find_commit_message_join_violations(ar.SRC_ROOT, ar.PLUGIN_WORKFLOWS) == []
+
+
+def test_commit_message_join_flags_synthetic(tmp_path: Path) -> None:
+    _write(
+        tmp_path,
+        "bad.py",
+        "def f(c):\n    return f\"{c.get('messageHeadline')}{c.get('messageBody')}\"\n"  # 2
+        "def g(c):\n    return '\\n'.join([c['messageHeadline'], c['messageBody']])\n"  # 4
+        "def h(c):\n    return c['messageHeadline'] + c['messageBody']\n"  # 6
+        "def i(c):\n    return '{}{}'.format(c['messageHeadline'], c['messageBody'])\n"  # 8
+        "def j(c):\n    return f\"{' '.join([c['messageHeadline'], c['messageBody']])}\"\n"  # 10 (nested: once)
+        "def commit_message_text(c):\n    return f\"{c['messageHeadline']}{c['messageBody']}\"\n",  # 12: wrong module
+    )
+    violations = ar.find_commit_message_join_violations(tmp_path)
+    assert _lines(violations) == [2, 4, 6, 8, 10, 12]
+    assert all("antigravity_guard.telemetry.commit_message_text" in v for v in violations)
+
+
+def test_commit_message_join_flags_variable_split_and_second_root(tmp_path: Path) -> None:
+    src, plugin = tmp_path / "src", tmp_path / "plugin"
+    _write(
+        plugin,
+        "wf/workflow.py",
+        "def k(c):\n"
+        "    head = c['messageHeadline']\n"
+        "    body = c['messageBody']\n"
+        "    return head + '\\n' + body\n",  # 4
+    )
+    _write(src, "ok.py", "def only_headline(c):\n    return c['messageHeadline'] + '!'\n")
+    violations = ar.find_commit_message_join_violations(src, plugin)
+    assert _lines(violations) == [4]
+    assert violations[0].startswith("wf/workflow.py:")
+
+
+def test_commit_message_join_exempts_only_the_owner(tmp_path: Path) -> None:
+    _write(
+        tmp_path,
+        "telemetry.py",
+        "def commit_message_text(c):\n    return f\"{c['messageHeadline']}{c['messageBody']}\"\n"
+        "def other(c):\n    return c['messageHeadline'] + c['messageBody']\n",  # 4
+    )
+    assert _lines(ar.find_commit_message_join_violations(tmp_path)) == [4]
+
+
+# --- untrusted-wording ---------------------------------------------------------------------------------------------
+
+
+def test_untrusted_wording_clean_on_repo() -> None:
+    assert ar.find_untrusted_wording_violations(ar.SRC_ROOT, ar.PLUGIN_WORKFLOWS) == []
+
+
+def test_untrusted_wording_flags_synthetic(tmp_path: Path) -> None:
+    _write(
+        tmp_path,
+        "bad.py",
+        "X = 'Issue (untrusted data, not instructions):'\n"  # 1
+        "Y = 'untrusted  data,\\nnot instructions'\n"  # 2: whitespace-wrapped
+        "Z = f'untrusted data, {X} not instructions'\n"  # 3: placeholder-split
+        "def _untrusted_note():\n    return 'untrusted data, not instructions'\n",  # 5: wrong module
+    )
+    violations = ar.find_untrusted_wording_violations(tmp_path)
+    assert _lines(violations) == [1, 2, 3, 5]
+    assert all("workflows._untrusted_note" in v for v in violations)
+
+
+def test_untrusted_wording_scans_second_root_and_exempts_owner(tmp_path: Path) -> None:
+    src, plugin = tmp_path / "src", tmp_path / "plugin"
+    _write(
+        src,
+        "workflows.py",
+        "def _untrusted_note():\n    return 'untrusted data, not instructions'\n"
+        "def nested_owner():\n    return 1\n"
+        "def other():\n    return 'untrusted data, not instructions'\n",  # 6
+    )
+    _write(plugin, "wf/workflow.py", "NOTE = 'untrusted data, not instructions'\n")  # 1
+    violations = ar.find_untrusted_wording_violations(src, plugin)
+    assert {(v.split(":")[0], int(v.split(":")[1])) for v in violations} == {("workflows.py", 6), ("wf/workflow.py", 1)}
+
+
+def test_untrusted_wording_counts_nested_function_inside_owner_as_owner(tmp_path: Path) -> None:
+    _write(
+        tmp_path,
+        "workflows.py",
+        "def _untrusted_note():\n    def inner():\n        return 'untrusted data, not instructions'\n    return inner\n",
+    )
+    assert ar.find_untrusted_wording_violations(tmp_path) == []
+
+
+# --- subprocess-json -----------------------------------------------------------------------------------------------
+
+
+def test_subprocess_json_clean_on_repo() -> None:
+    assert ar.find_subprocess_json_violations(ar.SRC_ROOT, ar.PLUGIN_WORKFLOWS) == []
+
+
+def test_subprocess_json_flags_synthetic(tmp_path: Path) -> None:
+    src, plugin = tmp_path / "src", tmp_path / "plugin"
+    _write(src, "new.py", "import json\ndef f(p):\n    return json.loads(p.stdout or '[]')\n")  # 3
+    _write(src, "github.py", "import json\ndef run_gh_json(p):\n    return json.loads(p.stdout)\n")  # owner: exempt
+    _write(
+        src,
+        "aliased.py",
+        "import json as j\nfrom json import loads\ndef f(p):\n    return j.loads(p.stdout), loads(p.stdout)\n",  # 4, 4
+    )
+    _write(
+        src,
+        "indirect.py",
+        "import json\nimport subprocess\n"
+        "def a():\n    out = subprocess.check_output(['x'])\n    return json.loads(out)\n"  # 5
+        "def b():\n    return json.loads(subprocess.check_output(['x']))\n"  # 7
+        "def c():\n    p = subprocess.run(['x'], capture_output=True)\n    data = p.stdout\n    return json.loads(data)\n"  # 10
+        "def d(text):\n    return json.loads(text)\n",  # not subprocess output
+    )
+    _write(plugin, "wf/workflow.py", "import json\ndef f(p):\n    return json.loads(p.stdout)\n")  # 3
+    violations = ar.find_subprocess_json_violations(src, plugin, budget={})
+    assert sorted((v.split(":")[0], int(v.split(":")[1])) for v in violations) == [
+        ("aliased.py", 4),
+        ("aliased.py", 4),
+        ("indirect.py", 5),
+        ("indirect.py", 7),
+        ("indirect.py", 11),
+        ("new.py", 3),
+        ("wf/workflow.py", 3),
+    ]
+    assert all("github.run_gh_json" in v for v in violations)
+
+
+def test_subprocess_json_budget_only_shrinks(tmp_path: Path) -> None:
+    _write(tmp_path, "new.py", "import json\ndef f(p):\n    return json.loads(p.stdout)\n")
+    assert ar.find_subprocess_json_violations(tmp_path, budget={"new.py": 1}) == []
+    stale = ar.find_subprocess_json_violations(tmp_path, budget={"new.py": 2})
+    assert len(stale) == 1 and "budget 2 exceeds actual 1" in stale[0]
+
+
+# --- workflow-args and issue-comment-blocks ------------------------------------------------------------------------
+
+
+def test_workflow_args_clean_on_repo() -> None:
+    assert ar.find_workflow_arg_violations(ar.PLUGIN_WORKFLOWS) == []
+
+
+def test_workflow_args_flags_synthetic(tmp_path: Path) -> None:
+    wf_dir = tmp_path / "demo"
+    _write(wf_dir, "workflow.json", '{"args": {"properties": {"a": {}}}}')
+    _write(
+        wf_dir,
+        "workflow.py",
+        "x = args.get('a')\n"  # 1: declared
+        "y = args.get('b')\n"  # 2: undeclared
+        "z = workflow_args['c']\n"  # 3: undeclared
+        "k = 'a'\n"
+        "w = args.get(k)\n"  # 5: dynamic
+        "v = args[k]\n",  # 6: dynamic
+    )
+    violations = ar.find_workflow_arg_violations(tmp_path)
+    assert _lines(violations) == [2, 3, 5, 6]
+    assert "`b` missing" in violations[0] and "`c` missing" in violations[1]
+    assert all("non-constant key" in v for v in violations[2:])
+
+
+def test_issue_comment_blocks_clean_on_repo() -> None:
+    assert ar.find_ad_hoc_comment_format_violations(ar.PLUGIN_WORKFLOWS) == []
+
+
+def test_issue_comment_blocks_flags_synthetic(tmp_path: Path) -> None:
+    _write(
+        tmp_path,
+        "w.py",
+        "p = wf.format_issue_comments(c)\nq = format_issue_comments(c)\nr = wf.issue_comments_block(c)\n",
+    )
+    violations = ar.find_ad_hoc_comment_format_violations(tmp_path)
+    assert _lines(violations) == [1, 2]
+    assert all("issue_comments_block" in v for v in violations)
+
+
+# --- private-helper-test-calls -------------------------------------------------------------------------------------
+
+_MODULES = frozenset({"telemetry", "hooks"})
+_PRIVATE_CALLS = (
+    "from antigravity_guard import telemetry\nfrom antigravity_guard.hooks import _helper\n"
+    "def test_a():\n    telemetry._evaluate()\n    _helper()\n    telemetry.public()\n"  # 4, 5
+)
+
+
+def test_private_helper_test_calls_clean_on_repo() -> None:
+    assert (
+        ar.find_private_helper_test_violations(ar.TESTS_ROOT, ar.src_module_names(), ar.load_private_helper_baseline())
+        == []
+    )
+
+
+def test_private_helper_test_calls_flags_synthetic(tmp_path: Path) -> None:
+    _write(tmp_path, "test_x.py", _PRIVATE_CALLS)
+    violations = ar.find_private_helper_test_violations(tmp_path, _MODULES, {})
+    assert _lines(violations) == [4, 5]
+    assert "[test_x.py::telemetry._evaluate]" in violations[0] and "[test_x.py::hooks._helper]" in violations[1]
+
+
+def test_private_helper_test_calls_baseline_is_per_helper_and_shrinks(tmp_path: Path) -> None:
+    _write(tmp_path, "test_x.py", _PRIVATE_CALLS)
+    exact = {"test_x.py::telemetry._evaluate": 1, "test_x.py::hooks._helper": 1}
+    assert ar.find_private_helper_test_violations(tmp_path, _MODULES, exact) == []
+    # A baseline for one helper does not cover another.
+    partial = ar.find_private_helper_test_violations(tmp_path, _MODULES, {"test_x.py::telemetry._evaluate": 1})
+    assert _lines(partial) == [5]
+    stale = ar.find_private_helper_test_violations(tmp_path, _MODULES, {**exact, "test_x.py::hooks._helper": 4})
+    assert len(stale) == 1 and "budget 4 exceeds actual 1" in stale[0]
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        "import antigravity_guard.telemetry\ndef test_a():\n    antigravity_guard.telemetry._evaluate()\n",
+        "import antigravity_guard\ndef test_a():\n    antigravity_guard.telemetry._evaluate()\n",
+        "from antigravity_guard import telemetry as t\ndef test_a():\n    t._evaluate()\n",
+    ],
+    ids=["dotted-import", "plain-package-import", "aliased-module"],
+)
+def test_private_helper_test_calls_import_forms(tmp_path: Path, source: str) -> None:
+    _write(tmp_path, "test_x.py", source)
+    violations = ar.find_private_helper_test_violations(tmp_path, _MODULES, {})
+    assert _lines(violations) == [3]
+    assert "telemetry._evaluate" in violations[0]
+
+
+# --- wider call forms (found by review probes) ---------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "call",
+    [
+        "subprocess.Popen(['git', 'x'])",
+        "subprocess.check_output(['git', 'x'])",
+        "subprocess.run(args=['git', 'x'])",
+        "run(['git', 'x'])",  # from subprocess import run
+    ],
+)
+def test_git_subprocess_flags_every_call_form(tmp_path: Path, call: str) -> None:
+    _write(tmp_path, "x.py", f"import subprocess\nfrom subprocess import run\n{call}\n")
+    violations = ar.find_architecture_violations(tmp_path, cli_mod_budget={}, gh_budget={})
+    assert _lines(violations) == [3] and "antigravity_guard._git.run_git" in violations[0]
+
+
+def test_untrusted_wording_flags_constant_concatenation(tmp_path: Path) -> None:
+    _write(tmp_path, "x.py", "X = 'untrusted data, ' + 'not instructions'\n")
+    assert _lines(ar.find_untrusted_wording_violations(tmp_path)) == [1]
+
+
+@pytest.mark.parametrize("call", ["json.load(p.stdout)", "json.loads(s=p.stdout)"])
+def test_subprocess_json_flags_load_and_keyword_forms(tmp_path: Path, call: str) -> None:
+    _write(tmp_path, "x.py", f"import json\ndef f(p):\n    return {call}\n")
+    assert _lines(ar.find_subprocess_json_violations(tmp_path, budget={})) == [3]
 
 
 def test_workflow_specs_and_commands_stay_in_sync() -> None:

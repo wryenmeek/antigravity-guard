@@ -22,6 +22,10 @@ _Avoid_: managed repo, tracked repo, guarded repo
 A plugin-shipped orchestration workflow that performs deterministic local pre-work before fanning out isolated child agents, keeping heavy read-only, review, or end-to-end implementation and shipping work out of the parent conversation context.
 _Avoid_: bare workflow, legacy workflow, ad-hoc script
 
+**Single-Owner Seam**:
+One canonical helper that every call site must route through, enforced by an AST ratchet so a second copy of the logic fails the test suite instead of drifting.
+_Avoid_: boundary
+
 ### Provenance & Receipts
 
 **Commit Receipt**:
