@@ -57,6 +57,11 @@ def parse_github_slug(remote_url: str | None) -> str | None:
     return f"{owner}/{repo}"
 
 
+def detect_origin_slug(repo_path: Path) -> str | None:
+    """Read `owner/repo` from the local `origin` URL, with no network call."""
+    return parse_github_slug(_git.run_git_stdout(repo_path, "config", "--get", "remote.origin.url"))
+
+
 def detect_repo_slug(repo_path: Path, timeout_sec: int = 15) -> str | None:
     """Detect `owner/repo` for a local git checkout using `github.get_repo_owner_and_name`."""
     owner, repo = github.get_repo_owner_and_name(cwd=str(repo_path), timeout=timeout_sec)
@@ -848,6 +853,33 @@ def format_issue_comments(comments: list[dict[str, Any]], *, max_chars: int = IS
     if len(joined) > max_chars:
         return joined[:max_chars] + "\n... [truncated]"
     return joined
+
+
+def _is_reopened(repo_slug: str, issue_num: int, timeout_sec: int) -> bool:
+    try:
+        data = github.run_gh_json(["gh", "api", f"repos/{repo_slug}/issues/{int(issue_num)}"], timeout=timeout_sec)
+    except RuntimeError:
+        return False
+    return isinstance(data, dict) and data.get("state_reason") == "reopened"
+
+
+def find_landed_work(
+    repo_path: Path, repo_slug: str, issue_num: int, base_branch: str, *, timeout_sec: int = 30
+) -> tuple[str | None, list[str]]:
+    """Look on the base branch for work that already landed for an open issue, before a worktree or agent exists.
+
+    Returns `(closing_commit, mentions)`. `closing_commit` closes the issue on `origin/<base>`; it is `None` for an
+    issue that was reopened after that. `mentions` lists other recent commits that name the issue.
+    """
+    _run_git_cmd(repo_path, "fetch", "origin", base_branch, timeout_sec=timeout_sec)
+    ref = f"origin/{base_branch}"
+    closing = issue_audit.find_closing_commits(repo_path, [int(issue_num)], ref, timeout=timeout_sec).get(issue_num)
+    if closing and _is_reopened(repo_slug, issue_num, timeout_sec):
+        closing = None
+    grep = f"--grep=#{int(issue_num)}([^0-9]|$)"
+    log_args = ("log", "--extended-regexp", grep, "-n", "5", "--format=%h %s", ref, "--")
+    mentions = _git.run_git_stdout(repo_path, *log_args, timeout=timeout_sec, errors="replace")
+    return closing, mentions.splitlines() if mentions else []
 
 
 def make_issue_branch_name(issue: dict[str, Any], *, prefix: str | None = None) -> str:

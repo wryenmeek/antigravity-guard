@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import subprocess
 import sys
 from pathlib import Path
 from typing import Any
@@ -226,3 +227,52 @@ def test_bootstrap_env_false_skips_the_install_command(repo: Path) -> None:
     run = ImplementRun(repo)
     run.execute({"bootstrap_env": False})
     assert "Closes #42" in run.pr_body
+
+
+def _land_on_main(repo: Path, message: str) -> None:
+    git(repo, "commit", "-q", "--allow-empty", "-m", message)
+    git(repo, "push", "-q", "origin", "main")
+
+
+class LandedRun(ImplementRun):
+    """`ImplementRun` with a GitHub `state_reason` for the issue."""
+
+    state_reason: str | None = None
+
+    def gh(self, cmd: list[str]) -> subprocess.CompletedProcess[str]:
+        if cmd[1:3] == ["api", "repos/o/r/issues/42"]:
+            return subprocess.CompletedProcess(cmd, 0, json.dumps({"state_reason": self.state_reason}), "")
+        return super().gh(cmd)
+
+
+def test_landed_issue_stops_before_worktree_and_agents(repo: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    _land_on_main(repo, "feat: return 2 (#50)\n\nCloses #42")
+    run = LandedRun(repo)
+    run.execute()
+    out = capsys.readouterr().out
+    assert "already_landed" in out and "feat: return 2 (#50)" in out
+    assert run.agents == [] and not run.worktree.exists()
+
+
+def test_reopened_issue_is_implemented_again(repo: Path) -> None:
+    _land_on_main(repo, "feat: return 2 (#50)\n\nCloses #42")
+    run = LandedRun(repo)
+    run.state_reason = "reopened"
+    run.execute()
+    assert "Closes #42" in run.pr_body
+
+
+def test_commit_that_only_mentions_the_issue_is_shown_to_the_implementer(repo: Path) -> None:
+    _land_on_main(repo, "feat: first slice (#50)\n\nPart of #42")
+    _land_on_main(repo, "feat: other work\n\nCloses #421")
+    prompts: list[str] = []
+
+    class Recorded(LandedRun):
+        def _reply(self, role: str, prompt: str) -> dict[str, Any]:
+            prompts.append(prompt)
+            return super()._reply(role, prompt)
+
+    run = Recorded(repo)
+    run.execute()
+    assert "Closes #42" in run.pr_body
+    assert "feat: first slice (#50)" in prompts[0] and "feat: other work" not in prompts[0]

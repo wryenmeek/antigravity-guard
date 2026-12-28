@@ -221,6 +221,8 @@ else:
     branch_name = wf.make_issue_branch_name(issue, prefix=branch_prefix)
     resolved_base = base_branch_arg or wf.detect_default_branch(repo_path)
 
+    closing_commit, mentioning_commits = wf.find_landed_work(repo_path, repo_slug, num, resolved_base)
+
     log(
         f"Selected #{num}: {title} | branch={branch_name} | lint_ok={lint_info.get('ok')} | issue_skills={issue_skills}"
     )
@@ -238,6 +240,22 @@ else:
                 }
             )
         )
+    elif closing_commit:
+        print(
+            wf.format_issue_implement_markdown(
+                {
+                    "issue_number": num,
+                    "title": title,
+                    "status": "already_landed",
+                    "branch": branch_name,
+                    "base_branch": resolved_base,
+                    "error": (
+                        f"`origin/{resolved_base}` already has a commit that closes #{num}: {closing_commit}. "
+                        f"Close the issue, or reopen it after closing if work remains, then run again."
+                    ),
+                }
+            )
+        )
     elif dry_run:
         print(
             wf.format_issue_implement_markdown(
@@ -252,6 +270,7 @@ else:
         )
         print(f"\n- **Existing referenced paths:** {path_check['existing']}")
         print(f"- **Missing referenced paths:** {path_check['missing']}")
+        print(f"- **Commits that mention the issue:** {mentioning_commits}")
         print(f"- **Issue review skills:** {combined_extra_skills}")
         print(f"- **Lint passed:** {lint_info.get('ok', 'n/a')}")
     else:
@@ -291,6 +310,8 @@ else:
             f"Labels: {labels}\n"
             f"Existing referenced paths: {path_check['existing']}\n"
             f"Missing referenced paths: {path_check['missing']}\n"
+            f"Commits on `{resolved_base}` that mention this issue (check first whether they already did the work; "
+            f"if nothing is left, change no files): {mentioning_commits}\n"
             f"Required/advisory review skills: {combined_extra_skills}\n"
             f"Pre-check commands to pass:\n{precheck_hint}\n\n"
             f"Issue body:\n---\n{body[:12000]}\n---\n\n"
