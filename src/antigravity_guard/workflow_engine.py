@@ -199,45 +199,11 @@ def normalize_pr_triage_arguments(value: Any) -> dict[str, Any]:
     }
 
 
-def new_pr_triage_state(repository_id: str, arguments: Any) -> WorkflowState:
-    canonical_args = normalize_pr_triage_arguments(arguments)
-    return WorkflowEngine.create_state(
-        repository_id=repository_id,
-        workflow_id=PR_TRIAGE_WORKFLOW_ID,
-        workflow_version=PR_TRIAGE_WORKFLOW_VERSION,
-        arguments=canonical_args,
-        phases=PR_TRIAGE_PHASES,
-    )
-
-
 def _normalize_pr_snapshot(value: Mapping[str, Any]) -> dict[str, Any]:
     snapshot = _json_object(dict(value), "PR snapshot")
     _string(snapshot.get("repo"), "PR snapshot repo")
     _bounded_integer(snapshot.get("number"), "PR snapshot number", 2**31 - 1)
     return snapshot
-
-
-def issue_pr_triage_request(state: WorkflowState, snapshot: Mapping[str, Any]) -> tuple[WorkflowState, WorkRequest]:
-    if state.workflow_id != PR_TRIAGE_WORKFLOW_ID or state.workflow_version != PR_TRIAGE_WORKFLOW_VERSION:
-        raise WorkflowProtocolError("workflow state is not a supported PR triage run")
-    normalized_snapshot = _normalize_pr_snapshot(snapshot)
-    return WorkflowEngine.issue_request(
-        state,
-        normalized_snapshot,
-        required_capabilities=("agent.research",),
-    )
-
-
-def accept_pr_triage_result(state: WorkflowState, result: WorkResult) -> WorkflowState:
-    request = next((item for item in state.requests if item.request_id == result.request_id), None)
-    if request is None:
-        raise WorkflowProtocolError("result has no matching PR triage request")
-    payload = validate_pr_triage_result(
-        result.payload,
-        expected_repo=request.payload["repo"],
-        expected_number=request.payload["number"],
-    )
-    return WorkflowEngine.accept_result(state, replace(result, payload=payload))
 
 
 def build_pr_triage_prompt(pr: Mapping[str, Any]) -> str:

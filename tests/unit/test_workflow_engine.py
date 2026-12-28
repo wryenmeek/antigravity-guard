@@ -18,10 +18,8 @@ from antigravity_guard.workflow_engine import (
     WorkflowRunStore,
     WorkflowState,
     WorkResult,
-    accept_pr_triage_result,
     build_pr_triage_prompt,
-    issue_pr_triage_request,
-    new_pr_triage_state,
+    build_workflow_state,
     normalize_pr_triage_arguments,
     validate_pr_triage_result,
 )
@@ -121,20 +119,24 @@ def test_pr_triage_contract_builds_stable_prompt_and_validates_results():
         "recommended_action": "ready-to-merge",
         "blockers": [],
     }
-    state = new_pr_triage_state("repo-id", {"repos": ["org/repo"]})
+    state = build_workflow_state("repo-id", "pr-triage", {"repos": ["org/repo"]})
     state = WorkflowEngine.advance_phase(state)
-    state, request = issue_pr_triage_request(state, {"repo": "org/repo", "number": 42, "title": "Fix it"})
+    state, request = WorkflowEngine.issue_request(
+        state,
+        {"repo": "org/repo", "number": 42, "title": "Fix it"},
+        required_capabilities=("agent.research",),
+    )
     assert request.required_capabilities == ("agent.research",)
     assert request.payload["number"] == 42
     ant_result = _result(
         request,
         harness="antigravity",
         agent_id="a3d30b89-8e0d-4eeb-9e4f-ec0f3d764a73",
-        payload=result,
+        payload=validate_pr_triage_result(result, expected_repo="org/repo", expected_number=42),
     )
     claude_result = WorkResult.from_dict({**ant_result.to_dict(), "harness": "claude", "agent_id": "claude-task-9"})
-    ant_state = accept_pr_triage_result(state, ant_result)
-    claude_state = accept_pr_triage_result(state, claude_result)
+    ant_state = WorkflowEngine.accept_result(state, ant_result)
+    claude_state = WorkflowEngine.accept_result(state, claude_result)
     assert ant_state.results[0].payload == claude_state.results[0].payload == result
     assert ant_state.results[0].harness != claude_state.results[0].harness
 
