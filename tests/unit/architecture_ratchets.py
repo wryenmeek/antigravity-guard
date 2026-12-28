@@ -3,7 +3,7 @@
 Every finder takes root directories and returns violation strings (`rel/path.py:LINE: message`), so the same code
 runs against the real tree and a synthetic `tmp_path` tree. Messages name the canonical module and function to use.
 
-Ratchets, by name:
+Ratchets, by name (each finder's docstring starts with the names it implements; `check_ratchet_names` compares them):
 
 - `git-subprocess`, `gh-subprocess`, `duplicate-helpers`: raw `subprocess.run(["git"|"gh", ...])` and copied
   `_run_git` / `_clean_env` / `_cli_mod` helpers (`find_architecture_violations`).
@@ -129,6 +129,39 @@ def check_budget(sites: Mapping[str, list[int]], budget: Mapping[str, int], mess
         if actual < allowed:
             found.append(f"{key}: budget {allowed} exceeds actual {actual}; lower it (budgets only shrink)")
     return found
+
+
+# --- ratchet names in this module's docstrings --------------------------------------------------------------------
+
+_LEADING_NAMES_RE = re.compile(r"`[a-z0-9-]+`(?:(?:, and |, | and )`[a-z0-9-]+`)*")
+_NOT_RATCHETS = frozenset({"find_owner_only"})  # shared primitives with a finder-like name
+
+
+def _leading_names(text: str) -> set[str]:
+    """The backticked names that open `text`: "`a`, `b` and `c` over ..." gives a, b and c."""
+    match = _LEADING_NAMES_RE.match(text)
+    return set(re.findall(r"`([^`]+)`", match.group())) if match else set()
+
+
+def check_ratchet_names(source: str) -> list[str]:
+    """Compare the ratchet bullets in a ratchet module's docstring with the names that open its finders' docstrings."""
+    tree = ast.parse(source)
+    listed: set[str] = set()
+    for line in (ast.get_docstring(tree) or "").splitlines():
+        if line.startswith("- "):
+            listed |= _leading_names(line[2:])
+    found: list[str] = []
+    implemented: set[str] = set()
+    for node in tree.body:
+        if not isinstance(node, ast.FunctionDef) or not node.name.startswith("find_") or node.name in _NOT_RATCHETS:
+            continue
+        names = _leading_names(ast.get_docstring(node) or "")
+        if not names:
+            found.append(f"`{node.name}`: start its docstring with the backticked name of its ratchet")
+        implemented |= names
+    found += [f"ratchet `{n}`: listed in the module docstring, but no finder has it" for n in listed - implemented]
+    found += [f"ratchet `{n}`: add it to the list in the module docstring" for n in implemented - listed]
+    return sorted(found)
 
 
 # --- git / gh subprocess and duplicate helpers --------------------------------------------------------------------

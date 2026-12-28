@@ -31,6 +31,65 @@ def _write(root: Path, name: str, text: str) -> Path:
     return path
 
 
+# --- ratchet names in the docstrings of architecture_ratchets.py ---------------------------------------------------
+
+
+def _ratchet_module(bullets: str, *finders: tuple[str, str]) -> str:
+    """Source of a synthetic ratchet module with the given docstring bullets and `(function, docstring)` finders."""
+    functions = "".join(f'def {name}(root):\n    """{doc}"""\n' for name, doc in finders)
+    return f'"""Ratchets.\n\n{bullets}\n\nBudgets only shrink.\n"""\n{functions}'
+
+
+def test_ratchet_names_clean_on_repo() -> None:
+    source = Path(ar.__file__).read_text(encoding="utf-8")
+    assert ar.check_ratchet_names(source) == []
+    # Guards against a parse that finds nothing on both sides.
+    assert "ratchet `commit-message-join`: listed in the module docstring, but no finder has it" in (
+        ar.check_ratchet_names(source.replace('"""`commit-message-join`:', '"""`renamed-join`:'))
+    )
+
+
+_ONE = ("find_one_violations", "`one`: first rule.")
+_PAIR = ("find_pair_violations", "`two`, `three` and `four` over `root`.")
+
+
+def test_ratchet_names_accept_matching_lists() -> None:
+    bullets = "- `one`: first rule (`find_one_violations`).\n- `two`, `three`, `four`: more\n  text about `other`."
+    helper = ("find_owner_only", "Shared primitive.")
+    private = ("_find_part", "Part of a finder.")
+    assert ar.check_ratchet_names(_ratchet_module(bullets, _ONE, _PAIR, helper, private)) == []
+
+
+@pytest.mark.parametrize(
+    ("bullets", "finders", "expected"),
+    [
+        ("- `one`: a.\n- `gone`: b.", [_ONE], ["ratchet `gone`: listed in the module docstring, but no finder has it"]),
+        (
+            "- `one`: a.",
+            [_ONE, ("find_new", "`new`: b.")],
+            ["ratchet `new`: add it to the list in the module docstring"],
+        ),
+        (
+            "- `old-name`: a.",
+            [_ONE],
+            [
+                "ratchet `old-name`: listed in the module docstring, but no finder has it",
+                "ratchet `one`: add it to the list in the module docstring",
+            ],
+        ),
+        (
+            "- `one`: a.",
+            [_ONE, ("find_unnamed", "Finds `one` thing.")],
+            ["`find_unnamed`: start its docstring with the backticked name of its ratchet"],
+        ),
+        ("- `two`, `three`: a.", [_PAIR], ["ratchet `four`: add it to the list in the module docstring"]),
+    ],
+    ids=["removed", "new", "renamed", "finder-without-a-name", "one-of-several"],
+)
+def test_ratchet_names_flag_drift(bullets: str, finders: list[tuple[str, str]], expected: list[str]) -> None:
+    assert ar.check_ratchet_names(_ratchet_module(bullets, *finders)) == expected
+
+
 # --- git / gh subprocess and duplicate helpers ---------------------------------------------------------------------
 
 
