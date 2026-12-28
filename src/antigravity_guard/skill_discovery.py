@@ -22,6 +22,33 @@ _DIRECT_CALL_RE = re.compile(
     re.IGNORECASE,
 )
 
+# A clause that says when not to use a skill, up to the end of the sentence, bracket, or a following "but".
+_NEGATIVE_CLAUSE_RE = re.compile(
+    r"\b(?:not\s+(?:for|when|intended|meant)|(?:do\s+not|don['\u2019]t|never)\s+use|instead\s+of|rather\s+than|avoid)\b"
+    r".*?(?=\bbut\b|[.;](?:\s|$)|[)\n\u2014]|$)",
+    re.IGNORECASE,
+)
+_WRITE_VERBS = r"(?:writ|creat|draft|author|produc|generat|synthesi|publish|turn)\w*"
+# Cues for the issue discovery-to-refinement loop, with weights. One weak cue alone stays under the threshold.
+_REFINEMENT_CUES: tuple[tuple[int, re.Pattern[str]], ...] = tuple(
+    (weight, re.compile(pattern, re.IGNORECASE))
+    for weight, pattern in (
+        (2, r"(?<!\bPR )\btriag"),
+        (2, r"\bgrill"),
+        (2, r"\bdomain[ -]model|\bubiquitous language\b"),
+        (2, rf"\bto (?:spec|prd)\b|\b{_WRITE_VERBS}\b[^.;]{{0,60}}\b(?:specs?|specifications?|prds?)\b"),
+        (
+            2,
+            r"\bto (?:issues|tickets)\b|\b(?:break|split|slic|decompos)\w*\b[^.;]{0,80}\b(?:issues|tickets)\b"
+            r"|\b(?:issue|ticket)[ -](?:slicing|breakdown)\b",
+        ),
+        (1, r"\bdiscovery\b"),
+        (1, r"\b(?:refin(?:e|es|ing|ement)|interview|clarif(?:y|ies|ying)|requirements)\b"),
+        (1, r"\b(?:issues?|tickets?|backlog)\b"),
+    )
+)
+_REFINEMENT_THRESHOLD = 2
+
 
 def _skill_roots(repo_root: Path | None, home: Path | None = None) -> list[tuple[str, Path]]:
     """Returns ordered `(source_kind, root_path)` pairs for local skill discovery."""
@@ -231,6 +258,29 @@ def _compute_transitive_deps(sid: str, direct_map: dict[str, list[str]]) -> list
     return sorted(visited)
 
 
+def _refinement_score(name: str, description: str) -> int:
+    """Scores how well skill metadata matches issue refinement; cues in "not for ..." clauses count against it."""
+    title = re.sub(r"[-_:]+", " ", name)
+    text = re.sub(r"\n\s*(?=\n|[-*]\s)", ". ", description).replace("\n", " ")
+    excluded = " . ".join(_NEGATIVE_CLAUSE_RE.findall(text))
+    included = _NEGATIVE_CLAUSE_RE.sub(" ", text)
+    score = 0
+    for weight, cue in _REFINEMENT_CUES:
+        in_title = bool(cue.search(title))
+        score += weight * (in_title or bool(cue.search(included)))
+        score += in_title and weight > 1  # a strong cue in the name ranks above one in the description
+        score -= weight * bool(cue.search(excluded))
+    return score
+
+
+def _suggest_refinement_skills(skills: list[dict[str, Any]]) -> list[str]:
+    """Ranks usable skills that look like issue refinement skills, best score first, then by ID."""
+    scored = [
+        (-_refinement_score(s["id"], s["description"]), s["id"]) for s in skills if s["status"] != "broken_symlink"
+    ]
+    return [sid for score, sid in sorted(scored) if -score >= _REFINEMENT_THRESHOLD]
+
+
 def discover_skills(
     cwd: str | Path | None = None,
     *,
@@ -266,6 +316,7 @@ def discover_skills(
         "linked_now": linked,
         "broken_symlinks": [s["id"] for s in skills_list if s["status"] == "broken_symlink"],
         "unlinked": [s["id"] for s in skills_list if s["status"] == "unlinked"],
+        "suggested_refinement_skills": _suggest_refinement_skills(skills_list),
         "skills": skills_list,
     }
 
@@ -298,6 +349,15 @@ def _link_unlinked_skills(entries: dict[str, dict[str, Any]], *, home: Path | No
     return sorted(linked)
 
 
+def refinement_suggestion_note(names: list[str]) -> str:
+    """Words suggested refinement skills as a proposal that the user still has to confirm."""
+    return (
+        f"Suggested issue refinement skills (not saved): {', '.join(names)}. "
+        "Add the right ones to `issue_refinement_skills` in .github/required-skills.json, "
+        "or pass `--refinement-skill NAME` to `init-skills` when you create that file."
+    )
+
+
 def format_discovery_report(catalog: dict[str, Any]) -> str:
     """Formats a `discover_skills` catalog dictionary for terminal output."""
     lines = [
@@ -306,6 +366,8 @@ def format_discovery_report(catalog: dict[str, Any]) -> str:
     ]
     if catalog["linked_now"]:
         lines.append(f"Linked now: {', '.join(catalog['linked_now'])}")
+    if catalog["suggested_refinement_skills"]:
+        lines.append(refinement_suggestion_note(catalog["suggested_refinement_skills"]))
     for skill in catalog["skills"]:
         deps = ", ".join(skill["transitive_dependencies"]) or "none"
         lines.append(f"  - {skill['id']} [{skill['status']}] ({', '.join(skill['sources'])}) -> deps: {deps}")
