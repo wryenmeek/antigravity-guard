@@ -122,7 +122,7 @@ def world(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> EvalWorld:
     home.mkdir()
     for name in ("HOME", "USERPROFILE"):
         monkeypatch.setenv(name, str(home))
-    for name in ("PLUGIN_DATA", "CLAUDE_PLUGIN_DATA", "ANTIGRAVITY_BRAIN_DIR"):
+    for name in ("PLUGIN_DATA", "CLAUDE_PLUGIN_DATA", "ANTIGRAVITY_BRAIN_DIR", "CODEX_GATEWAY_REQUEST_LOG_PATH"):
         monkeypatch.delenv(name, raising=False)
     return EvalWorld(tmp_path / "repo", home)
 

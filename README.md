@@ -213,7 +213,7 @@ antigravity-guard eval-models --compare ..2026-12-01 2026-12-01..               
 | Skill Receipts (`skill-receipts.jsonl`) | Which session used which skill, or delegated to which agent | Nothing to score |
 | Antigravity conversation databases | Model, turns, Billed Tokens, cache hit % | The session is not scored |
 | Issue Audit Ledgers (`issue_<N>_audit.json`) | First-pass result | First-pass rate is `unknown` |
-| Router request log (`--routes PATH`, optional) | Effort, profile, router cache and reasoning tokens | Effort is `unknown` |
+| Router request log (`--routes PATH`, `$CODEX_GATEWAY_REQUEST_LOG_PATH`, or `~/.claude/model-gateway/logs/request-routes.jsonl`, optional) | Effort, profile, router cache and reasoning tokens | Effort is `unknown` |
 
 **What the numbers mean**
 
