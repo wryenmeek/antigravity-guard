@@ -204,6 +204,7 @@ def test_scrub_prints_clean_text_and_writes_nothing(run: Cli) -> None:
     assert run("scrub", "at 10.0.0.1") == (0, "at <LOCAL_IP>\n", "")
     assert run("scrub", "--stdin", stdin="acme/app#1\n") == (0, "<PRIVATE_REPO>#1\n", "")
     assert run("scrub", "--stdin", stdin=" \n")[0] == 1
+    assert run("scrub", "\x1b[0m\u200b")[0] == 1
     assert not run.data.exists()
 
 

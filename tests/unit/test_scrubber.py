@@ -233,6 +233,7 @@ def test_private_details_are_redacted(text: str, expected: str) -> None:
         ("uses: acme/action@v1", "uses: <PRIVATE_REPO>@v1"),
         ("in the repo acme/app, a fork of bob/app", "in the repo <PRIVATE_REPO>, a fork of <PRIVATE_REPO>"),
         ("saw it in acme/secret-app.", "saw it in <PRIVATE_REPO>."),
+        ("cloned acme/secret-app.git and acme/app.git", "cloned <PRIVATE_REPO> and <PRIVATE_REPO>"),
         ("(big-corp/app)", "(<PRIVATE_REPO>)"),
         # This checkout's own remote is also recognized as a bare slug.
         ("the acme/rocket build, Acme/Rocket.git", "the <PRIVATE_REPO> build, <PRIVATE_REPO>"),
@@ -255,6 +256,7 @@ def test_repositories_are_redacted_by_default(text: str, expected: str) -> None:
         "https://docs.python.org/3/library/re.html",
         "feat/foo-bar, origin/my-branch, the repo and/or read/write, src/cli.py, hooks/pre-commit",
         "acme-dir/my-file.json, a-b/c-d/e, ./x-y/z, wryenmeek/antigravity-guard.",
+        "src/foo.git and repo/.git",
     ],
 )
 def test_public_repository_and_ordinary_paths_are_kept(text: str) -> None:

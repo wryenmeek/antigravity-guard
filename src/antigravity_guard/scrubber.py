@@ -348,7 +348,8 @@ def _redact_repos(text: str, context: ScrubContext) -> str:
 
     def bare(match: re.Match[str]) -> str:
         name = match["name"].rstrip(".")
-        is_repo = re.search(r"[_-]", f"{match['owner']}{name}") and not _FILE_SUFFIX_RE.search(name)
+        is_git = name.lower().endswith(".git") and len(name) > 4
+        is_repo = is_git or (re.search(r"[_-]", f"{match['owner']}{name}") and not _FILE_SUFFIX_RE.search(name))
         if not is_repo or match["owner"].lower() in _NOT_OWNERS or context.is_public(match[0]):
             return match[0]
         return PRIVATE_REPO + match["name"][len(name) :]

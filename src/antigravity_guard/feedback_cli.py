@@ -30,6 +30,7 @@ from antigravity_guard.scrubber import (
     SecretFoundError,
     find_secrets,
     local_scrub_context,
+    normalize_text,
     scrub_text,
 )
 
@@ -197,7 +198,7 @@ def _run_delete(args: argparse.Namespace) -> int:
 
 def _run_scrub(args: argparse.Namespace) -> int:
     text, source = _read_text(args)
-    if not text.strip():
+    if not normalize_text(text).strip():
         raise FeedbackError("There is no text to scrub.")
     clean = scrub_text(text, local_scrub_context(Path.cwd()), source=source)
     sys.stdout.write(clean if clean.endswith("\n") else clean + "\n")
