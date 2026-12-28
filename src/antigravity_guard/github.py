@@ -8,6 +8,7 @@ import json
 import os
 import re
 import subprocess
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -433,6 +434,59 @@ def run_gh_json(cmd: list[str], *, cwd: Path | None = None, timeout: int = 15) -
         return json.loads(res.stdout)
     except json.JSONDecodeError as exc:
         raise RuntimeError(f"Invalid JSON from {' '.join(cmd[:3])}: {exc}") from exc
+
+
+_ACTIONS_JOB_URL_RE = re.compile(r"/actions/runs/\d+/job/(\d+)")
+
+
+@dataclass(frozen=True)
+class NotStartedCheck:
+    """A failed GitHub Actions check run that ran no step, with the reasons from its annotations."""
+
+    name: str
+    check_run_id: int
+    url: str
+    messages: tuple[str, ...]
+
+    @property
+    def summary(self) -> str:
+        return f"{self.name} did not start: {' '.join(self.messages) or 'GitHub gives no reason'}"
+
+
+def _annotation_messages(repo_slug: str, check_run_id: int, timeout: int) -> tuple[str, ...]:
+    items = run_gh_json(["gh", "api", f"repos/{repo_slug}/check-runs/{check_run_id}/annotations"], timeout=timeout)
+    messages = [str(i.get("message") or "") for i in items if isinstance(i, dict)] if isinstance(items, list) else []
+    return tuple(dict.fromkeys(" ".join(m.split())[:300] for m in messages if m.strip()))
+
+
+def _not_started_check(repo_slug: str, check: dict[str, Any], timeout: int) -> NotStartedCheck | None:
+    url = str(check.get("detailsUrl") or "")
+    match = _ACTIONS_JOB_URL_RE.search(url)
+    if match is None:
+        return None
+    check_run_id = int(match.group(1))  # an Actions job and its check run have the same id
+    job = run_gh_json(["gh", "api", f"repos/{repo_slug}/actions/jobs/{check_run_id}"], timeout=timeout)
+    if not isinstance(job, dict) or job.get("steps"):
+        return None
+    messages = _annotation_messages(repo_slug, check_run_id, timeout)
+    return NotStartedCheck(str(check.get("name") or "check"), check_run_id, url, messages)
+
+
+def find_not_started_checks(
+    repo_slug: str, failed_checks: list[dict[str, Any]], *, limit: int = 5, timeout: int = 15
+) -> list[NotStartedCheck]:
+    """Find the failed checks (`statusCheckRollup` items) that ran no step, such as a job stopped by a budget limit.
+
+    Such a job has no log, so its check-run annotations are the only place that gives the reason. Checks that cannot
+    be read are left out: the result explains failures and must not decide a gate.
+    """
+    found: list[NotStartedCheck] = []
+    for check in failed_checks[:limit]:
+        with contextlib.suppress(RuntimeError):
+            item = _not_started_check(repo_slug, check, timeout)
+            if item is not None:
+                found.append(item)
+    return found
 
 
 def fetch_issue_via_gh(

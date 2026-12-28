@@ -138,6 +138,21 @@ def summarize_check_rollup(checks: list[dict[str, Any]] | None) -> tuple[str, li
     return "unknown", []
 
 
+def _failed_check_items(checks: list[dict[str, Any]] | None) -> list[dict[str, Any]]:
+    return [item for item in checks or [] if _classify_check_item(item)[0] == "failed"]
+
+
+def fetch_not_started_checks(repo_slug: str, pr_number: int, *, timeout_sec: int = 15) -> list[github.NotStartedCheck]:
+    """Find a PR's failed checks that ran no step. Best effort: returns `[]` when GitHub cannot be read."""
+    cmd = ["gh", "pr", "view", str(pr_number), "--repo", repo_slug, "--json", "statusCheckRollup"]
+    try:
+        data = github.run_gh_json(cmd, timeout=timeout_sec)
+    except RuntimeError:
+        return []
+    checks = data.get("statusCheckRollup") if isinstance(data, dict) else None
+    return github.find_not_started_checks(repo_slug, _failed_check_items(checks), timeout=timeout_sec)
+
+
 def _normalize_pr(repo_slug: str, pr: dict[str, Any]) -> dict[str, Any]:
     author = pr.get("author") or {}
     ci_status, failed_checks = summarize_check_rollup(pr.get("statusCheckRollup"))
@@ -155,6 +170,8 @@ def _normalize_pr(repo_slug: str, pr: dict[str, Any]) -> dict[str, Any]:
         "merge_state": pr.get("mergeStateStatus") or "UNKNOWN",
         "ci_status": ci_status,
         "failed_checks": failed_checks,
+        "failed_check_items": _failed_check_items(pr.get("statusCheckRollup")),
+        "not_started_checks": [],
     }
 
 
@@ -219,6 +236,14 @@ def fetch_pr_details(repo_slug: str, pr_number: int, *, timeout_sec: int = 20) -
     return {"files": files, "reviews": reviews, "recent_comments": comments}
 
 
+def _fetch_details_and_check_reasons(pr: dict[str, Any]) -> dict[str, Any]:
+    not_started = github.find_not_started_checks(pr["repo"], pr["failed_check_items"])
+    return {
+        **fetch_pr_details(pr["repo"], int(pr["number"])),
+        "not_started_checks": [check.summary for check in not_started],
+    }
+
+
 def fetch_open_prs_parallel(
     repo_slugs: list[str],
     *,
@@ -251,7 +276,7 @@ def fetch_open_prs_parallel(
         if detail_targets:
             detail_workers = max(1, min(max_workers, len(detail_targets)))
             with ThreadPoolExecutor(max_workers=detail_workers) as pool:
-                details = list(pool.map(lambda p: fetch_pr_details(p["repo"], int(p["number"])), detail_targets))
+                details = list(pool.map(_fetch_details_and_check_reasons, detail_targets))
             for pr, det in zip(detail_targets, details, strict=True):
                 pr.update(det)
 
@@ -619,7 +644,8 @@ def format_pr_triage_markdown(
                 f"error | — | — | retry | {item.get('error', 'failed')} |"
             )
             continue
-        blockers = "; ".join(item.get("blockers") or []) or "none"
+        reasons = [str(b) for b in (item.get("not_started_checks") or [])]
+        blockers = "; ".join([*reasons, *(item.get("blockers") or [])]).replace("|", "\\|") or "none"
         lines.append(
             f"| `{item['repo']}` | #{item['number']} | {item.get('priority', 'medium')} | "
             f"{item.get('ci_status', '?')} | {item.get('review_status', '?')} | "

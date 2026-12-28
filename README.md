@@ -138,7 +138,7 @@ By default `verify-skill-receipts` reads `.github/required-skills.json` from the
 ## CLI Reference
 
 ```bash
-antigravity-guard post --pr <PR_NUMBER> [--repo owner/repo] [--timeout 60]
+antigravity-guard post --pr <PR_NUMBER> [--force] [--repo owner/repo] [--timeout 60]
 antigravity-guard verify --pr <PR_NUMBER> [--post-status] [--pending-when-missing-report] [--ignore-unresolved-comments] [--verify-issue-audits] [--verify-skill-receipts [--trusted-base-ref REF]] [--repo owner/repo] [--timeout 60]
 antigravity-guard verify-skills [--cwd PATH] [--staged-only] [--session-id UUID] [--trusted-base-ref REF]
 antigravity-guard discover-skills [--cwd PATH] [--link-missing] [--json]
@@ -215,6 +215,8 @@ What `lint-issue` enforces beyond raw file-glob matching:
 ## Mixed-Tool Telemetry & Operational Gotchas
 
 - **Mixed-Tool PRs:** Commits authored by external tools carrying `Claude-Session-ID: <id>` or `External-Session-ID: <id>` are counted toward 100% PR session provenance and summarized in an External Session Attestation table alongside Antigravity's SQLite token breakdown.
+- **One Report per Head Commit:** `post` does nothing when the latest Telemetry Receipt already covers the PR head commit. Use `post --force` to post fresh token counts for the same head.
+- **CI Checks That Did Not Start:** When a GitHub Actions job fails before its first step (for example because of a budget limit), it has no log. `verify` and the `pr-triage` workflow then show the message from its check-run annotations. This is information only and does not change the `verify` result; in CI it needs `checks: read` and `actions: read`.
 - **Rebase or Force-Push:** The new commits can carry a session ID that the posted Telemetry Receipt does not list, and the merge guard then denies the merge. Run `antigravity-guard post --pr <N>` again after the push.
 - **Husky v9 Repositories:** `npm install` resets `core.hooksPath` to `.husky/`, so a `.githooks` setup silently stops running. See [Husky v9 Repositories](#husky-v9-repositories).
 - **CI vs. Local Skill Verification:** In staged mode (`--staged-only`), `verify-skills` requires fresh JSONL **Skill Receipts** in `.github/hooks/state/skill-receipts.jsonl` or `$PLUGIN_DATA` newer than staged file `st_mtime` (honoring JSONL **Skill Receipts** across both the active linked worktree and its primary common repository root in both staged and non-staged JSONL checks, while `PreToolUse` reads `<common-git-dir>/SKILL_FOOTERS` alongside `<worktree-git-dir>/SKILL_FOOTERS` when injecting `validated-by:` **Commit Receipt** trailers). In non-staged / CI mode (`verify --verify-skill-receipts`), `verify-skills` honors `validated-by:` **Commit Receipt** trailers on the newest commit touching matched files first, falling back to pre-commit `(prev_ts, newest_ts]` or post-commit JSONL **Skill Receipts** (failing closed on root commits or shallow clones without trailers or post-commit receipts).

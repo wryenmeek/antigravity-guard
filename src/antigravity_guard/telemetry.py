@@ -544,6 +544,7 @@ def _build_telemetry_markdown(
     totals: dict[str, Any],
     external_sessions: list[dict[str, str]] | None = None,
     claude_spend: ClaudeSpend | None = None,
+    head_sha: str = "",
 ) -> str:
     """Renders deterministic markdown telemetry report and embedded JSON receipt without hardcoded data."""
     ext_list = external_sessions or []
@@ -557,6 +558,7 @@ def _build_telemetry_markdown(
         "version": "2.0",
         "pr": pr_num,
         "repo": repo_slug,
+        "head_sha": head_sha,
         "covered_session_ids": covered_ids,
         "external_session_ids": external_ids,
         "direct_session_count": direct_count,
@@ -648,16 +650,44 @@ def _discover_child_sessions(
     return sorted(discovered - direct_lower)
 
 
+def _head_commit_sha(commits: list[dict[str, Any]]) -> str:
+    return str(commits[-1].get("oid") or "") if commits else ""
+
+
+def _latest_report_covers_head(pr_num: int, repo: str | None, timeout: int, commits: list[dict[str, Any]]) -> bool:
+    """True when the newest report was made for the current head commit and still covers every session."""
+    head_sha = _head_commit_sha(commits)
+    try:
+        receipt = _extract_receipt_from_comments(_cli_mod().get_pr_comments(pr_num, repo, timeout=timeout))
+    except (RuntimeError, OSError, ValueError):
+        return False
+    if not head_sha or receipt is None or receipt.get("head_sha") != head_sha:
+        return False
+    committed_sessions, all_cids = _collect_pr_sessions(commits)
+    external_cids = {e["session_id"] for e in _collect_external_sessions(commits)}
+    return _evaluate_receipt_coverage(
+        pr_num, commits, all_cids, committed_sessions, receipt, head_sha, external_cids=external_cids
+    )[0]
+
+
 def generate_and_post_telemetry(
     pr_num: int,
     repo: str | None = None,
     timeout: int = DEFAULT_TIMEOUT_SEC,
     cwd: str | None = None,
+    *,
+    force: bool = False,
 ) -> bool:
-    """Computes session token metrics for a PR directly from SQLite logs and posts the report."""
+    """Computes session token metrics for a PR directly from SQLite logs and posts the report.
+
+    Posts nothing when the newest report already covers the head commit, unless `force` is set.
+    """
     cli = _cli_mod()
     print(f"Aggregating Antigravity session telemetry for PR #{pr_num}...")
     commits = cli.get_pr_commits(pr_num, repo, timeout=timeout)
+    if not force and _latest_report_covers_head(pr_num, repo, timeout, commits):
+        print(f"The latest report on PR #{pr_num} already covers the head commit; use --force to post a new one.")
+        return True
     _, direct_session_ids = _collect_pr_sessions(commits)
     external_sessions = _collect_external_sessions(commits)
 
@@ -691,6 +721,7 @@ def generate_and_post_telemetry(
         totals,
         external_sessions=external_sessions,
         claude_spend=claude_spend,
+        head_sha=_head_commit_sha(commits),
     )
 
     comment_cmd = ["gh", "pr", "comment", str(pr_num), "--body", md]

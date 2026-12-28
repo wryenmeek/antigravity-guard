@@ -153,6 +153,7 @@ else:
                 "is_draft": pr["is_draft"],
                 "ci_status": pr["ci_status"],
                 "failed_checks": pr.get("failed_checks") or [],
+                "not_started_checks": pr.get("not_started_checks") or [],
                 "review_decision": pr["review_decision"],
                 "merge_state": pr["merge_state"],
                 "files": pr.get("files") or [],
@@ -190,6 +191,7 @@ else:
                         },
                     )
             validated["ok"] = True
+            validated["not_started_checks"] = snapshot["not_started_checks"]
             return validated
         except Exception as exc:
             return {"ok": False, "repo": pr["repo"], "number": pr["number"], "error": str(exc)[:200]}
