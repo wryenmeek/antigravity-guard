@@ -15,8 +15,10 @@ from typing import Any
 from unittest.mock import patch
 
 from antigravity_guard._git import clean_env
+from antigravity_guard.workflow_engine import WorkflowRunStore, WorkflowState
 
 PLUGIN_WORKFLOWS = Path(__file__).resolve().parents[2] / "plugin" / "workflows"
+CONVERSATION_ID_FORMAT = "{:08d}-1111-4111-8111-111111111111"
 PARENT_SESSION = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee"
 _REAL_WHICH = shutil.which
 _ALLOW_TOP_LEVEL_AWAIT = 0x2000  # ast.PyCF_ALLOW_TOP_LEVEL_AWAIT
@@ -55,7 +57,7 @@ class FakeAgent:
         self._reply = reply
         self._standing = standing
         self.role = role
-        self.conversation_id = f"{number:08d}-1111-4111-8111-111111111111"
+        self.conversation_id = CONVERSATION_ID_FORMAT.format(number)
 
     async def __call__(self, prompt: str, _schema: dict[str, Any] | None = None) -> Any:
         return self._reply(self.role, prompt)
@@ -75,6 +77,12 @@ class WorkflowRun:
         self.logs: list[str] = []
         self.phases: list[str] = []
         self.gh_calls: list[list[str]] = []
+        self.states: list[WorkflowState] = []
+
+    @property
+    def run_files(self) -> list[Path]:
+        """State files of runs that did not complete."""
+        return sorted((self.repo / ".git" / "antigravity-guard" / "workflow-runs").glob("*.json"))
 
     def gh(self, cmd: list[str]) -> subprocess.CompletedProcess[str]:
         """Answer one `gh` call; override for other replies."""
@@ -101,6 +109,12 @@ class WorkflowRun:
                 return self.gh(cmd)
             return real_run(cmd, *run_args, **kwargs)
 
+        real_save = WorkflowRunStore.save
+
+        def save(store: WorkflowRunStore, state: WorkflowState) -> WorkflowState:
+            self.states.append(real_save(store, state))
+            return self.states[-1]
+
         async def parallel(items: list[Any], fn: Callable[[Any], Any]) -> list[Any]:
             return list(await asyncio.gather(*(fn(item) for item in items)))
 
@@ -113,7 +127,11 @@ class WorkflowRun:
             "agent": self._agent,
             "parallel": parallel,
         }
-        with patch("subprocess.run", side_effect=fake_run), patch("shutil.which", side_effect=_which):
+        with (
+            patch("subprocess.run", side_effect=fake_run),
+            patch("shutil.which", side_effect=_which),
+            patch.object(WorkflowRunStore, "save", save),
+        ):
             coro = eval(code, namespace)  # noqa: S307
             if coro is not None:
                 asyncio.run(coro)

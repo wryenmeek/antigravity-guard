@@ -45,45 +45,27 @@ def _ensure_ag_importable() -> None:
 
 _ensure_ag_importable()
 from antigravity_guard import workflows as wf
-
-AUDIT_SCHEMA: dict[str, Any] = {
-    "type": "object",
-    "required": [
-        "number",
-        "title",
-        "readiness",
-        "lint_passed",
-        "already_landed",
-        "gaps",
-        "recommended_labels",
-    ],
-    "properties": {
-        "number": {"type": "integer"},
-        "title": {"type": "string"},
-        "readiness": {
-            "type": "string",
-            "enum": ["ready-for-agent", "needs-fixes", "ready-for-human", "close-already-landed"],
-        },
-        "lint_passed": {"type": "boolean"},
-        "already_landed": {"type": "boolean"},
-        "gaps": {"type": "array", "items": {"type": "string"}},
-        "recommended_labels": {"type": "array", "items": {"type": "string"}},
-    },
-}
+from antigravity_guard.workflow_adapter import WorkflowSession, agent_identity
+from antigravity_guard.workflow_engine import (
+    ISSUE_READINESS_SCHEMA,
+    ISSUE_READINESS_WORKFLOW_ID,
+    normalize_issue_readiness_arguments,
+)
 
 phase("Fetch Issues, In-Process Lint & Path Checks")
 
-repo_path = Path(args.get("repo_path") or WORKSPACES[0]).resolve()
-repo_slug = args.get("repo_slug") or wf.detect_repo_slug(repo_path)
+workflow_args = normalize_issue_readiness_arguments(args)
+repo_path = Path(workflow_args["repo_path"] or WORKSPACES[0]).resolve()
+repo_slug = workflow_args["repo_slug"] or wf.detect_repo_slug(repo_path)
 if not repo_slug:
     raise RuntimeError(f"Could not detect GitHub owner/repo for {repo_path}; pass args['repo_slug'].")
 
-label = args.get("label")
-issue_nums = [int(n) for n in (args.get("issues") or [])]
-limit = int(args.get("limit", 15))
-fast_fail_lint = bool(args.get("fast_fail_lint", False))
-model_tier = str(args.get("model", "flash"))
-dry_run = bool(args.get("dry_run", False))
+label = workflow_args["label"]
+issue_nums: list[int] = workflow_args["issues"]
+limit = workflow_args["limit"]
+fast_fail_lint = workflow_args["fast_fail_lint"]
+model_tier = workflow_args["model"]
+dry_run = workflow_args["dry_run"]
 
 candidates = wf.fetch_candidate_issues(repo_slug, label=label, issues=issue_nums or None, limit=limit)
 log(f"Fetched {len(candidates)} candidate issue(s) from {repo_slug}.")
@@ -151,6 +133,10 @@ else:
 
         phase("Parallel Read-Only Issue Audits")
 
+        session = WorkflowSession(repo_path, harness="antigravity", mode="run_workflow")
+        run_id = session.start(ISSUE_READINESS_WORKFLOW_ID, workflow_args).run_id
+        session.advance(run_id)  # discover -> audit
+
         async def audit_one(iss: dict[str, Any]) -> dict[str, Any]:
             num = int(iss["number"])
             title = iss.get("title", "")
@@ -175,19 +161,24 @@ else:
                 f"3. Return your compact verdict via `finish` matching the JSON schema."
             )
             try:
-                res = await agent(
+                handle = agent(
                     prompt,
-                    schema=AUDIT_SCHEMA,
+                    schema=ISSUE_READINESS_SCHEMA,
                     role=f"Audit #{num}",
                     type_name="research",
                     model=model_tier,
                 )
+                res = await handle
+                res["agent_id"] = agent_identity(handle, res)
                 res["ok"] = True
                 return res
             except Exception as exc:
                 return {"ok": False, "number": num, "error": str(exc)[:200]}
 
         audited = await parallel(to_audit, audit_one) if to_audit else []
+        audited = session.record_fan_out(run_id, audited, ("number",))
+        session.advance(run_id)  # audit -> render
         results = audited + fast_failed
         results.sort(key=lambda r: (0 if r.get("ok", True) else 1, int(r.get("number", 0) or 0)))
         print(wf.format_issue_audit_markdown(results))
+        session.advance(run_id)  # completes the run and removes its state file

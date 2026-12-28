@@ -772,6 +772,46 @@ ISSUE_IMPLEMENT_SCHEMA: dict[str, Any] = {
 }
 
 
+AC_AUDIT_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "required": ["verdict", "acceptance_criteria", "findings", "issue_complete", "remaining_work"],
+    "properties": {
+        "verdict": {"type": "string", "enum": ["pass", "changes_requested", "error"]},
+        "issue_complete": {"type": "boolean"},
+        "remaining_work": {"type": "array", "items": {"type": "string"}},
+        "acceptance_criteria": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "required": ["id", "description", "status", "artifact", "symbols"],
+                "properties": {
+                    "id": {"type": "string"},
+                    "description": {"type": "string"},
+                    "status": {"type": "string", "enum": ["IMPLEMENTED", "PARTIAL", "MISSING"]},
+                    "artifact": {"type": "string"},
+                    "symbols": {"type": "array", "items": {"type": "string"}},
+                },
+            },
+        },
+        "findings": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "required": ["id", "severity", "file", "issue", "suggested_fix"],
+                "properties": {
+                    "id": {"type": "string"},
+                    "severity": {"type": "string", "enum": ["high", "medium", "low"]},
+                    "file": {"type": "string"},
+                    "line": {"type": ["integer", "null"]},
+                    "issue": {"type": "string"},
+                    "suggested_fix": {"type": "string"},
+                },
+            },
+        },
+    },
+}
+
+
 def _optional_string(value: Any, name: str) -> str | None:
     if value is None:
         return None

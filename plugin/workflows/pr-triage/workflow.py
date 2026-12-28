@@ -45,7 +45,7 @@ def _ensure_ag_importable() -> None:
 
 _ensure_ag_importable()
 from antigravity_guard import workflows as wf
-from antigravity_guard.workflow_adapter import WorkflowSession
+from antigravity_guard.workflow_adapter import WorkflowSession, agent_identity
 from antigravity_guard.workflow_engine import (
     PR_TRIAGE_SCHEMA,
     PR_TRIAGE_WORKFLOW_ID,
@@ -160,36 +160,17 @@ else:
                 "reviews": pr.get("reviews") or [],
                 "recent_comments": pr.get("recent_comments") or [],
             }
-            request = session.issue_request(run_id, snapshot) if (session is not None and run_id is not None) else None
             prompt = build_pr_triage_prompt(snapshot)
-            res = await agent(
+            handle = agent(
                 prompt,
                 schema=PR_TRIAGE_SCHEMA,
                 role=f"Triage {pr['repo']}#{pr['number']}",
                 type_name="research",
                 model=model_tier,
             )
+            res = await handle
             validated = validate_pr_triage_result(res, expected_repo=pr["repo"], expected_number=pr["number"])
-            if session is not None and run_id is not None and request is not None:
-                agent_id = str(res.get("agent_id") or "")
-                if agent_id:
-                    session.submit(
-                        run_id,
-                        {
-                            "protocol_version": request.protocol_version,
-                            "request_id": request.request_id,
-                            "run_id": run_id,
-                            "workflow_id": PR_TRIAGE_WORKFLOW_ID,
-                            "workflow_version": request.workflow_version,
-                            "phase_id": request.phase_id,
-                            "sequence": request.sequence,
-                            "capabilities": list(request.required_capabilities),
-                            "harness": "antigravity",
-                            "agent_id": agent_id,
-                            "evidence": {"harness": "antigravity", "agent_id": agent_id},
-                            "payload": validated,
-                        },
-                    )
+            validated["agent_id"] = agent_identity(handle, res)
             validated["ok"] = True
             validated["not_started_checks"] = snapshot["not_started_checks"]
             return validated
@@ -197,6 +178,9 @@ else:
             return {"ok": False, "repo": pr["repo"], "number": pr["number"], "error": str(exc)[:200]}
 
     triaged = await parallel(to_triage, triage_one) if to_triage else []
+    if session is not None and run_id is not None:
+        triaged = session.record_fan_out(run_id, triaged, ("repo", "number"))
+        session.advance(run_id)  # triage -> render
     results = triaged + auto_skipped
 
     priority_rank = {"high": 0, "medium": 1, "low": 2}
@@ -209,3 +193,5 @@ else:
         )
     )
     print(wf.format_pr_triage_markdown(results, repo_errors=repo_errors))
+    if session is not None and run_id is not None:
+        session.advance(run_id)  # completes the run and removes its state file

@@ -51,80 +51,14 @@ def _ensure_ag_importable() -> None:
 
 _ensure_ag_importable()
 from antigravity_guard import workflows as wf
-
-IMPLEMENT_SCHEMA: dict[str, Any] = {
-    "type": "object",
-    "required": ["summary_bullets", "files_changed", "tests_run"],
-    "properties": {
-        "summary_bullets": {"type": "array", "items": {"type": "string"}},
-        "files_changed": {"type": "array", "items": {"type": "string"}},
-        "tests_run": {"type": "array", "items": {"type": "string"}},
-        "notes": {"type": "string"},
-    },
-}
-
-REVIEW_SCHEMA: dict[str, Any] = {
-    "type": "object",
-    "required": ["skill", "enforcement", "verdict", "findings"],
-    "properties": {
-        "skill": {"type": "string"},
-        "enforcement": {"type": "string", "enum": ["gate", "advisory"]},
-        "verdict": {"type": "string", "enum": ["pass", "changes_requested", "error"]},
-        "findings": {
-            "type": "array",
-            "items": {
-                "type": "object",
-                "required": ["severity", "file", "issue", "suggested_fix"],
-                "properties": {
-                    "severity": {"type": "string", "enum": ["high", "medium", "low"]},
-                    "file": {"type": "string"},
-                    "line": {"type": ["integer", "null"]},
-                    "issue": {"type": "string"},
-                    "suggested_fix": {"type": "string"},
-                },
-            },
-        },
-    },
-}
-
-AC_AUDIT_SCHEMA: dict[str, Any] = {
-    "type": "object",
-    "required": ["verdict", "acceptance_criteria", "findings", "issue_complete", "remaining_work"],
-    "properties": {
-        "verdict": {"type": "string", "enum": ["pass", "changes_requested", "error"]},
-        "issue_complete": {"type": "boolean"},
-        "remaining_work": {"type": "array", "items": {"type": "string"}},
-        "acceptance_criteria": {
-            "type": "array",
-            "items": {
-                "type": "object",
-                "required": ["id", "description", "status", "artifact", "symbols"],
-                "properties": {
-                    "id": {"type": "string"},
-                    "description": {"type": "string"},
-                    "status": {"type": "string", "enum": ["IMPLEMENTED", "PARTIAL", "MISSING"]},
-                    "artifact": {"type": "string"},
-                    "symbols": {"type": "array", "items": {"type": "string"}},
-                },
-            },
-        },
-        "findings": {
-            "type": "array",
-            "items": {
-                "type": "object",
-                "required": ["id", "severity", "file", "issue", "suggested_fix"],
-                "properties": {
-                    "id": {"type": "string"},
-                    "severity": {"type": "string", "enum": ["high", "medium", "low"]},
-                    "file": {"type": "string"},
-                    "line": {"type": ["integer", "null"]},
-                    "issue": {"type": "string"},
-                    "suggested_fix": {"type": "string"},
-                },
-            },
-        },
-    },
-}
+from antigravity_guard.workflow_adapter import WorkflowSession
+from antigravity_guard.workflow_engine import (
+    AC_AUDIT_SCHEMA,
+    ISSUE_IMPLEMENT_SCHEMA,
+    ISSUE_IMPLEMENT_WORKFLOW_ID,
+    PRE_COMMIT_REVIEW_SCHEMA,
+    normalize_issue_implement_arguments,
+)
 
 
 def _collect_blocking_items(
@@ -149,33 +83,34 @@ def _collect_blocking_items(
 
 phase("Preflight: Issue Selection, Lint & Worktree")
 
-repo_path = Path(args.get("repo_path") or WORKSPACES[0]).resolve()
-repo_slug = args.get("repo_slug") or wf.detect_repo_slug(repo_path)
+workflow_args = normalize_issue_implement_arguments(args)
+repo_path = Path(workflow_args["repo_path"] or WORKSPACES[0]).resolve()
+repo_slug = workflow_args["repo_slug"] or wf.detect_repo_slug(repo_path)
 if not repo_slug:
     raise RuntimeError(f"Could not detect GitHub owner/repo for {repo_path}; pass args['repo_slug'].")
 
-explicit_issue = args.get("issue")
-label = str(args.get("label") or "ready-for-agent")
-base_branch_arg = args.get("base_branch")
-branch_prefix = args.get("branch_prefix")
-pre_check_cmds: list[str] = list(args.get("pre_checks") or [])
-extra_skills_arg: list[str] = list(args.get("extra_skills") or [])
-light_skills: list[str] = list(args.get("light_skills") or [])
-heavy_skills: list[str] = list(args.get("heavy_skills") or [])
-heavy_model = str(args.get("heavy_model", "inherit"))
-light_model = str(args.get("light_model", "flash"))
-max_fix_rounds = int(args.get("max_fix_rounds", 2))
-fail_on_lint = bool(args.get("fail_on_lint", False))
-write_audit_ledger = bool(args.get("write_audit_ledger", True))
-draft = bool(args.get("draft", False))
-post_telemetry = bool(args.get("post_telemetry", True))
-cleanup_worktree = bool(args.get("cleanup_worktree", True))
-bootstrap_env = bool(args.get("bootstrap_env", True))
-dry_run = bool(args.get("dry_run", False))
+explicit_issue = workflow_args["issue"]
+label = workflow_args["label"]
+base_branch_arg = workflow_args["base_branch"]
+branch_prefix = workflow_args["branch_prefix"]
+pre_check_cmds: list[str] = workflow_args["pre_checks"]
+extra_skills_arg: list[str] = workflow_args["extra_skills"]
+light_skills: list[str] = workflow_args["light_skills"]
+heavy_skills: list[str] = workflow_args["heavy_skills"]
+heavy_model = workflow_args["heavy_model"]
+light_model = workflow_args["light_model"]
+max_fix_rounds = workflow_args["max_fix_rounds"]
+fail_on_lint = workflow_args["fail_on_lint"]
+write_audit_ledger = workflow_args["write_audit_ledger"]
+draft = workflow_args["draft"]
+post_telemetry = workflow_args["post_telemetry"]
+cleanup_worktree = workflow_args["cleanup_worktree"]
+bootstrap_env = workflow_args["bootstrap_env"]
+dry_run = workflow_args["dry_run"]
 
 selection = wf.select_ready_issue(
     repo_slug,
-    issue_num=int(explicit_issue) if explicit_issue is not None else None,
+    issue_num=explicit_issue,
     label=label,
 )
 issue = selection["issue"]
@@ -274,6 +209,10 @@ else:
         print(f"- **Issue review skills:** {combined_extra_skills}")
         print(f"- **Lint passed:** {lint_info.get('ok', 'n/a')}")
     else:
+        session = WorkflowSession(repo_path, harness="antigravity", mode="run_workflow")
+        run_id = session.start(ISSUE_IMPLEMENT_WORKFLOW_ID, {**workflow_args, "issue": num}).run_id
+        log(f"Workflow run `{run_id}`; if it stops early, see `antigravity-guard workflow next {run_id}`.")
+
         wt_info = wf.prepare_issue_worktree(repo_path, num, branch_name, base_branch=resolved_base)
         worktree_path = Path(wt_info["worktree_path"])
         branch_name = str(wt_info["branch"])
@@ -286,6 +225,7 @@ else:
         log(f"Automatic format check for Python changes: {format_check or 'none'}")
 
         phase("Stateful Implementation")
+        session.advance(run_id)  # select -> implement
         implementer_standing = (
             f"You are implementing GitHub issue {repo_slug}#{num} in an isolated git worktree at `{worktree_path}`.\n"
             f"Rules:\n"
@@ -319,7 +259,18 @@ else:
             f"Implement all acceptance criteria, run tests/pre-checks, stage all modified/new files in "
             f"`{worktree_path}`, and return via `finish`."
         )
-        impl_res = await implementer(impl_prompt, IMPLEMENT_SCHEMA)
+
+        async def implement(prompt: str, step: str) -> dict[str, Any]:
+            res = await implementer(prompt, ISSUE_IMPLEMENT_SCHEMA)
+            lists = {
+                key: [str(item) for item in res.get(key) or [] if str(item).strip()]
+                for key in ("summary_bullets", "files_changed", "tests_run")
+            }
+            agent_id = str(implementer.conversation_id or "")
+            session.record_work(run_id, {"issue": num, "step": step}, lists, agent_id=agent_id)
+            return res
+
+        impl_res = await implement(impl_prompt, "implement")
         summary_bullets: list[str] = list(impl_res.get("summary_bullets") or [])
 
         prechecks = wf.run_pre_review_checks(worktree_path, pre_check_cmds, format_check=format_check)
@@ -333,7 +284,7 @@ else:
                 f"```\n{failed_precheck['output_tail']}\n```\n"
                 f"Fix the failure inside `{worktree_path}`, re-stage with `git -C {worktree_path} add`, and return via `finish`."
             )
-            impl_res = await implementer(fix_prompt, IMPLEMENT_SCHEMA)
+            impl_res = await implement(fix_prompt, f"pre-check fix {precheck_round}")
             if impl_res.get("summary_bullets"):
                 summary_bullets = list(impl_res["summary_bullets"])
             prechecks = wf.run_pre_review_checks(worktree_path, pre_check_cmds, format_check=format_check)
@@ -384,6 +335,7 @@ else:
                 )
             else:
                 phase("Parallel Skill Reviews & Adversarial AC Audit")
+                session.advance(run_id)  # implement -> review
                 reviewers: dict[str, Any] = {}
                 skill_models: dict[str, str] = {}
                 initial_diffs: dict[str, str] = {}
@@ -409,7 +361,7 @@ else:
                         f"Return findings via `finish` matching the JSON schema."
                     )
                     try:
-                        res = await rev(turn_prompt, REVIEW_SCHEMA)
+                        res = await rev(turn_prompt, PRE_COMMIT_REVIEW_SCHEMA)
                         res["model"] = model_name
                         res["conversation_id"] = rev.conversation_id
                         return res
@@ -499,7 +451,7 @@ else:
                 units: list[tuple[str, Any]] = [("audit", None), *[("skill", m) for m in matched_skills]]
                 unit_outputs = await parallel(units, run_review_unit)
                 ac_result = next(val for kind, val in unit_outputs if kind == "audit")
-                skill_results = [val for kind, val in unit_outputs if kind == "skill"]
+                skill_results = session.record_reviews(run_id, [val for kind, val in unit_outputs if kind == "skill"])
 
                 adjudicated_findings: list[dict[str, Any]] = []
                 blocking_skills, ac_blockers = _collect_blocking_items(skill_results, ac_result)
@@ -532,7 +484,7 @@ else:
                         f"Apply minimal, clean fixes, run tests, re-stage with `git -C {worktree_path} add`, "
                         f"and return via `finish`."
                     )
-                    impl_res = await implementer(rem_prompt, IMPLEMENT_SCHEMA)
+                    impl_res = await implement(rem_prompt, f"remediation {fix_round}")
                     if impl_res.get("summary_bullets"):
                         summary_bullets = list(impl_res["summary_bullets"])
 
@@ -609,7 +561,7 @@ else:
                             f"Updated staged diff:\n```diff\n{_diffs[skill_name]}\n```\n\n"
                             f"Re-check your matched files and return the updated verdict via `finish`."
                         )
-                        upd = await rev(re_prompt, REVIEW_SCHEMA)
+                        upd = await rev(re_prompt, PRE_COMMIT_REVIEW_SCHEMA)
                         upd["model"] = skill_models[skill_name]
                         upd["conversation_id"] = rev.conversation_id
                         initial_diffs[skill_name] = _diffs[skill_name]
@@ -618,9 +570,8 @@ else:
                     re_units: list[tuple[str, Any]] = [("audit", None), *[("skill", m) for m in to_reverify]]
                     re_outputs = await parallel(re_units, reverify_unit)
                     ac_result = next(val for kind, val in re_outputs if kind == "audit")
-                    for kind, val in re_outputs:
-                        if kind == "skill":
-                            by_skill[val["skill"]] = val
+                    for val in session.record_reviews(run_id, [val for kind, val in re_outputs if kind == "skill"]):
+                        by_skill[val["skill"]] = val
                     skill_results = [by_skill[m["skill"]] for m in updated_matched if m["skill"] in by_skill]
                     blocking_skills, ac_blockers = _collect_blocking_items(skill_results, ac_result)
 
@@ -655,6 +606,7 @@ else:
                     )
                 else:
                     phase("Deterministic Audit Ledger, Commit & PR Submission")
+                    session.advance(run_id)  # review -> audit
                     remaining_work = wf.issue_remaining_work(body, ac_result)
                     ledger_path: Path | None = None
                     if remaining_work:
@@ -695,6 +647,8 @@ else:
                     if ledger_rel:
                         log(f"Validated audit ledger written to `{ledger_rel}`.")
                     del auditor
+                    session.record_work(run_id, {"issue": num, "step": "audit"}, ac_result, agent_id=auditor_cid)
+                    session.advance(run_id)  # audit -> commit; each mutation below advances by itself
 
                     validated_skills = [r["skill"] for r in skill_results if r.get("verdict") == "pass"]
                     skill_sessions = {
@@ -716,6 +670,9 @@ else:
                         remaining_work=remaining_work,
                         draft=draft,
                         post_telemetry=post_telemetry,
+                        run_step=lambda step, action: session.run_mutation(
+                            run_id, step, action, agent_id=CONVERSATION_ID
+                        ),
                     )
                     cleaned = wf.cleanup_issue_worktree(repo_path, worktree_path) if cleanup_worktree else False
                     print(

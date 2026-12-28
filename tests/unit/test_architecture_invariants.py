@@ -327,6 +327,25 @@ def test_subprocess_json_budget_only_shrinks(tmp_path: Path) -> None:
 # --- workflow-args and issue-comment-blocks ------------------------------------------------------------------------
 
 
+def test_workflow_schemas_clean_on_repo() -> None:
+    assert ar.find_workflow_schema_violations(ar.PLUGIN_WORKFLOWS) == []
+
+
+def test_workflow_schemas_flags_synthetic(tmp_path: Path) -> None:
+    _write(
+        tmp_path,
+        "demo/workflow.py",
+        "from antigravity_guard.workflow_engine import PR_TRIAGE_SCHEMA\n"
+        "OWN = {'type': 'object', 'properties': {'a': {'type': 'string'}}}\n"  # 2
+        "agent('x', schema={'type': 'string'})\n"  # scalar reply: allowed
+        "agent('x', schema=PR_TRIAGE_SCHEMA)\n"
+        "def f():\n    return {'required': ['a'], 'properties': {}, 'type': 'object'}\n",  # 6
+    )
+    violations = ar.find_workflow_schema_violations(tmp_path)
+    assert _lines(violations) == [2, 6]
+    assert all("workflow_engine" in v for v in violations)
+
+
 def test_workflow_args_clean_on_repo() -> None:
     assert ar.find_workflow_arg_violations(ar.PLUGIN_WORKFLOWS) == []
 

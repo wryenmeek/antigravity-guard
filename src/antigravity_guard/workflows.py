@@ -17,6 +17,7 @@ import subprocess
 import tempfile
 import time
 import tomllib
+from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime
 from pathlib import Path
@@ -1305,6 +1306,38 @@ def _validate_ship_inputs(branch: str, base_branch: str, session_id: str) -> Non
         raise RuntimeError(f"Invalid session_id for Antigravity-Session-ID trailer: {session_id!r}")
 
 
+def _stage_audit_ledger(worktree_path: Path, ledger_rel: str) -> str | None:
+    """Stage the ledger unless git ignores it; return its path when it goes into the commit."""
+    is_ignored = _run_git_cmd(worktree_path, "check-ignore", "-q", "--", ledger_rel, timeout_sec=10).returncode == 0
+    is_tracked = (
+        is_ignored
+        and _run_git_cmd(worktree_path, "ls-files", "--error-unmatch", "--", ledger_rel, timeout_sec=10).returncode == 0
+    )
+    if is_ignored and not is_tracked:
+        return None
+    add_proc = _run_git_cmd(worktree_path, "add", "--", ledger_rel, timeout_sec=15)
+    if add_proc.returncode != 0:
+        raise RuntimeError(f"git add {ledger_rel} failed: {(add_proc.stderr or add_proc.stdout).strip()}")
+    return ledger_rel
+
+
+def _commit_staged(worktree_path: Path, commit_msg: str, timeout_sec: int) -> str:
+    commit_proc = _run_git_cmd(worktree_path, "commit", "-m", commit_msg, timeout_sec=timeout_sec)
+    if commit_proc.returncode != 0:
+        raise RuntimeError(f"git commit failed: {(commit_proc.stderr or commit_proc.stdout).strip()}")
+    return (_git.run_git_stdout(worktree_path, "rev-parse", "HEAD", timeout=10) or "").strip()
+
+
+def _push_branch(worktree_path: Path, branch: str, timeout_sec: int) -> None:
+    push_proc = _run_git_cmd(worktree_path, "push", "-u", "origin", branch, timeout_sec=timeout_sec)
+    if push_proc.returncode != 0:
+        raise RuntimeError(f"git push failed: {(push_proc.stderr or push_proc.stdout).strip()}")
+
+
+def _run_step_directly(_step: str, action: Callable[[], Any]) -> Any:
+    return action()
+
+
 def commit_push_and_open_pr(
     worktree_path: Path,
     *,
@@ -1321,27 +1354,16 @@ def commit_push_and_open_pr(
     draft: bool = False,
     post_telemetry: bool = True,
     timeout_sec: int = 60,
+    run_step: Callable[[str, Callable[[], Any]], Any] = _run_step_directly,
 ) -> dict[str, Any]:
     """Commit staged changes, push branch, open GitHub PR, and optionally post PR telemetry.
 
     `remaining_work` comes from `issue_remaining_work`. Only an empty list writes `Closes #<N>`; a non-empty list,
     or `None` (completeness unknown), writes `Part of #<N>` in the commit message and the PR body.
+    `run_step(name, action)` runs each external change (`commit`, `push`, `pr`), so a caller can record it.
     """
     _validate_ship_inputs(branch, base_branch, session_id)
-    committed_ledger_rel: str | None = None
-    if ledger_rel:
-        is_ignored = _run_git_cmd(worktree_path, "check-ignore", "-q", "--", ledger_rel, timeout_sec=10).returncode == 0
-        is_tracked = (
-            is_ignored
-            and _run_git_cmd(worktree_path, "ls-files", "--error-unmatch", "--", ledger_rel, timeout_sec=10).returncode
-            == 0
-        )
-        if not is_ignored or is_tracked:
-            add_proc = _run_git_cmd(worktree_path, "add", "--", ledger_rel, timeout_sec=15)
-            if add_proc.returncode != 0:
-                raise RuntimeError(f"git add {ledger_rel} failed: {(add_proc.stderr or add_proc.stdout).strip()}")
-            committed_ledger_rel = ledger_rel
-
+    committed_ledger_rel = _stage_audit_ledger(worktree_path, ledger_rel) if ledger_rel else None
     commit_msg = _build_commit_message(
         issue=issue,
         branch=branch,
@@ -1351,14 +1373,8 @@ def commit_push_and_open_pr(
         skill_sessions=skill_sessions,
         remaining_work=remaining_work,
     )
-    commit_proc = _run_git_cmd(worktree_path, "commit", "-m", commit_msg, timeout_sec=timeout_sec)
-    if commit_proc.returncode != 0:
-        raise RuntimeError(f"git commit failed: {(commit_proc.stderr or commit_proc.stdout).strip()}")
-    commit_sha = (_git.run_git_stdout(worktree_path, "rev-parse", "HEAD", timeout=10) or "").strip()
-
-    push_proc = _run_git_cmd(worktree_path, "push", "-u", "origin", branch, timeout_sec=timeout_sec)
-    if push_proc.returncode != 0:
-        raise RuntimeError(f"git push failed: {(push_proc.stderr or push_proc.stdout).strip()}")
+    commit_sha = run_step("commit", lambda: _commit_staged(worktree_path, commit_msg, timeout_sec))
+    run_step("push", lambda: _push_branch(worktree_path, branch, timeout_sec))
 
     pr_title = f"{'fix' if branch.startswith('fix/') else 'feat'}: {issue.get('title', '')}".strip()[:120]
     pr_title = _disarm_closing_keywords(pr_title, remaining_work)
@@ -1369,15 +1385,18 @@ def commit_push_and_open_pr(
         ledger_rel=committed_ledger_rel,
         remaining_work=remaining_work,
     )
-    pr_number, pr_url = _create_github_pr(
-        worktree_path,
-        repo_slug=repo_slug,
-        branch=branch,
-        base_branch=base_branch,
-        pr_title=pr_title,
-        pr_body=pr_body,
-        draft=draft,
-        timeout_sec=timeout_sec,
+    pr_number, pr_url = run_step(
+        "pr",
+        lambda: _create_github_pr(
+            worktree_path,
+            repo_slug=repo_slug,
+            branch=branch,
+            base_branch=base_branch,
+            pr_title=pr_title,
+            pr_body=pr_body,
+            draft=draft,
+            timeout_sec=timeout_sec,
+        ),
     )
     telemetry_posted = (
         _post_pr_telemetry_best_effort(repo_slug, pr_number) if (post_telemetry and pr_number is not None) else False

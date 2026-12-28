@@ -46,46 +46,29 @@ def _ensure_ag_importable() -> None:
 
 _ensure_ag_importable()
 from antigravity_guard import workflows as wf
-
-REVIEW_SCHEMA: dict[str, Any] = {
-    "type": "object",
-    "required": ["skill", "enforcement", "verdict", "findings"],
-    "properties": {
-        "skill": {"type": "string"},
-        "enforcement": {"type": "string", "enum": ["gate", "advisory"]},
-        "verdict": {"type": "string", "enum": ["pass", "changes_requested", "error"]},
-        "findings": {
-            "type": "array",
-            "items": {
-                "type": "object",
-                "required": ["severity", "file", "issue", "suggested_fix"],
-                "properties": {
-                    "severity": {"type": "string", "enum": ["high", "medium", "low"]},
-                    "file": {"type": "string"},
-                    "line": {"type": ["integer", "null"]},
-                    "issue": {"type": "string"},
-                    "suggested_fix": {"type": "string"},
-                },
-            },
-        },
-    },
-}
+from antigravity_guard.workflow_adapter import WorkflowSession
+from antigravity_guard.workflow_engine import (
+    PRE_COMMIT_REVIEW_SCHEMA,
+    PRE_COMMIT_REVIEW_WORKFLOW_ID,
+    normalize_pre_commit_review_arguments,
+)
 
 phase("Pre-Checks & Skill Discovery")
 
-repo_path = Path(args.get("repo_path") or WORKSPACES[0]).resolve()
-pre_check_cmds: list[str] = list(args.get("pre_checks") or [])
-extra_skills: list[str] = list(args.get("extra_skills") or [])
-light_skills: list[str] = list(args.get("light_skills") or [])
-heavy_skills: list[str] = list(args.get("heavy_skills") or [])
-heavy_model = str(args.get("heavy_model", "inherit"))
-light_model = str(args.get("light_model", "flash"))
-fix_and_reverify = bool(args.get("fix_and_reverify", False))
-dry_run = bool(args.get("dry_run", False))
-issue_arg = args.get("issue")
+workflow_args = normalize_pre_commit_review_arguments(args)
+repo_path = Path(workflow_args["repo_path"] or WORKSPACES[0]).resolve()
+pre_check_cmds: list[str] = workflow_args["pre_checks"]
+extra_skills: list[str] = workflow_args["extra_skills"]
+light_skills: list[str] = workflow_args["light_skills"]
+heavy_skills: list[str] = workflow_args["heavy_skills"]
+heavy_model = workflow_args["heavy_model"]
+light_model = workflow_args["light_model"]
+fix_and_reverify = workflow_args["fix_and_reverify"]
+dry_run = workflow_args["dry_run"]
+issue_arg = workflow_args["issue"]
 issue_block = (
     wf.issue_context_block(
-        repo_path, int(issue_arg), instruction="flag staged changes that violate a constraint stated there"
+        repo_path, issue_arg, instruction="flag staged changes that violate a constraint stated there"
     )
     if issue_arg is not None
     else ""
@@ -129,6 +112,9 @@ else:
         print(wf.format_skill_review_markdown(prechecks, preview))
     else:
         phase("Parallel Skill Reviews")
+        session = WorkflowSession(repo_path, harness="antigravity", mode="run_workflow")
+        run_id = session.start(PRE_COMMIT_REVIEW_WORKFLOW_ID, workflow_args).run_id
+        session.advance(run_id)  # precheck -> review
         reviewers: dict[str, Any] = {}
         skill_specs: dict[str, dict[str, Any]] = {m["skill"]: m for m in matched}
         skill_models: dict[str, str] = {}
@@ -161,7 +147,7 @@ else:
                 f"Return findings via `finish` matching the JSON schema."
             )
             try:
-                res = await reviewer(turn_prompt, REVIEW_SCHEMA)
+                res = await reviewer(turn_prompt, PRE_COMMIT_REVIEW_SCHEMA)
                 res["model"] = model_name
                 res["conversation_id"] = reviewer.conversation_id
                 return res
@@ -183,7 +169,8 @@ else:
                     ],
                 }
 
-        results = await parallel(matched, run_reviewer)
+        results = session.record_reviews(run_id, await parallel(matched, run_reviewer))
+        session.advance(run_id)  # review -> reverify
 
         blocking = [
             r
@@ -253,7 +240,7 @@ else:
                         f"Re-check your matched files and return the updated verdict via `finish`."
                     )
                     try:
-                        updated = await reviewer(re_prompt, REVIEW_SCHEMA)
+                        updated = await reviewer(re_prompt, PRE_COMMIT_REVIEW_SCHEMA)
                         updated["model"] = skill_models[skill_name]
                         updated["conversation_id"] = reviewer.conversation_id
                         return updated
@@ -281,11 +268,14 @@ else:
                         return prev
 
                 reverified = await parallel(to_reverify, reverify_spec) if to_reverify else []
+                reverified = session.record_reviews(run_id, reverified)
+                session.advance(run_id)  # completes the run and removes its state file
                 for upd in reverified:
                     by_skill[upd["skill"]] = upd
                 results = [by_skill[m["skill"]] for m in updated_matched if m["skill"] in by_skill]
                 reviewers.clear()
                 print(wf.format_skill_review_markdown(prechecks, results))
         else:
+            session.advance(run_id)  # completes the run and removes its state file
             reviewers.clear()
             print(wf.format_skill_review_markdown(prechecks, results))
