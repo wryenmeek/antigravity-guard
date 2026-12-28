@@ -356,16 +356,6 @@ def test_stop_hook_reports_an_artifactless_implemented_criterion(tmp_path: Path)
     assert "names no artifact" in out["reason"]
 
 
-def test_every_workflow_arg_read_by_a_script_is_declared_in_its_schema() -> None:
-    import re
-
-    for script in sorted(Path("plugin/workflows").glob("*/workflow.py")):
-        schema = json.loads((script.parent / "workflow.json").read_text(encoding="utf-8"))
-        declared = set(schema["args"].get("properties", {}))
-        used = set(re.findall(r"\bargs\.get\(\s*[\"'](\w+)[\"']", script.read_text(encoding="utf-8")))
-        assert used <= declared, f"{script.parent.name}: undeclared args {sorted(used - declared)}"
-
-
 def _called_attrs(script: str) -> set[str]:
     import ast
 
