@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import io
 import json
+import threading
+import time
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -492,6 +494,105 @@ def test_hook_timeouts_exceed_worst_case_gate_budget() -> None:
     assert agy["antigravity-guard-hook"]["PreToolUse"][0]["hooks"][0]["timeout"] > budget
 
 
+def test_merge_deadline_covers_the_usual_calls_and_stays_below_hook_timeouts() -> None:
+    root = Path(__file__).parents[2]
+    claude = json.loads((root / "hooks" / "hooks.json").read_text(encoding="utf-8"))
+    agy = json.loads((root / "plugin" / "hooks.json").read_text(encoding="utf-8"))
+    host_timeouts = (
+        claude["hooks"]["PreToolUse"][0]["hooks"][0]["timeout"],
+        agy["antigravity-guard-hook"]["PreToolUse"][0]["hooks"][0]["timeout"],
+    )
+    usual_merge_calls = hooks._GATE_GH_TIMEOUT_SEC * 4 + 10
+    assert usual_merge_calls < hooks._MERGE_DEADLINE_SEC
+    assert min(host_timeouts) - hooks._MERGE_DEADLINE_SEC >= 10  # interpreter start-up and output
+
+
+@pytest.mark.parametrize("harness", ["claude", None])
+@pytest.mark.parametrize(
+    "cmd",
+    ["gh pr merge 1 && gh pr merge 2", "gh pr merge 1; gh pr merge 2", "gh pr merge 1 | gh pr merge 2"],
+)
+def test_chained_merge_that_outlives_the_deadline_is_denied(
+    cmd: str, harness: str | None, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    release = threading.Event()
+    seen: list[int] = []
+
+    def _second_merge_hangs(pr: int, repo: str | None) -> None:
+        seen.append(pr)
+        if pr == 2:
+            release.wait(30)
+
+    _merge_env(monkeypatch, telemetry_ok=True)
+    monkeypatch.setattr(hooks, "_telemetry_denial", _second_merge_hangs)
+    monkeypatch.setattr(hooks, "_MERGE_DEADLINE_SEC", 0.3)
+    payload: dict[str, Any] = (
+        {"tool_name": "Bash", "tool_input": {"command": cmd}, "cwd": "/repo"}
+        if harness
+        else {"toolCall": {"name": "run_command", "args": {"CommandLine": cmd}}, "cwd": "/repo"}
+    )
+    try:
+        with patch("sys.stdin", io.StringIO(json.dumps(payload))):
+            hooks.handle_pre_tool_hook(harness)
+    finally:
+        release.set()
+    out = json.loads(capsys.readouterr().out)
+    decision = out["hookSpecificOutput"]["permissionDecision"] if harness else out["decision"]
+    reason = out["hookSpecificOutput"]["permissionDecisionReason"] if harness else out["reason"]
+    assert decision == "deny"
+    assert "separate command" in reason
+    assert seen == [1, 2]
+
+
+def test_mcp_merge_that_outlives_the_deadline_is_denied(monkeypatch: pytest.MonkeyPatch) -> None:
+    release = threading.Event()
+    monkeypatch.setattr(hooks, "_MERGE_DEADLINE_SEC", 0.1)
+    monkeypatch.setattr(hooks, "_evaluate_pre_tool_payload", lambda payload: release.wait(30))
+    try:
+        decision = hooks._evaluate_within_deadline({"toolCall": {"name": "mcp__github__merge_pull_request"}})
+    finally:
+        release.set()
+    assert decision["decision"] == "deny"
+
+
+def test_merge_within_the_deadline_keeps_its_own_decision(monkeypatch: pytest.MonkeyPatch) -> None:
+    payload = {"toolCall": {"name": "run_command", "args": {"CommandLine": "gh pr merge 1"}}, "cwd": "/repo"}
+    _merge_env(monkeypatch, telemetry_ok=True)
+    assert hooks._evaluate_within_deadline(payload) == {"decision": "allow"}
+    _merge_env(monkeypatch, telemetry_ok=False)
+    assert "no telemetry report" in hooks._evaluate_within_deadline(payload)["reason"]
+
+
+def test_error_while_evaluating_a_merge_is_denied_not_reported_as_a_timeout(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    def _boom(payload: dict[str, Any]) -> dict[str, Any]:
+        raise ValueError("boom")
+
+    monkeypatch.setattr(hooks, "_evaluate_pre_tool_payload", _boom)
+    payload = {"toolCall": {"name": "run_command", "args": {"CommandLine": "gh pr merge 1"}}}
+    with patch("sys.stdin", io.StringIO(json.dumps(payload))):
+        hooks.handle_pre_tool_hook()
+    out = json.loads(capsys.readouterr().out)
+    assert out["decision"] == "deny"
+    assert "ValueError" in out["reason"]
+
+
+def test_unbalanced_quote_with_a_long_run_of_spaces_parses_quickly() -> None:
+    """The fallback split runs before the deadline starts, so it must stay linear in the command length."""
+    cmd = "gh pr merge 1 #'" + " " * 60_000 + "x"
+    started = time.monotonic()
+    segments = hooks._split_shell_segments(cmd)
+    assert time.monotonic() - started < 3
+    assert hooks._find_merge_segment(segments) is not None
+
+
+def test_command_without_a_merge_has_no_deadline(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(hooks, "_MERGE_DEADLINE_SEC", 0)
+    payload = {"toolCall": {"name": "run_command", "args": {"CommandLine": "git status"}}}
+    assert hooks._evaluate_within_deadline(payload) == {"decision": "allow"}
+
+
 def test_every_chained_merge_is_gated_not_only_the_first(monkeypatch: pytest.MonkeyPatch) -> None:
     _merge_env(monkeypatch, telemetry_ok=True, resolved=None)
     seen: list[int] = []
@@ -556,7 +657,7 @@ def test_issue_audit_fails_closed_when_git_cannot_list_staged(tmp_path: Path) ->
     from antigravity_guard import issue_audit
 
     with patch("antigravity_guard.issue_audit._git_files", return_value=None):
-        ok, msg = issue_audit.verify_issue_audits(tmp_path, mode="commit", commit_msg="Closes #5")
+        ok, msg = issue_audit.verify_issue_audits(tmp_path, mode="commit", closing_text="Closes #5")
     assert not ok
     assert "git failed" in msg
 

@@ -45,10 +45,10 @@ Running `antigravity-guard lint-issue` before labeling an issue `ready-for-agent
 - **Checks completeness:** Verifies blast-radius notes, documentation criteria, and parity between `### Skill Review Criteria` and `## Acceptance Criteria`. With `--strict`, also fails closed if `## Acceptance Criteria` lacks `- [ ]` checklist items or if no required skills match and no `### Skill Review Criteria` section is present (catching unsliced specs before `ready-for-agent`).
 
 ### 4. Confidence That Closed Issues Are Truly Complete (`verify-issue`)
-When a PR or commit closes an issue (`Closes #N`), Antigravity Guard checks `.infigraph/reviews/issue_<N>_audit.json` to verify:
+When a PR or commit closes an issue (`Closes|Fixes|Resolves #N` and their `close`/`fix`/`resolve` variants, in a commit message or the PR description), Antigravity Guard checks `.infigraph/reviews/issue_<N>_audit.json` to verify:
 - An independent subagent review actually ran and corroborated the result.
 - Every finding was adjudicated and resolved.
-- Every acceptance criterion is marked `IMPLEMENTED`. When a criterion names an `artifact`, that file must exist inside the repository, and its `artifact_sha256` and `symbols` (when given) must still match; a criterion with no `artifact` is accepted on its status alone.
+- Every acceptance criterion is marked `IMPLEMENTED`. When a criterion names an `artifact`, that file must exist inside the repository, and its `artifact_sha256` and `symbols` (when given) must still match; an `IMPLEMENTED` criterion with no `artifact` is rejected.
 
 ### 5. Safer Git & Worktree Habits Out of the Box
 Even in repositories with **no** extra configuration files, installing the Antigravity Guard plugin gives you immediate protection:
@@ -92,7 +92,7 @@ Antigravity Guard is designed to work out of the box with minimal setup, but it 
 - **Protected branches:** Direct pushes to `main` and `master` are blocked by `PreToolUse`.
 - **Worktrees:** `git merge` and `gh pr merge` are blocked from inside any linked git worktree (`.worktrees/`, `.claude/worktrees/`, …), except `git merge --abort`.
 - **Commit trailers:** Commits are expected to carry `Antigravity-Session-ID: <uuid>` (or `Claude-Session-ID:` / `External-Session-ID:` for external tools), plus `validated-by:` footers when skills were reviewed.
-- **Issue closure & triage conventions:** `Closes|Fixes|Resolves #<N>` triggers `.infigraph/reviews/issue_<N>_audit.json` validation. `lint-issue` and `AGENTS.md` are designed to pair with Matt Pocock's triage & engineering skills (configured per-repo via `/setup-matt-pocock-skills`): they assume the default triage label vocabulary (`ready-for-agent`, `ready-for-human`), GitHub Issues via `gh`, single-context domain docs (`GLOSSARY.md`, `docs/adr/`), and `## Blocked by` and `## Acceptance Criteria` headings (as produced by Pocock's `to-tickets`). `### Skill Review Criteria` is this repo's own convention, not a Pocock heading. Note that `lint-issue` currently checks the default `ready-for-agent` / `ready-for-human` label strings directly rather than reading custom label mappings from `docs/agents/triage-labels.md`, and `/setup-matt-pocock-skills` itself is optional if your repo already uses those default labels.
+- **Issue closure & triage conventions:** `Closes|Fixes|Resolves #<N>` (and the `close[sd]`/`fix(e[sd])`/`resolve[sd]` forms, in a commit message or the PR body) triggers `.infigraph/reviews/issue_<N>_audit.json` validation. `lint-issue` and `AGENTS.md` are designed to pair with Matt Pocock's triage & engineering skills (configured per-repo via `/setup-matt-pocock-skills`): they assume the default triage label vocabulary (`ready-for-agent`, `ready-for-human`), GitHub Issues via `gh`, single-context domain docs (`GLOSSARY.md`, `docs/adr/`), and `## Blocked by` and `## Acceptance Criteria` headings (as produced by Pocock's `to-tickets`). `### Skill Review Criteria` is this repo's own convention, not a Pocock heading. Note that `lint-issue` currently checks the default `ready-for-agent` / `ready-for-human` label strings directly rather than reading custom label mappings from `docs/agents/triage-labels.md`, and `/setup-matt-pocock-skills` itself is optional if your repo already uses those default labels.
 
 ### 4. Always-On vs. Opt-In Boundaries
 - **Always-on (with plugin/action):** `--no-verify` block, `main`/`master` push block, linked-worktree merge block, session ID trailers, and PR telemetry.
@@ -100,7 +100,7 @@ Antigravity Guard is designed to work out of the box with minimal setup, but it 
   - `verify-skills` & `audit-skills` activate only when `.github/required-skills.json` exists. With `--trusted-base-ref`, `verify-skills` also activates when only the base ref has the file.
   - The pending Pre-Merge Guard status for a missing Telemetry Report activates only with `--pending-when-missing-report` together with `--post-status`; without it, a missing report fails `verify`.
   - `lint-issue` activates only when `.github/required-skills.json` or `.infigraph/` exists.
-  - `verify-issue` activates when a commit/PR closes an issue (`Closes #N`) or when an active `.infigraph/reviews/issue_<N>_audit.json` ledger is present.
+  - `verify-issue` activates when a commit message or PR body closes an issue (`Closes #N` or another closing keyword) or when an active `.infigraph/reviews/issue_<N>_audit.json` ledger is present.
 
 ---
 
@@ -130,6 +130,7 @@ Antigravity Guard is designed to work out of the box with minimal setup, but it 
 | `git commit` | Allowed; a `Claude-Session-ID:` trailer is added through `updatedInput`, plus `validated-by:` footers when required skills have fresh receipts |
 | Commit staged files covered by a `gate` rule without a fresh Skill Receipt | Denied until the skill is read or invoked |
 | `git push` to `main` / `master`; `git merge` / `gh pr merge` in a linked worktree (except `git merge --abort`) | Denied |
+| A merge whose checks take longer than 45 seconds in total, for example several `gh pr merge` commands in one line | Denied; run each merge as a separate command |
 | Unparseable or unrecognised payload, or an internal error while evaluating | Denied (fail closed, exit code 0 with a deny decision) |
 | A missing `antigravity-guard` binary | Denied (the manifest converts the failure to exit 2) |
 
