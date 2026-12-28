@@ -491,6 +491,7 @@ def test_pr_triage_workflow_script_execution(tmp_path, capsys):
             "priority": "high",
             "recommended_action": "needs-review",
             "blockers": [],
+            "agent_id": "a3d30b89-8e0d-4eeb-9e4f-ec0f3d764a73",
         }
 
     async def fake_parallel(items, fn):

@@ -175,11 +175,14 @@ else:
                     session.submit(
                         run_id,
                         {
+                            "protocol_version": request.protocol_version,
                             "request_id": request.request_id,
                             "run_id": run_id,
                             "workflow_id": PR_TRIAGE_WORKFLOW_ID,
                             "workflow_version": request.workflow_version,
                             "phase_id": request.phase_id,
+                            "sequence": request.sequence,
+                            "capabilities": list(request.required_capabilities),
                             "harness": "antigravity",
                             "agent_id": agent_id,
                             "evidence": {"harness": "antigravity", "agent_id": agent_id},

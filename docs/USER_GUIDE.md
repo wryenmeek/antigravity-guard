@@ -152,7 +152,7 @@ Antigravity Guard is designed to work out of the box with minimal setup, but it 
 
 ## Bundled Workflows in both Harnesses
 
-The four Bundled Workflows (`pr-triage`, `issue-readiness-audit`, `pre-commit-review`, `issue-implement`) run in Antigravity via `run_workflow` and in Claude Code via the `/antigravity-guard:<workflow>` commands. Both use the same canonical arguments and the shared engine (ADR-0012); only the agent runtime differs. Run `antigravity-guard workflow matrix` for the support matrix.
+The four Bundled Workflows (`pr-triage`, `issue-readiness-audit`, `pre-commit-review`, `issue-implement`) run in Antigravity via `run_workflow` and in Claude Code via the `/antigravity-guard:<workflow>` commands (shared runner protocol in [workflow-runner.md](workflow-runner.md)). `pr-triage` drives `WorkflowSession` on both harnesses; migrating the remaining three Antigravity scripts onto `WorkflowSession` is tracked as a follow-up. Run `antigravity-guard workflow matrix` for the support matrix.
 
 - **Fail closed:** a missing capability (for example `host.git_mutation` in Claude `noninteractive` mode, unless `--grant host.git_mutation` attests that your permission allowlist covers it) stops the run with a diagnostic; nothing falls back to a weaker check.
 - **Recovery:** active run state lives under the repository's shared Git directory (`antigravity-guard/workflow-runs/`), outside tracked files. Resume with `antigravity-guard workflow next <run_id>` from any linked worktree or either Harness. Commit, push, and PR steps are flagged `verify_prior_outcome` and are never repeated without verifying the prior effect.

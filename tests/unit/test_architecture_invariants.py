@@ -219,3 +219,15 @@ def test_modified_files_have_no_raw_gh_subprocess_calls() -> None:
                     f"{rel}:{node.lineno}: modified file contains raw `subprocess.run(['gh', ...])`; migrate to `github.run_gh`"
                 )
     assert violations == [], "\n".join(violations)
+
+
+def test_workflow_specs_and_commands_stay_in_sync() -> None:
+    """Every `WorkflowSpec.phase_specs` ID belongs to `spec.phases` and `commands/*.md` matches `WORKFLOW_SPECS`."""
+    from antigravity_guard.workflow_engine import WORKFLOW_SPECS
+
+    repo_root = Path(__file__).resolve().parents[2]
+    for workflow_id, spec in WORKFLOW_SPECS.items():
+        phase_ids = {phase.id for phase in spec.phase_specs}
+        assert phase_ids <= set(spec.phases), f"{workflow_id}: phase_specs {phase_ids} not subset of {spec.phases}"
+    command_ids = {p.stem for p in (repo_root / "commands").glob("*.md")}
+    assert command_ids == set(WORKFLOW_SPECS), f"commands/ {command_ids} != WORKFLOW_SPECS {set(WORKFLOW_SPECS)}"
