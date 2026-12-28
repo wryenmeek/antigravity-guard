@@ -29,6 +29,13 @@ from antigravity_guard.hooks import (
 )
 from antigravity_guard.issue_audit import handle_stop_hook, verify_issue_audits
 from antigravity_guard.issue_lint import lint_issue, lint_issues_batch, parse_issue_spec
+from antigravity_guard.model_eval import (
+    DEFAULT_MIN_QUALITY,
+    Selector,
+    evaluate_models,
+    format_model_report,
+    parse_selector,
+)
 from antigravity_guard.plugin_sync import (
     find_agy,
     installed_plugin_version_drift,
@@ -193,6 +200,45 @@ def _add_gate_commands(subparsers: argparse._SubParsersAction[argparse.ArgumentP
     p_disc.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON output")
 
 
+def _quality_ratio(raw: str) -> float:
+    value = float(raw)
+    if not 0 < value <= 1:
+        raise argparse.ArgumentTypeError("must be more than 0 and at most 1")
+    return value
+
+
+def _compare_side(raw: str) -> Selector:
+    try:
+        return parse_selector(raw)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(str(exc)) from exc
+
+
+def _add_eval_models_command(subparsers: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
+    p_eval = subparsers.add_parser(
+        "eval-models", help="Score skills and agents by model and effort, and suggest cheaper tiers"
+    )
+    p_eval.add_argument("--cwd", type=Path, default=None, help="Target repository directory")
+    p_eval.add_argument("--skill", type=str, default=None, help="Score only this skill or agent label")
+    p_eval.add_argument(
+        "--min-quality",
+        type=_quality_ratio,
+        default=DEFAULT_MIN_QUALITY,
+        help="Share of the baseline first-pass rate that a cheaper tier must keep (default: 0.95)",
+    )
+    p_eval.add_argument(
+        "--compare",
+        nargs=2,
+        type=_compare_side,
+        default=None,
+        metavar=("BASELINE", "CANDIDATE"),
+        help="Diff two MODEL[:EFFORT] tiers or two START..END date windows",
+    )
+    p_eval.add_argument("--routes", type=Path, default=None, metavar="PATH", help="Router request-routes.jsonl file")
+    p_eval.add_argument("--strict", action="store_true", help="Exit 1 when required inputs are missing or invalid")
+    p_eval.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON output")
+
+
 def _add_maintenance_commands(subparsers: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
     p_prune = subparsers.add_parser("prune", help="Prune merged branches and attached git worktrees")
     p_prune.add_argument("--cwd", type=str, default=None, help="Target repository directory")
@@ -234,6 +280,7 @@ def build_parser() -> argparse.ArgumentParser:
     subparsers = parser.add_subparsers(dest="command", required=True)
     _add_pr_commands(subparsers)
     _add_gate_commands(subparsers)
+    _add_eval_models_command(subparsers)
     _add_maintenance_commands(subparsers)
     return parser
 
@@ -434,6 +481,23 @@ def _run_audit_skills(args: argparse.Namespace) -> int:
     return 0 if ok else 1
 
 
+def _run_eval_models(args: argparse.Namespace) -> int:
+    import json
+
+    report = evaluate_models(
+        args.cwd,
+        skill=args.skill,
+        min_quality=args.min_quality,
+        compare=tuple(args.compare) if args.compare else None,
+        routes_path=args.routes,
+    )
+    failed = args.strict and bool(report["problems"])
+    for problem in report["problems"]:
+        sys.stderr.write(f"{'ERROR' if failed else 'WARNING'}: {problem}\n")
+    print(json.dumps(report, indent=2) if args.as_json else format_model_report(report))
+    return 1 if failed else 0
+
+
 def _run_init_skills(args: argparse.Namespace) -> int:
     ok, msg = init_required_skills(args.cwd, force=args.force, auto=getattr(args, "auto", False))
     (sys.stdout if ok else sys.stderr).write(msg + "\n")
@@ -500,6 +564,7 @@ def main() -> None:
         "verify-issue": lambda: _run_verify_issue(args),
         "lint-issue": lambda: _run_lint_issue(args),
         "audit-skills": lambda: _run_audit_skills(args),
+        "eval-models": lambda: _run_eval_models(args),
         "init-skills": lambda: _run_init_skills(args),
         "discover-skills": lambda: _run_discover_skills(args),
         "hook-pre-tool": lambda: _run_hook(handle_pre_tool_hook, args.harness),

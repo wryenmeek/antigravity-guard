@@ -161,6 +161,7 @@ def get_session_telemetry(cid: str, conv_dirs: tuple[str, ...] | None = None) ->
 
     uncached = cached = thoughts = candidates = 0
     model_name = "gemini-3.8-flash-tiered"
+    models: set[str] = set()
     for _idx, data in rows:
         if not isinstance(data, bytes):
             continue
@@ -171,6 +172,7 @@ def get_session_telemetry(cid: str, conv_dirs: tuple[str, ...] | None = None) ->
         candidates += ca
         if row_model:
             model_name = row_model
+            models.add(row_model)
 
     output_total = thoughts + candidates
     gross_context = uncached + cached + output_total
@@ -179,6 +181,7 @@ def get_session_telemetry(cid: str, conv_dirs: tuple[str, ...] | None = None) ->
         "cid": cid,
         "turns": len(rows),
         "model": model_name,
+        "models": sorted(models),
         "uncached_prompt": uncached,
         "cached_prompt": cached,
         "thoughts": thoughts,

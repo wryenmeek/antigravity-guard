@@ -1,0 +1,265 @@
+"""#102: `eval-models` joins, first-pass and retry definitions, ranking rules, and option handling."""
+
+from __future__ import annotations
+
+import json
+from typing import Any
+
+import pytest
+
+from antigravity_guard.model_eval import evaluate_models, format_model_report, parse_selector
+from tests.conftest import GitWorktreeFixture
+from tests.model_eval_fixtures import BIG, SKILL, SMALL, EvalCli, EvalWorld
+from tests.model_eval_fixtures import cli as cli
+from tests.model_eval_fixtures import world as world
+
+
+def _only_cell(report: dict[str, Any]) -> dict[str, Any]:
+    assert len(report["cells"]) == 1
+    return report["cells"][0]
+
+
+# --- first-pass success ------------------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("ledger", "expected"),
+    [
+        ({}, 1.0),
+        ({"findings": []}, 1.0),
+        ({"clean": False}, 0.0),  # a VERIFIED finding needed a fix, even though it is remediated now
+        ({"acceptance_criteria": [{"status": "IMPLEMENTED"}, {"status": "PARTIAL"}]}, 0.0),
+        ({"phase": "SEEDED_OPEN"}, None),  # an open audit has no result yet
+    ],
+)
+def test_first_pass_rate_follows_the_ledger(world: EvalWorld, ledger: dict[str, Any], expected: float | None) -> None:
+    world.run("a", SKILL, BIG, clean=None)
+    world.ledger("a", **ledger)
+    assert _only_cell(evaluate_models(world.repo))["first_pass_rate"] == expected
+
+
+def test_outcome_reaches_the_session_that_launched_the_auditor(world: EvalWorld) -> None:
+    world.run("parent", "tdd", BIG, clean=None)
+    world.run("unaudited", "tdd", BIG, clean=None)
+    world.launched("parent", "auditor-1", "auditor-2")
+    world.ledger("auditor-1")
+    world.ledger("auditor-2", clean=False)
+    world.ledger("someone-else", clean=False)
+    cell = _only_cell(evaluate_models(world.repo))
+    assert (cell["runs"], cell["outcomes"], cell["first_pass_rate"]) == (2, 2, 0.5)
+
+
+@pytest.mark.parametrize("content", ["{bad", "[]", '{"findings": []}', '{"acceptance_criteria": ["x"]}'])
+def test_invalid_ledger_is_named_as_a_problem(world: EvalWorld, content: str) -> None:
+    world.run("a", SKILL, BIG)
+    bad = world.repo / ".infigraph" / "reviews" / "issue_99_audit.json"
+    bad.write_text(content, encoding="utf-8")
+    report = evaluate_models(world.repo)
+    assert report["problems"] == ["Unreadable Issue Audit Ledger: issue_99_audit.json"]
+    assert _only_cell(report)["first_pass_rate"] == 1.0
+
+
+# --- receipts, retries and agents --------------------------------------------------------------------------------
+
+
+def test_plugin_data_copy_of_a_receipt_is_not_a_retry(world: EvalWorld, monkeypatch: pytest.MonkeyPatch) -> None:
+    row = world.receipt("a", SKILL)
+    world.telemetry("a", BIG)
+    plugin_data = world.home / "plugin-data"
+    plugin_data.mkdir()
+    (plugin_data / "skill-receipts.jsonl").write_text(json.dumps(row) + "\n", encoding="utf-8")
+    monkeypatch.setenv("PLUGIN_DATA", str(plugin_data))
+    report = evaluate_models(world.repo)
+    assert report["inputs"]["skill_receipts"] == 1
+    assert _only_cell(report)["mean_retries"] == 0.0
+
+
+def test_receipts_without_session_or_measured_turns_are_not_scored(world: EvalWorld) -> None:
+    world.receipt("a", "")
+    world.receipt("no-usage", SKILL)
+    world.telemetry("no-usage", BIG, uncached=0)  # a turn without tokens must not look like a free run
+    report = evaluate_models(world.repo)
+    assert report["cells"] == []
+    assert report["inputs"]["unmeasured_sessions"] == 1
+    assert report["problems"] == ["No session with a matching Skill Receipt has a readable conversation database"]
+
+
+def test_agent_run_is_the_child_session_and_has_no_retry_count(world: EvalWorld) -> None:
+    """The parent's model and tokens must not be charged to the agent that it launched."""
+    world.receipt("parent", "subagent:research", tool="invoke_subagent")
+    world.telemetry("parent", BIG, uncached=500_000)
+    world.launched("parent", "child-1", "child-2")
+    world.telemetry("child-1", SMALL, uncached=1_000)
+    world.telemetry("child-2", SMALL, uncached=3_000)
+    cell = _only_cell(evaluate_models(world.repo))
+    assert (cell["subject"], cell["model"], cell["runs"]) == ("subagent:research", SMALL, 2)
+    assert cell["mean_billed_tokens"] == 2000.0
+    assert cell["mean_retries"] is None
+
+
+def test_children_of_a_session_with_two_agent_kinds_stay_unattributed(world: EvalWorld) -> None:
+    for label in ("subagent:research", "workflow:pr-triage"):
+        world.receipt("parent", label, tool="invoke_subagent")
+    world.telemetry("parent", BIG)
+    world.launched("parent", "child")
+    world.telemetry("child", SMALL)
+    for skill in (None, "subagent:research"):  # a filter must not hide the second kind
+        report = evaluate_models(world.repo, skill=skill)
+        assert report["cells"] == []
+        assert report["inputs"]["unattributed_delegations"] == (2 if skill is None else 1)
+
+
+def test_skill_filter_accepts_either_separator(world: EvalWorld) -> None:
+    world.run("a", SKILL, BIG)
+    world.run("b", "tdd", BIG)
+    assert _only_cell(evaluate_models(world.repo, skill="CE_code_review"))["subject"] == SKILL
+    assert evaluate_models(world.repo, skill="nope")["problems"] == ["No matching Skill Receipts found"]
+
+
+# --- models, effort and ranking ----------------------------------------------------------------------------------
+
+
+def test_sessions_with_several_models_or_efforts_are_never_ranked(world: EvalWorld) -> None:
+    world.run("steady", SKILL, BIG, uncached=9_000)
+    world.run("switched", SKILL, BIG, uncached=10)
+    world.telemetry("switched", SMALL, uncached=10)
+    world.run("two-efforts", SKILL, SMALL, uncached=10)
+    world.route("two-efforts", effort="low")
+    world.route("two-efforts", effort="high")
+    world.run("unnamed", SKILL, "", uncached=10)
+    report = evaluate_models(world.repo, routes_path=world.routes)
+    ranks = {(c["model"], c["effort"]): c["pareto_optimal"] for c in report["cells"]}
+    assert ranks == {
+        (BIG, "unknown"): True,
+        ("mixed", "unknown"): None,
+        (SMALL, "mixed"): None,
+        ("unknown", "unknown"): None,
+    }
+    assert report["recommendations"] == []
+
+
+def _tier(world: EvalWorld, name: str, model: str, passed: int, total: int, **run: Any) -> None:
+    for i in range(total):
+        world.run(f"{name}{i}", SKILL, model, clean=i < passed, **run)
+
+
+@pytest.mark.parametrize(("passed", "min_quality", "expected"), [(19, 0.95, 1), (18, 0.95, 0), (18, 0.9, 1)])
+def test_quality_tolerance_boundary(world: EvalWorld, passed: int, min_quality: float, expected: int) -> None:
+    _tier(world, "big", BIG, 20, 20, uncached=9_000)
+    _tier(world, "small", SMALL, passed, 20, uncached=1_000)
+    assert len(evaluate_models(world.repo, min_quality=min_quality)["recommendations"]) == expected
+
+
+def test_cheaper_tier_with_more_turns_is_not_recommended(world: EvalWorld) -> None:
+    world.run("big", SKILL, BIG, uncached=9_000)
+    world.run("small", SKILL, SMALL, uncached=1_000, turns=2)
+    assert evaluate_models(world.repo)["recommendations"] == []
+
+
+def test_equal_cost_is_decided_by_fewer_retries(world: EvalWorld) -> None:
+    world.run("big", SKILL, BIG, uncached=9_000)
+    world.run("a", SKILL, "a-retries-more", uncached=1_000, receipts=3)
+    world.run("b", SKILL, "b-retries-less", uncached=1_000, receipts=2)
+    assert evaluate_models(world.repo)["recommendations"][0]["candidate"]["model"] == "b-retries-less"
+
+
+def test_same_model_needs_known_effort_on_both_sides(world: EvalWorld) -> None:
+    """`high -> unknown` names no setting that someone could choose."""
+    world.run("high", SKILL, BIG, uncached=9_000)
+    world.route("high", effort="high")
+    world.run("unlogged", SKILL, BIG, uncached=1_000)
+    assert evaluate_models(world.repo, routes_path=world.routes)["recommendations"] == []
+
+
+def test_route_lines_without_a_session_are_reported(world: EvalWorld) -> None:
+    world.run("a", SKILL, BIG)
+    world.routes.write_text('{bad\n[1]\n\n{"effort": "low"}\n', encoding="utf-8")
+    report = evaluate_models(world.repo, routes_path=world.routes)
+    assert report["problems"] == ["3 line(s) of the router request log have no usable session ID"]
+    assert report["inputs"]["route_requests"] == 0
+
+
+# --- options and text output -------------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("text", "model", "effort"),
+    [("gemini-4-carbon", "gemini-4-carbon", None), ("gemini-4-carbon:high", "gemini-4-carbon", "high")],
+)
+def test_parse_selector_reads_a_tier(text: str, model: str, effort: str | None) -> None:
+    selector = parse_selector(text)
+    assert (selector.model, selector.effort) == (model, effort)
+
+
+@pytest.mark.parametrize(
+    "text", ["", ":high", "model:", "..", "soon..later", "2026-12-02..2026-12-01", "2026-12-01..2026-12-01"]
+)
+def test_parse_selector_rejects_unusable_text(text: str) -> None:
+    with pytest.raises(ValueError):
+        parse_selector(text)
+
+
+@pytest.mark.parametrize(
+    "argv", [("--min-quality", "0"), ("--min-quality", "1.1"), ("--min-quality", "nan"), ("--compare", "..", "x")]
+)
+def test_cli_rejects_invalid_option_values(cli: EvalCli, argv: tuple[str, ...]) -> None:
+    assert cli(*argv)[0] == 2
+
+
+def test_strict_fails_when_a_compare_side_matches_nothing(world: EvalWorld, cli: EvalCli) -> None:
+    world.run("a", SKILL, BIG)
+    argv = ("--compare", BIG, "retired-model")
+    assert cli(*argv)[0] == 0
+    code, out, err = cli(*argv, "--strict")
+    assert code == 1
+    assert "ERROR: No run matches --compare retired-model" in err
+    assert f"{SKILL}: only in baseline" in out
+
+
+def test_compare_does_not_call_an_unknown_metric_a_regression(world: EvalWorld) -> None:
+    world.run("a", SKILL, BIG)
+    world.run("b", SKILL, SMALL, clean=None)
+    comparison = evaluate_models(world.repo, compare=(parse_selector(BIG), parse_selector(SMALL)))["compare"]
+    assert comparison["subjects"][0]["delta"]["first_pass_rate"] is None
+    assert comparison["regressed"] is False
+
+
+def test_text_report_shows_unknown_values_and_recommendation(world: EvalWorld, cli: EvalCli) -> None:
+    world.run("big", SKILL, BIG, uncached=10_000)
+    world.run("small", SKILL, SMALL, uncached=2_500)
+    world.run("unaudited", "tdd", BIG, clean=None)
+    code, out, err = cli("--compare", BIG, SMALL)
+    assert code == 0
+    assert err == ""
+    assert (
+        f"{SKILL}: {BIG}:unknown -> {SMALL}:unknown (first-pass 100% -> 100% of 1, billed 10,000 -> 2,500, -75.0%)"
+        in out
+    )
+    assert f"tdd | {BIG}:unknown | runs 1 | first-pass unknown of 0" in out
+    assert f"{SKILL}: ok: first_pass_rate 1 -> 1" in out
+
+
+def test_text_report_without_runs(world: EvalWorld) -> None:
+    text = format_model_report(evaluate_models(world.repo, compare=(parse_selector("a"), parse_selector("b"))))
+    assert "0 measured session(s)" in text
+    assert text.count("none") == 1
+    assert "no matching runs" in text
+
+
+def test_window_starts_at_midnight_utc() -> None:
+    selector = parse_selector("2026-12-01..2026-12-02")
+    assert (selector.start, selector.end) == (1_796_083_200.0, 1_796_169_600.0)
+
+
+def test_linked_worktree_also_reads_the_primary_checkout(
+    world: EvalWorld, git_worktree_env: GitWorktreeFixture
+) -> None:
+    """Records may exist in both checkouts: the worktree's ledger wins and none is counted twice."""
+    primary = EvalWorld(git_worktree_env.repo_dir, world.home)
+    primary.run("a", SKILL, BIG, clean=False)
+    primary.run("b", SKILL, BIG)
+    worktree = EvalWorld(git_worktree_env.worktree_dir, world.home)
+    worktree.ledger("a", clean=True)  # the same issue number as the primary checkout's failed ledger
+    report = evaluate_models(worktree.repo)
+    assert report["inputs"]["completed_ledgers"] == 2
+    assert _only_cell(report)["first_pass_rate"] == 1.0

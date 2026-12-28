@@ -1,6 +1,6 @@
 ---
 name: antigravity-guard
-description: Antigravity Guard CLI and Bundled Workflows. Use when recording or verifying commit/skill receipts, auditing issue completion or readiness, posting or verifying PR token spend telemetry, syncing the plugin, or running multi-PR triage, staged pre-commit multi-skill review, batch issue readiness audits, or ready-for-agent issue implementation.
+description: Antigravity Guard CLI and Bundled Workflows. Use when recording or verifying commit/skill receipts, auditing issue completion or readiness, posting or verifying PR token spend telemetry, comparing model and effort tiers per skill, syncing the plugin, or running multi-PR triage, staged pre-commit multi-skill review, batch issue readiness audits, or ready-for-agent issue implementation.
 ---
 
 # Antigravity Guard & Provenance Gate
@@ -24,6 +24,7 @@ antigravity-guard verify --pr <PR_NUMBER> [--post-status] [--pending-when-missin
 antigravity-guard verify-skills [--cwd PATH] [--staged-only] [--session-id UUID] [--trusted-base-ref REF]
 antigravity-guard discover-skills [--cwd PATH] [--link-missing] [--json]
 antigravity-guard audit-skills [--cwd PATH] [--limit 30] [--check-promotion] [--strict] [--json]
+antigravity-guard eval-models [--cwd PATH] [--skill NAME] [--min-quality 0.95] [--compare BASELINE CANDIDATE] [--routes PATH] [--strict] [--json]
 antigravity-guard init-skills [--cwd PATH] [--force] [--auto]
 antigravity-guard verify-issue [--cwd PATH] [--issue N] [--mode commit|strict] [--commit-msg MSG] [--transcript-path PATH] [--no-verify-transcripts]
 antigravity-guard lint-issue [--cwd PATH] (--issue N | --issues SPEC | --all-ready | --file PATH) [--repo owner/repo] [--strict] [--json]
@@ -48,6 +49,7 @@ antigravity-guard version
 ### 5. Skill Governance, Promotion & Glob Sizing Rubric
 - **Setup & Discovery (`.github/required-skills.json`):** Run `antigravity-guard discover-skills --link-missing` to inventory local roots and symlink `~/.agents/skills/` clusters, then `antigravity-guard init-skills --auto` to generate repo-tailored rules (`"gate"` or `"advisory"`). Run `audit-skills --strict` to catch dead globs, missing skills, missing transitive deps, overly broad wildcards (root catch-alls or `>= 80%` of tracked files), and overlapping same-skill rules.
 - **Advisory → Gate Promotion (`audit-skills --check-promotion`):** Promote an `advisory` rule to `gate` only after $\ge 80\%$ adoption across $\ge 3$ commits/PRs, `0` manual overrides, clean CI runs, and tight globs.
+- **Model & Effort Tiers (`eval-models`):** Before you move a skill or agent to a cheaper model or effort, run `eval-models --skill <name> --json` and read `recommendations`, `outcomes` and `problems`. After a CLI or `SKILL.md` update, run `eval-models --compare ..<date> <date>..` and read `compare.regressed`. Effort is `unknown` unless `--routes` names a router `request-routes.jsonl`. Do not treat `unknown` as a pass.
 - **Glob Sizing:** Balance *co-change coupling* (avoid missing related files) against *relevance dilution* (avoid unbounded `**/*` wildcards that cause context thrashing). Prefer scoped brace globs like `src/**/*.{js,ts}`.
 - **Husky v9 Integration:** In Node/TS repos using Husky v9 (`npm install` resets `core.hooksPath` to `.husky/`), enforce `Antigravity-Session-ID:` UUIDv4 trailers inside `.husky/commit-msg` rather than `git config core.hooksPath .githooks`.
 
