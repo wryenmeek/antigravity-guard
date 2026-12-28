@@ -7,7 +7,7 @@ Consult these records before altering runtime dependencies, telemetry reporting,
 | [0001](0001-zero-runtime-dependencies.md) | Zero runtime Python dependencies | Adding libraries, changing `pyproject.toml`, or editing `telemetry.py` / `github.py` |
 | [0002](0002-pr-comment-telemetry-receipts.md) | PR-comment Telemetry Receipts computed locally | Changing `post`, `verify`, or Antigravity conversation DB discovery |
 | [0003](0003-dual-skill-provenance-jsonl-and-commit-trailers.md) | Dual skill provenance via JSONL receipts and commit trailers | Changing `verify-skills`, `audit-skills`, or CI skill verification |
-| [0004](0004-infigraph-convention-without-runtime-dependency.md) | `.infigraph/` convention without runtime CLI dependency | Changing `issue_audit.py`, `issue_lint.py`, or AST/hash checks |
+| [0004](0004-infigraph-convention-without-runtime-dependency.md) | `.infigraph/` convention without runtime CLI dependency | Changing `issue_audit.py`, `issue_lint.py`, the `infigraph` probe in `doctor.py`, or AST/hash checks |
 | [0005](0005-harness-hooks-and-layered-opt-in.md) | Harness hooks for Baseline Safety and layered opt-in | Changing `plugin/hooks.json`, `hooks.py`, opt-in markers, or Husky guidance |
 | [0006](0006-backwards-compatible-aliases-and-floating-tags.md) | Backwards-compatible aliases and floating Action tags | Changing `antigravity_telemetry`, CLI entrypoints, or `release.yml` |
 | [0007](0007-issue-telemetry-receipts.md) | Issue Telemetry Receipts for definition and refinement spend *(proposed)* | Changing `post --issue`, `issue_refinement_skills`, or issue-touch telemetry hooks |

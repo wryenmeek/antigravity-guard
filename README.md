@@ -53,6 +53,8 @@ Re-run `sync-plugin --clean-legacy` after every CLI upgrade. `validate-plugin`, 
 
 `validate-plugin` and `sync-plugin` also compare bundle content, because a merged docs, rules, or workflow change can leave the version unchanged. `sync-plugin` records a SHA-256 content hash in `installed_version.json`. The two commands warn on stderr when the recorded hash, or the installed files themselves, differ from the repository's `plugin/` bundle, and name `antigravity-guard sync-plugin --clean-legacy` as the fix. The warning never changes the exit code. The hooks do not run this check.
 
+Run `antigravity-guard doctor` when something does not work, or after you upgrade `agy`, `gh`, or the guard. It checks the tools, the `gh` login, the installed plugin, the hook command, and the Antigravity file formats that the guard reads, and names a fix for each problem. It changes nothing. See [Check Your Setup with `doctor`](docs/USER_GUIDE.md#check-your-setup-with-doctor) for the checks, exit codes, and time limits.
+
 ### Claude Code
 
 The Claude Code harness reads `.claude-plugin/plugin.json` and `hooks/hooks.json`. Its hooks run the bare `antigravity-guard` command, so the CLI **must be on `PATH` for the shell Claude Code launches** (`pip install` into a venv that is not active, or an unexported `~/.local/bin`, is not enough). Verify with `command -v antigravity-guard`. If the binary is missing or fails, `PreToolUse` fails closed (the manifest converts the failure to exit 2, so governed Bash and merge actions are blocked), but `PostToolUse` and `Stop` fail with a non-blocking exit 127, so Skill Receipt capture and Stop checks silently do not run.
@@ -151,6 +153,7 @@ antigravity-guard lint-issue [--cwd PATH] (--issue N | --issues SPEC | --all-rea
 antigravity-guard prune [--cwd /path/to/repo] [--quiet]
 antigravity-guard validate-plugin [--repo-root PATH] [--strict] [--skip-agy]
 antigravity-guard sync-plugin [--repo-root PATH] [--clean-legacy]
+antigravity-guard doctor [--json]  # read-only health check; exit 1 when a required tool or schema is broken
 antigravity-guard workflow {matrix,start,request,submit,next,advance}  # drive a Bundled Workflow via the shared engine
 antigravity-guard version
 ```
@@ -234,6 +237,8 @@ uv run --locked actionlint
 uv run --locked pytest -q --cov=antigravity_guard --cov-fail-under=90
 uv run --locked antigravity-guard validate-plugin --strict   # add --skip-agy if the agy CLI is not installed
 ```
+
+A weekly workflow, `dependency-drift-watch.yml`, checks that the GitHub interfaces and development tools the guard depends on still work, and keeps one tracking issue when they do not. See [CONTRIBUTING.md](CONTRIBUTING.md#2-antigravity-harness-hook-architectural-contracts).
 
 ## License
 

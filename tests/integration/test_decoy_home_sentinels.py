@@ -1,4 +1,4 @@
-"""#40: decoy-home sentinel field proof for CLI commands that write under the user's home directory.
+"""#40: decoy-home sentinel field proof for CLI commands that read or write under the user's home directory.
 
 Each command runs as a real subprocess with `HOME`, `USERPROFILE`, and `XDG_*` redirected into a disposable
 decoy home full of unrelated sentinel files. SHA-256 snapshots taken before and after the command must match
@@ -10,6 +10,7 @@ decoy home"; it is not a filesystem sandbox and does not trace every syscall.
 from __future__ import annotations
 
 import hashlib
+import json
 import os
 import subprocess
 import sys
@@ -18,7 +19,7 @@ from pathlib import Path
 
 import pytest
 
-from tests.conftest import _clean_git_env
+from tests.conftest import _clean_git_env, create_telemetry_db
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 XDG_VARS = ("XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME", "XDG_CACHE_HOME")
@@ -169,3 +170,29 @@ def test_harness_allows_writes_inside_permitted_targets(decoy_home: DecoyHome) -
     target.parent.mkdir(parents=True)
     target.write_text("{}", encoding="utf-8")
     assert_sentinels_unchanged(before, decoy_home.snapshot(SYNC_TARGETS))
+
+
+def test_doctor_writes_nothing(decoy_home: DecoyHome) -> None:
+    """`doctor` reads the plugin, conversation database, and transcript, and has no permitted target."""
+    synced = decoy_home.run_cli("sync-plugin", "--repo-root", str(REPO_ROOT))
+    assert synced.returncode == 0, synced.stderr
+    gemini = decoy_home.root / ".gemini" / "antigravity"
+    (gemini / "conversations" / "keep.db").unlink()
+    create_telemetry_db(gemini / "conversations" / "real.db")
+    logs = gemini / "brain" / "session" / ".system_generated" / "logs"
+    logs.mkdir(parents=True)
+    (logs / "transcript.jsonl").write_text('{"type": "USER_INPUT", "content": "private words"}\n', encoding="utf-8")
+
+    # `gh` keeps its own state files under the home; an empty tool directory keeps this about doctor itself.
+    tools = decoy_home.root.parent / "tools"
+    tools.mkdir()
+    decoy_home.env["PATH"] = str(tools)
+    before = decoy_home.snapshot(())
+    res = decoy_home.run_cli("doctor", "--json")
+    assert_sentinels_unchanged(before, decoy_home.snapshot(()))
+
+    assert res.returncode == 1  # git and gh are missing here
+    statuses = {check["name"]: check["status"] for check in json.loads(res.stdout)["checks"]}
+    assert statuses["installed_plugin"] == statuses["conversation_db"] == statuses["transcript"] == "pass"
+    assert statuses["git"] == statuses["gh"] == "fail" and statuses["infigraph"] == "info"
+    assert "private words" not in res.stdout and str(decoy_home.root) not in res.stdout + res.stderr

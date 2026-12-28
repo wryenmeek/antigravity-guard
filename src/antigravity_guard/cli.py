@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Any
 
 from antigravity_guard import __version__
+from antigravity_guard.doctor import run_doctor
 from antigravity_guard.git_worktree import prune_merged_branches_and_worktrees, resolve_trusted_cwd
 from antigravity_guard.github import (
     get_all_pr_commits_and_head,
@@ -224,6 +225,9 @@ def _add_maintenance_commands(subparsers: argparse._SubParsersAction[argparse.Ar
     p_sync = subparsers.add_parser("sync-plugin", help="Sync plugin/ locally and remove legacy plugin copy")
     p_sync.add_argument("--repo-root", type=Path, default=None, help="Repository root containing plugin/")
     p_sync.add_argument("--clean-legacy", action="store_true", default=True, help="Remove legacy plugin dir")
+
+    p_doctor = subparsers.add_parser("doctor", help="Check external tools, the installed plugin, and runtime schemas")
+    p_doctor.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON output")
 
     add_workflow_parser(subparsers)
     subparsers.add_parser("version", help="Show version information")
@@ -520,6 +524,7 @@ def main() -> None:
         "hook-stop": lambda: (handle_stop_hook_cli(args.harness), 0)[1],
         "validate-plugin": lambda: _run_validate_plugin(args),
         "sync-plugin": lambda: _run_sync_plugin(args),
+        "doctor": lambda: run_doctor(args),
         "workflow": lambda: run_workflow_command(args),
     }
     sys.exit(handlers[args.command]())
