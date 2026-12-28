@@ -614,9 +614,9 @@ def _split_flag(tok: str, value_flags: frozenset[str]) -> tuple[str, bool, str]:
     return "", False, ""
 
 
-def _merge_url_slug(merge_seg: list[str]) -> str | None:
+def _merge_url_slug(target: str | None) -> str | None:
     """Returns the `[host/]owner/repo` of a PR URL selector, which `gh` prefers over `--repo`."""
-    match = _PR_URL_SLUG_RE.match(_gh_merge_target(merge_seg) or "")
+    match = _PR_URL_SLUG_RE.match(target or "")
     if not match:
         return None
     host, slug = match.groups()
@@ -657,6 +657,8 @@ def _merge_dir_slug(dirs: list[str]) -> str | None:
         if not (owner and name):
             return None
         slugs.add(f"{owner}/{name}")
+        if len(slugs) > 1:
+            return None
     return slugs.pop() if len(slugs) == 1 else None
 
 
@@ -679,10 +681,11 @@ def _resolve_merge_repo(
     flag, certain = _gh_merge_repo_flag(merge_seg)
     if not certain:
         return None, False
-    url_slug = _merge_url_slug(merge_seg)
+    target = _gh_merge_target(merge_seg)
+    url_slug = _merge_url_slug(target)
     if url_slug:
         return url_slug, True
-    if "://" in (_gh_merge_target(merge_seg) or ""):
+    if "://" in (target or ""):
         return None, False
     if flag:
         return flag, True
@@ -693,8 +696,9 @@ def _resolve_merge_repo(
     base = raw_cwd or repo_root or ""
     dirs = _merge_dirs(segments, merge_seg, base)
     if dirs == [base]:
-        return _discover_repo_slug_for_merge(raw_cwd, repo_root), True
-    slug = _merge_dir_slug(dirs) if dirs else None
+        slug = _discover_repo_slug_for_merge(raw_cwd, repo_root)
+    else:
+        slug = _merge_dir_slug(dirs) if dirs else None
     return slug, slug is not None
 
 
@@ -729,13 +733,17 @@ def _gh_merge_target(merge_seg: list[str]) -> str | None:
     gh = _gh_subcommand(merge_seg)
     if not gh or gh[:2] != ("pr", "merge"):
         return None
-    args = gh[2]
-    idx = 0
-    while idx < len(args):
-        if args[idx].startswith("-"):
-            idx += 2 if args[idx] in _GH_ARG_FLAGS | _GH_MERGE_VALUE_FLAGS else 1
-        else:
-            return args[idx]
+    value_flags = _GH_ARG_FLAGS | _GH_MERGE_VALUE_FLAGS
+    tokens = iter(gh[2])
+    for tok in tokens:
+        if tok == "--":
+            return next(tokens, None)
+        if tok.startswith("-"):
+            name, sep, _ = _split_flag(tok, value_flags)
+            if name in value_flags and not sep:
+                next(tokens, "")
+            continue
+        return tok
     return None
 
 

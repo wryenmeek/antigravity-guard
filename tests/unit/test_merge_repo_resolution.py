@@ -14,12 +14,17 @@ from antigravity_guard import hooks
 @pytest.fixture
 def repos(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     """Checkouts `one` (o/one), `one-clone` (o/one), `two` (o/two), `no-remote`, and a plain directory `plain`."""
+    import os
+
+    clean_env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
     for name, remote in (("one", "o/one"), ("one-clone", "o/one"), ("two", "o/two"), ("no-remote", None)):
         (tmp_path / name).mkdir()
-        subprocess.run(["git", "init", "-q", str(tmp_path / name)], check=True)
+        subprocess.run(["git", "init", "-q", str(tmp_path / name)], env=clean_env, check=True)
         if remote:
             url = f"https://github.com/{remote}.git"
-            subprocess.run(["git", "-C", str(tmp_path / name), "remote", "add", "origin", url], check=True)
+            subprocess.run(
+                ["git", "-C", str(tmp_path / name), "remote", "add", "origin", url], env=clean_env, check=True
+            )
     (tmp_path / "one" / "src").mkdir()
     (tmp_path / "plain").mkdir()
     for var in ("GITHUB_REPOSITORY", "GH_REPO", "GH_HOST"):
@@ -61,6 +66,9 @@ def _decide(cmd: str, cwd: Path) -> dict[str, Any]:
         ("gh pr merge 2 -Rb/y", [(2, "b/y")]),
         ("gh pr merge 2 -R=b/y", [(2, "b/y")]),
         ("gh pr merge 2 -sR b/y", [(2, "b/y")]),
+        ("gh pr merge -sR b/y 2", [(2, "b/y")]),
+        ("gh pr merge -sR a/x https://github.com/b/y/pull/2", [(2, "b/y")]),
+        ("gh pr merge 2 -- -R b/y", [(2, "o/one")]),
         ("gh pr merge 2 -R a/x -R b/y", [(2, "b/y")]),
         ("gh -R b/y pr merge 2", [(2, "b/y")]),
         ("bash -c 'gh pr merge 1 -R a/x; gh pr merge 2 -R b/y'", [(1, "a/x"), (2, "b/y")]),
@@ -111,6 +119,8 @@ def test_merge_after_cd_uses_the_repo_of_that_directory(
         "gh pr merge 2 # -R b/y",
         "gh pr merge https://github.com//b/y/pull/2 -R a/x",
         "gh pr merge 2 --repo",
+        "gh pr merge 2 --repo=",
+        "gh pr merge 2 -R=",
     ],
 )
 def test_merge_is_denied_when_its_repo_is_not_certain(
@@ -144,4 +154,17 @@ def test_too_many_directory_changes_are_denied(repos: Path, checked: list[tuple[
         path.mkdir()
     cmd = "; ".join(f"cd {path}" for path in dirs) + "; gh pr merge 2"
     assert _decide(cmd, repos / "one")["decision"] == "deny"
+    assert checked == []
+
+
+@pytest.mark.parametrize("cwd_name", ["no-remote", "plain", None])
+def test_merge_from_unknown_repo_dir_or_no_cwd_is_denied(
+    cwd_name: str | None, repos: Path, checked: list[tuple[int, str | None]]
+) -> None:
+    payload: dict[str, Any] = {"toolCall": {"name": "run_command", "args": {"CommandLine": "gh pr merge 2"}}}
+    if cwd_name is not None:
+        payload["cwd"] = str(repos / cwd_name)
+    decision = hooks._evaluate_pre_tool_payload(payload)
+    assert decision["decision"] == "deny"
+    assert "--repo" in decision["reason"]
     assert checked == []
