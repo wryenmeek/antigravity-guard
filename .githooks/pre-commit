@@ -11,6 +11,12 @@ while IFS= read -r file; do
   [[ -n "${file}" && -f "${file}" ]] && STAGED_PY+=("${file}")
 done < <(git diff --cached --name-only --diff-filter=ACMR -- '*.py')
 
+# git exports GIT_DIR, GIT_INDEX_FILE, ... to hooks. Drop them now that the staged list is read, so that a git command
+# in a test or tool acts on the repository it names and not on this one.
+for var in $(compgen -e GIT_ || true); do
+  unset "${var}"
+done
+
 if [[ "${#STAGED_PY[@]}" -gt 0 ]]; then
   echo "🐍 [pre-commit] Running py_compile on ${#STAGED_PY[@]} staged Python file(s)..."
   uv run --locked python -m py_compile "${STAGED_PY[@]}"

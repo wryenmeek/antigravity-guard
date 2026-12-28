@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import io
 import json
-import os
 import subprocess
 import time
 from pathlib import Path
@@ -13,20 +12,19 @@ from typing import Any
 import pytest
 
 from antigravity_guard import hooks
+from tests.conftest import clean_git_env
 
 
 @pytest.fixture
 def repos(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     """Checkouts `one` (o/one), `one-clone` (o/one), `two` (o/two), `no-remote`, and a plain directory `plain`."""
-    clean_env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+    env = clean_git_env()
     for name, remote in (("one", "o/one"), ("one-clone", "o/one"), ("two", "o/two"), ("no-remote", None)):
         (tmp_path / name).mkdir()
-        subprocess.run(["git", "init", "-q", str(tmp_path / name)], env=clean_env, check=True)
+        subprocess.run(["git", "init", "-q", str(tmp_path / name)], env=env, check=True)
         if remote:
             url = f"https://github.com/{remote}.git"
-            subprocess.run(
-                ["git", "-C", str(tmp_path / name), "remote", "add", "origin", url], env=clean_env, check=True
-            )
+            subprocess.run(["git", "-C", str(tmp_path / name), "remote", "add", "origin", url], env=env, check=True)
     (tmp_path / "one" / "src").mkdir()
     (tmp_path / "plain").mkdir()
     for var in ("GITHUB_REPOSITORY", "GH_REPO", "GH_HOST"):
@@ -234,7 +232,7 @@ def test_an_empty_argument_does_not_split_the_command() -> None:
 def linked_worktree(repos: Path) -> Path:
     """A linked worktree `wt` of `one`."""
     git = ["git", "-C", str(repos / "one"), "-c", "user.name=t", "-c", "user.email=t@example.invalid"]
-    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+    env = clean_git_env()
     subprocess.run([*git, "commit", "-q", "--allow-empty", "-m", "x"], env=env, check=True)
     subprocess.run([*git, "worktree", "add", "-q", str(repos / "wt"), "-b", "feat"], env=env, check=True)
     return repos / "wt"
