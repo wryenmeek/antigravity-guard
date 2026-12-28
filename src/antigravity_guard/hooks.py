@@ -122,8 +122,8 @@ def _shell_c_script(tokens: list[str]) -> str | None:
 def _split_shell_segments(cmd_line: str, _depth: int = 0) -> list[list[str]]:
     """Splits a command string into effective command segments.
 
-    Env-assignment prefixes and wrappers are stripped, and `sh -c '...'` scripts are expanded in place,
-    so the git/gh gates see the command that would actually run.
+    Env-assignment prefixes and wrappers are stripped, `sh -c '...'` scripts are expanded in place, and the command
+    names of a `gh` call are moved before its flags, so the git/gh gates see the command that would actually run.
     """
     out: list[list[str]] = []
     for raw in _lex_segments(cmd_line):
@@ -132,7 +132,8 @@ def _split_shell_segments(cmd_line: str, _depth: int = 0) -> list[list[str]]:
         if script is not None and _depth < _MAX_UNWRAP_DEPTH:
             out.extend(_split_shell_segments(script, _depth + 1))
         elif seg:
-            out.append(seg)
+            gh = _gh_subcommand(seg)
+            out.append([seg[0], gh[0], gh[1], *gh[2]] if gh else seg)
     return out
 
 
@@ -213,25 +214,25 @@ def _gh_command_index(tokens: list[str], idx: int) -> int | None:
             return None
         if tok and not tok.startswith("-"):
             return idx
-        # Reuse `_split_flag` so short-flag clusters ending in a value flag (e.g. `-sR b/y`) consume their value.
-        name, sep, _ = _split_flag(tok, _GH_ARG_FLAGS)
-        if name in _GH_ARG_FLAGS:
-            idx += 1 if sep else 2
-            continue
+        # `gh` never takes a value for a cluster such as `-sR` here, so the next token is the command name.
         takes_value = (tok.startswith("--") or len(tok) == 2) and "=" not in tok and tok not in _GH_GLOBAL_BOOL_FLAGS
         idx += 2 if takes_value else 1
     return None
 
 
 def _gh_subcommand(tokens: list[str]) -> tuple[str, str, list[str]] | None:
-    """Returns `(group, action, remaining_args)` for a `gh <group> <action>` call, skipping flags before each name."""
+    """Returns `(group, action, args)` for a `gh <group> <action>` call, skipping flags before each name.
+
+    `args` is what the command itself parses: every other token, including the flags before the names.
+    """
     if not tokens or Path(tokens[0]).name != "gh":
         return None
     group = _gh_command_index(tokens, 1)
     action = None if group is None else _gh_command_index(tokens, group + 1)
     if group is None or action is None:
         return None
-    return tokens[group], tokens[action], tokens[action + 1 :]
+    args = tokens[1:group] + tokens[group + 1 : action] + tokens[action + 1 :]
+    return tokens[group], tokens[action], args
 
 
 def _find_merge_segments(segments: list[list[str]]) -> list[list[str]]:
