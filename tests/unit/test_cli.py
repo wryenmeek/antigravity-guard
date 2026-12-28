@@ -303,9 +303,12 @@ class TestAntigravityTelemetryCli(unittest.TestCase):
     @patch.dict(os.environ, {"GITHUB_REPOSITORY": ""})
     @patch("subprocess.run")
     @patch("os.path.isdir", return_value=True)
+    @patch("pathlib.Path.exists", return_value=True)
     @patch.object(cli, "verify_pr_telemetry")
     @patch("sys.stdout", new_callable=io.StringIO)
-    def test_handle_pre_tool_hook_payload_cwd_resolution(self, mock_stdout, mock_verify, mock_isdir, mock_run):
+    def test_handle_pre_tool_hook_payload_cwd_resolution(
+        self, mock_stdout, mock_verify, _mock_exists, mock_isdir, mock_run
+    ):
         def side_effect(cmd, **kwargs):
             cmd_str = " ".join(cmd)
             mock = MagicMock(returncode=0, stderr="")

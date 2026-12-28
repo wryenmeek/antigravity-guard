@@ -737,21 +737,7 @@ def _merge_dir_slug(dirs: list[str]) -> str | None:
     return slugs.pop() if len(slugs) == 1 else None
 
 
-def _discover_repo_slug_for_merge(raw_cwd: str | None, repo_root: str | None) -> str | None:
-    """Resolves `owner/repo` from the payload CWD or the resolved repo_root, without `GITHUB_REPOSITORY`, as `gh` does."""
-    cli = _cli_mod()
-    for candidate in (raw_cwd, repo_root):
-        trusted = resolve_trusted_cwd(candidate)
-        if trusted:
-            owner, name = cli.get_repo_owner_and_name(cwd=trusted, timeout=5, use_env=False)
-            if owner and name:
-                return f"{owner}/{name}"
-    return None
-
-
-def _resolve_merge_repo(
-    cmd_line: str, dirs: list[str], merge_seg: list[str], raw_cwd: str | None, repo_root: str | None
-) -> tuple[str | None, bool]:
+def _resolve_merge_repo(cmd_line: str, dirs: list[str], merge_seg: list[str]) -> tuple[str | None, bool]:
     """Returns `(repo, certain)` for the repository that this one `gh pr merge` acts on, in the order `gh` uses."""
     flag, certain = _gh_merge_repo_flag(merge_seg)
     if not certain:
@@ -768,7 +754,7 @@ def _resolve_merge_repo(
         return None, False
     if os.getenv("GH_REPO"):
         return os.environ["GH_REPO"], True
-    slug = _discover_repo_slug_for_merge(raw_cwd, repo_root) if len(dirs) == 1 else _merge_dir_slug(dirs)
+    slug = _merge_dir_slug(dirs)
     return slug, slug is not None
 
 
@@ -905,7 +891,7 @@ def _handle_merge_hook(
     denial = _merge_dirs_denial(dirs)
     if dirs is None or denial is not None:
         return denial
-    repo_slug, certain = _resolve_merge_repo(cmd_line, dirs, merge_seg, raw_cwd, repo_root)
+    repo_slug, certain = _resolve_merge_repo(cmd_line, dirs, merge_seg)
     if not certain:
         return {
             "decision": "deny",
