@@ -15,11 +15,5 @@ To prevent autonomous agents from copying adjacent anti-patterns when modifying 
 
 - Violation messages in the AST test suite must name the exact canonical internal module and function to use instead (for example, `antigravity_guard._git.run_git`).
 - Allowlists for pre-existing legacy sites (such as `_cli_mod` before `#55` or legacy private-helper tests) can only shrink, never grow, on subsequent pull requests.
-- A single-owner seam is one canonical helper that every call site must route through. #183 added these seams; the ratchet functions in `tests/unit/test_architecture_invariants.py` are the source of truth for the exact patterns, and the baselines follow the shrink-only rule above:
-  - Commit-message join: only `telemetry.commit_message_text` may join `messageHeadline` and `messageBody` (`find_commit_message_join_violations`).
-  - Untrusted-data framing: the wording lives only in `workflows._untrusted_note` (`find_untrusted_wording_violations`).
-  - `verify_issue_audits` calls: use `closing_text=` (never `commit_msg=`), pass everything after `cwd` by keyword, and give `mode` as a string literal or the CLI's `args.mode` (`find_verify_issue_audits_call_violations`).
-  - Subprocess JSON: `json.loads` of subprocess stdout stays in `github.py` and `workflows.py`; `issue_lint.py` is the one exempt legacy file (`find_gh_json_violations`). Indirect forms such as `out = p.stdout; json.loads(out)` are not detected.
-  - Bundled Workflow arguments: every `args` key a `workflow.py` reads must be declared in its sibling `workflow.json`, and scripts embed issue comments through `wf.issue_comments_block` / `wf.issue_context_block` (`find_workflow_arg_violations`, `find_ad_hoc_comment_format_violations`).
-  - Private-helper test calls: a per-file baseline of direct calls to `antigravity_guard` `_x` helpers (`find_private_helper_test_violations`).
+- A **Single-Owner Seam** (see `GLOSSARY.md`) is one canonical helper that every call site must route through. #183 added seven: commit-message join, untrusted-data framing, `verify_issue_audits` call shape, subprocess JSON parsing, Bundled Workflow `args` keys, issue-comment blocks, and private-helper test calls. The finders live in `tests/unit/architecture_ratchets.py` (known limits in its docstring); `tests/unit/test_architecture_invariants.py` asserts each one against the real tree and a synthetic one. Their budgets follow the shrink-only rule above.
 - `0008` remains reserved for `#79`'s product feedback flywheel ADR.
