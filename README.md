@@ -150,6 +150,7 @@ antigravity-guard prune [--cwd /path/to/repo] [--quiet]
 antigravity-guard validate-plugin [--repo-root PATH] [--strict] [--skip-agy]
 antigravity-guard sync-plugin [--repo-root PATH] [--clean-legacy]
 antigravity-guard workflow {matrix,start,request,submit,next,advance}  # drive a Bundled Workflow via the shared engine
+antigravity-guard feedback ("<text>" | --stdin [--truncate]) [--component NAME] [--command NAME] [--dry-run]  # record a local note; also `feedback list`, `delete`, `scrub`, `env`
 antigravity-guard version
 ```
 

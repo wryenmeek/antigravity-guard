@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import hashlib
 import os
+import stat
 import subprocess
 import sys
 from dataclasses import dataclass
@@ -47,6 +48,7 @@ SYNC_TARGETS = (
     ".gemini/antigravity/bin/antigravity-telemetry",
 )
 DISCOVER_TARGETS = (".gemini/config/skills/sentinel-skill",)
+FEEDBACK_TARGETS = (".gemini/antigravity/antigravity-guard",)
 
 
 @dataclass(frozen=True)
@@ -139,6 +141,32 @@ def test_discover_skills_link_missing_writes_only_skill_links(decoy_home: DecoyH
     assert link.is_symlink()
     assert Path(os.readlink(link)) == decoy_home.root / ".agents" / "skills" / "sentinel-skill"
     assert_sentinels_unchanged(before, decoy_home.snapshot(DISCOVER_TARGETS))
+
+
+def test_feedback_writes_only_its_data_directory(decoy_home: DecoyHome) -> None:
+    """Without `PLUGIN_DATA`, `feedback` keeps its private files in one directory under the decoy home."""
+    decoy_home.env["AGY_BIN"] = str(decoy_home.root / "no-agy")  # keep a real `agy --version` out of the decoy home
+    before = decoy_home.snapshot(FEEDBACK_TARGETS)
+    data_dir = decoy_home.root / FEEDBACK_TARGETS[0]
+
+    for args in (("--dry-run", "a note"), ("scrub", "a note"), ("list",)):
+        res = decoy_home.run_cli("feedback", *args)
+        assert res.returncode == 0, res.stdout + res.stderr
+    assert not data_dir.exists(), "dry-run, scrub, and list must not write"
+
+    res = decoy_home.run_cli("feedback", f"hook blocked {decoy_home.root}/work")
+    assert res.returncode == 0, res.stdout + res.stderr
+    ledger = data_dir / "feedback.jsonl"
+    assert "hook blocked <HOME>/work" in ledger.read_text(encoding="utf-8")
+    assert str(decoy_home.root) not in ledger.read_text(encoding="utf-8")
+    assert stat.S_IMODE(data_dir.stat().st_mode) == 0o700
+    assert {stat.S_IMODE(p.stat().st_mode) for p in data_dir.iterdir()} == {0o600}
+
+    for args in (("env", "--json"), ("delete", "--clear")):
+        res = decoy_home.run_cli("feedback", *args)
+        assert res.returncode == 0, res.stdout + res.stderr
+    assert not ledger.exists()
+    assert_sentinels_unchanged(before, decoy_home.snapshot(FEEDBACK_TARGETS))
 
 
 @pytest.mark.parametrize(
