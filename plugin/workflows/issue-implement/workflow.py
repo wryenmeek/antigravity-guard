@@ -89,9 +89,11 @@ REVIEW_SCHEMA: dict[str, Any] = {
 
 AC_AUDIT_SCHEMA: dict[str, Any] = {
     "type": "object",
-    "required": ["verdict", "acceptance_criteria", "findings"],
+    "required": ["verdict", "acceptance_criteria", "findings", "issue_complete", "remaining_work"],
     "properties": {
         "verdict": {"type": "string", "enum": ["pass", "changes_requested", "error"]},
+        "issue_complete": {"type": "boolean"},
+        "remaining_work": {"type": "array", "items": {"type": "string"}},
         "acceptance_criteria": {
             "type": "array",
             "items": {
@@ -416,7 +418,11 @@ else:
                     f"Finding severity: `high`/`medium` findings block and trigger a remediation round; "
                     f"`low` is advisory only. Report a constant/default that contradicts a value the issue "
                     f"states as `medium`; do not flag values the issue leaves unspecified. Report a duplicated "
-                    f"private helper as `low` unless an acceptance criterion requires reusing the existing helper."
+                    f"private helper as `low` unless an acceptance criterion requires reusing the existing helper.\n"
+                    f"List one `acceptance_criteria` entry for each criterion in the issue. Set `issue_complete` to "
+                    f"true only when the diff delivers the whole issue. Put each criterion or slice that is deferred "
+                    f"or not delivered in `remaining_work`, or `[]` when there is none. The PR closes the issue only "
+                    f"when both show completion."
                 )
                 auditor = agent(
                     auditor_standing,
@@ -621,8 +627,11 @@ else:
                     )
                 else:
                     phase("Deterministic Audit Ledger, Commit & PR Submission")
-                    ledger_rel: str | None = None
-                    if write_audit_ledger:
+                    remaining_work = wf.issue_remaining_work(body, ac_result)
+                    ledger_path: Path | None = None
+                    if remaining_work:
+                        log(f"Audit leaves work open; PR will say `Part of #{num}` with no audit ledger.")
+                    elif write_audit_ledger:
                         try:
                             ledger_path = wf.write_issue_audit_ledger(
                                 worktree_path,
@@ -650,7 +659,12 @@ else:
                                 acceptance_criteria=list(ac_result.get("acceptance_criteria") or []),
                                 findings=adjudicated_findings,
                             )
-                        ledger_rel = str(ledger_path.relative_to(worktree_path))
+                            remaining_work = wf.issue_remaining_work(body, ac_result)
+                            if remaining_work:
+                                ledger_path.unlink()
+                                ledger_path = None
+                    ledger_rel = str(ledger_path.relative_to(worktree_path)) if ledger_path else None
+                    if ledger_rel:
                         log(f"Validated audit ledger written to `{ledger_rel}`.")
                     del auditor
 
@@ -671,6 +685,7 @@ else:
                         summary_bullets=summary_bullets,
                         skill_sessions=skill_sessions,
                         ledger_rel=ledger_rel,
+                        remaining_work=remaining_work,
                         draft=draft,
                         post_telemetry=post_telemetry,
                     )
@@ -686,6 +701,7 @@ else:
                                 "pr_url": ship["pr_url"],
                                 "commit_sha": ship["commit_sha"],
                                 "ledger_path": ledger_rel,
+                                "remaining_work": remaining_work,
                                 "worktree_path": str(worktree_path),
                                 "worktree_cleaned": cleaned,
                                 "prechecks": prechecks,

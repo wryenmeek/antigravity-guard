@@ -932,6 +932,67 @@ def write_issue_audit_ledger(
     return ledger_path
 
 
+_NEXT_HEADING_RE = re.compile(r"(?m)^#{1,6}\s")
+_CLOSING_REF_RE = re.compile(
+    r"\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?)\s*:?\s+(?=(?:[\w.-]+/[\w.-]+)?#\d|GH-\d|https?://\S+/issues/\d)",
+    re.IGNORECASE,
+)
+_REMAINING_WORK_MAX_ITEMS = 12
+_REMAINING_WORK_UNKNOWN = "The acceptance-criteria audit did not state whether the issue is complete."
+
+
+def _count_open_criteria(issue_body: str) -> int:
+    """Count unchecked items directly under `## Acceptance Criteria`, without its `###` subsections."""
+    section = issue_lint._AC_SEC_RE.search(issue_body or "")
+    if section is None:
+        return 0
+    return len(issue_lint._AC_CHECKLIST_RE.findall(_NEXT_HEADING_RE.split(section.group(1), maxsplit=1)[0]))
+
+
+def issue_remaining_work(issue_body: str, ac_result: dict[str, Any]) -> list[str]:
+    """List what an AC audit leaves open; an empty list means the audit shows the issue is complete.
+
+    Fails closed: missing or ambiguous audit data is reported as remaining work, so the PR does not close the issue.
+    """
+    listed = ac_result.get("remaining_work")
+    is_stated = isinstance(listed, list) and ac_result.get("issue_complete") is True
+    remaining = [str(item).strip() for item in listed if str(item).strip()] if isinstance(listed, list) else []
+    criteria = [ac for ac in (ac_result.get("acceptance_criteria") or []) if isinstance(ac, dict)]
+    for ac in criteria:
+        status = str(ac.get("status") or "").upper()
+        if status != "IMPLEMENTED":
+            remaining.append(f"{ac.get('id', 'AC')}: {ac.get('description', '')} ({status or 'no status'})")
+    expected = _count_open_criteria(issue_body)
+    if not criteria:
+        remaining.append("The audit lists no acceptance criteria.")
+    elif len(criteria) < expected:
+        remaining.append(f"The audit covers {len(criteria)} of the {expected} acceptance criteria in the issue.")
+    if not remaining and not (is_stated and ac_result.get("verdict") == "pass"):
+        remaining.append(_REMAINING_WORK_UNKNOWN)
+    return remaining
+
+
+def _issue_reference(num: int, remaining_work: list[str] | None) -> str:
+    """`Closes #N` only for an empty `remaining_work`; unknown (`None`) counts as not complete."""
+    return f"Closes #{num}" if remaining_work == [] else f"Part of #{num}"
+
+
+def _disarm_closing_keywords(text: str, remaining_work: list[str] | None) -> str:
+    """Stop issue titles and agent bullets such as `Fixes #12` from closing an issue in a partial PR."""
+    return text if remaining_work == [] else _CLOSING_REF_RE.sub(r"\g<0>issue ", text)
+
+
+def _remaining_work_lines(remaining_work: list[str] | None) -> list[str]:
+    items = [_REMAINING_WORK_UNKNOWN] if remaining_work is None else remaining_work
+    if not items:
+        return []
+    lines = ["", "**Remaining work** (this PR does not close the issue):"]
+    lines.extend(f"- {' '.join(item.split())[:200]}" for item in items[:_REMAINING_WORK_MAX_ITEMS])
+    if len(items) > _REMAINING_WORK_MAX_ITEMS:
+        lines.append(f"- ... and {len(items) - _REMAINING_WORK_MAX_ITEMS} more")
+    return lines
+
+
 def _build_commit_message(
     *,
     issue: dict[str, Any],
@@ -940,6 +1001,7 @@ def _build_commit_message(
     validated_skills: list[str],
     summary_bullets: list[str],
     skill_sessions: dict[str, str] | None = None,
+    remaining_work: list[str] | None = None,
 ) -> str:
     num = int(issue["number"])
     prefix = "fix" if branch.startswith("fix/") else "feat"
@@ -952,7 +1014,7 @@ def _build_commit_message(
             lines.append(f"- {cleaned}")
     if summary_bullets:
         lines.append("")
-    lines.append(f"Closes #{num}")
+    lines.append(_issue_reference(num, remaining_work))
     lines.append("")
     lines.append(f"Antigravity-Session-ID: {session_id}")
     iso_ts = datetime.now(UTC).isoformat().replace("+00:00", "Z")
@@ -960,7 +1022,7 @@ def _build_commit_message(
     for skill in sorted(set(validated_skills)):
         sid = str(sessions_map.get(skill) or session_id or "unknown").strip() or "unknown"
         lines.append(f"validated-by: {skill} at {iso_ts} (sessionId {sid}, resultType run_workflow)")
-    return "\n".join(lines) + "\n"
+    return _disarm_closing_keywords("\n".join(lines) + "\n", remaining_work)
 
 
 def _build_pr_body(
@@ -969,6 +1031,7 @@ def _build_pr_body(
     summary_bullets: list[str],
     validated_skills: list[str],
     ledger_rel: str | None,
+    remaining_work: list[str] | None = None,
 ) -> str:
     num = int(issue["number"])
     lines = ["## Summary", ""]
@@ -976,12 +1039,12 @@ def _build_pr_body(
         cleaned = str(bullet).strip().lstrip("-").strip()
         if cleaned:
             lines.append(f"- {cleaned}")
-    lines.extend(["", f"Closes #{num}"])
+    lines.extend(["", _issue_reference(num, remaining_work), *_remaining_work_lines(remaining_work)])
     if validated_skills:
         lines.extend(["", f"**Validated skills:** {', '.join(f'`{s}`' for s in sorted(set(validated_skills)))}"])
     if ledger_rel:
         lines.append(f"**Issue audit ledger:** `{ledger_rel}`")
-    return "\n".join(lines) + "\n"
+    return _disarm_closing_keywords("\n".join(lines) + "\n", remaining_work)
 
 
 def _post_pr_telemetry_best_effort(repo_slug: str, pr_number: int, timeout_sec: int = 30) -> bool:
@@ -1069,11 +1132,16 @@ def commit_push_and_open_pr(
     summary_bullets: list[str],
     skill_sessions: dict[str, str] | None = None,
     ledger_rel: str | None = None,
+    remaining_work: list[str] | None = None,
     draft: bool = False,
     post_telemetry: bool = True,
     timeout_sec: int = 60,
 ) -> dict[str, Any]:
-    """Commit staged changes, push branch, open GitHub PR, and optionally post PR telemetry."""
+    """Commit staged changes, push branch, open GitHub PR, and optionally post PR telemetry.
+
+    `remaining_work` comes from `issue_remaining_work`. Only an empty list writes `Closes #<N>`; a non-empty list,
+    or `None` (completeness unknown), writes `Part of #<N>` in the commit message and the PR body.
+    """
     _validate_ship_inputs(branch, base_branch, session_id)
     committed_ledger_rel: str | None = None
     if ledger_rel:
@@ -1096,6 +1164,7 @@ def commit_push_and_open_pr(
         validated_skills=validated_skills,
         summary_bullets=summary_bullets,
         skill_sessions=skill_sessions,
+        remaining_work=remaining_work,
     )
     commit_proc = _run_git_cmd(worktree_path, "commit", "-m", commit_msg, timeout_sec=timeout_sec)
     if commit_proc.returncode != 0:
@@ -1107,11 +1176,13 @@ def commit_push_and_open_pr(
         raise RuntimeError(f"git push failed: {(push_proc.stderr or push_proc.stdout).strip()}")
 
     pr_title = f"{'fix' if branch.startswith('fix/') else 'feat'}: {issue.get('title', '')}".strip()[:120]
+    pr_title = _disarm_closing_keywords(pr_title, remaining_work)
     pr_body = _build_pr_body(
         issue=issue,
         summary_bullets=summary_bullets,
         validated_skills=validated_skills,
         ledger_rel=committed_ledger_rel,
+        remaining_work=remaining_work,
     )
     pr_number, pr_url = _create_github_pr(
         worktree_path,
@@ -1149,6 +1220,9 @@ def format_issue_implement_markdown(result: dict[str, Any]) -> str:
         lines.append(f"- **Commit:** `{str(result['commit_sha'])[:12]}`")
     if result.get("ledger_path"):
         lines.append(f"- **Audit Ledger:** `{result['ledger_path']}`")
+    if result.get("remaining_work"):
+        lines.append(f"- **Issue left open:** the PR says `Part of #{result.get('issue_number', '?')}`")
+        lines.extend(f"  - {item}" for item in result["remaining_work"])
     if result.get("worktree_path") and not result.get("worktree_cleaned", True):
         lines.append(f"- **Worktree (retained):** `{result['worktree_path']}`")
     if result.get("error"):
