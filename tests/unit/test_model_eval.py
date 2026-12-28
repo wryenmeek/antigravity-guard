@@ -179,6 +179,27 @@ def test_route_lines_without_a_session_are_reported(world: EvalWorld) -> None:
     assert report["inputs"]["route_requests"] == 0
 
 
+def test_routes_auto_discovers_env_var(world: EvalWorld, monkeypatch: pytest.MonkeyPatch) -> None:
+    world.run("a", SKILL, BIG)
+    world.route("a", effort="high")
+    monkeypatch.setenv("CODEX_GATEWAY_REQUEST_LOG_PATH", str(world.routes))
+    report = evaluate_models(world.repo)
+    assert report["inputs"]["route_requests"] == 1
+    assert _only_cell(report)["effort"] == "high"
+
+
+def test_routes_auto_discovers_default_gateway_log(world: EvalWorld, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("CODEX_GATEWAY_REQUEST_LOG_PATH", raising=False)
+    world.run("a", SKILL, BIG)
+    world.route("a", effort="medium")
+    default_log = world.home / ".claude" / "model-gateway" / "logs" / "request-routes.jsonl"
+    default_log.parent.mkdir(parents=True, exist_ok=True)
+    default_log.write_text(world.routes.read_text(encoding="utf-8"), encoding="utf-8")
+    report = evaluate_models(world.repo)
+    assert report["inputs"]["route_requests"] == 1
+    assert _only_cell(report)["effort"] == "medium"
+
+
 # --- options and text output -------------------------------------------------------------------------------------
 
 

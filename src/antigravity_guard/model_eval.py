@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import contextlib
 import json
+import os
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -219,8 +220,23 @@ def _load_ledgers(repo_root: Path, problems: list[str]) -> dict[str, list[bool]]
     return ledgers
 
 
+def _discover_routes_path() -> Path | None:
+    """Returns `$CODEX_GATEWAY_REQUEST_LOG_PATH` or `~/.claude/model-gateway/logs/request-routes.jsonl` if it exists."""
+    env_path = os.environ.get("CODEX_GATEWAY_REQUEST_LOG_PATH")
+    candidates = [
+        Path(env_path).expanduser() if env_path else None,
+        Path.home() / ".claude" / "model-gateway" / "logs" / "request-routes.jsonl",
+    ]
+    for candidate in candidates:
+        if candidate is not None and candidate.is_file():
+            return candidate
+    return None
+
+
 def _load_routes(path: Path | None, problems: list[str]) -> dict[str, list[Row]] | None:
-    """Reads a router request log grouped by session; None when no log was given or it cannot be read."""
+    """Reads a router request log grouped by session; auto-discovers the default log when `path` is None."""
+    if path is None:
+        path = _discover_routes_path()
     if path is None:
         return None
     try:
