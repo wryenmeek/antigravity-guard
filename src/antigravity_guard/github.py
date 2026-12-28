@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import contextlib
-import importlib
 import json
 import os
 import re
@@ -14,8 +13,8 @@ from typing import Any
 from antigravity_guard import _git
 from antigravity_guard._git import clean_env as clean_hook_env
 from antigravity_guard.git_worktree import resolve_trusted_cwd
-from antigravity_guard.telemetry import DEFAULT_TIMEOUT_SEC
 
+DEFAULT_TIMEOUT_SEC = 60
 _REMOTE_SLUG_RE = re.compile(r"[:/]([^/]+/[^/]+?)(?:\.git)?$")
 _SHA_HEX_RE = re.compile(r"^[0-9a-fA-F]{8,40}$")
 
@@ -86,10 +85,6 @@ query($owner: String!, $repo: String!, $pr: Int!, $cursor: String) {
   }
 }
 """
-
-
-def _cli_mod() -> Any:
-    return importlib.import_module("antigravity_guard.cli")
 
 
 def _parse_remote_slug(url_text: str) -> tuple[str | None, str | None]:
@@ -342,7 +337,7 @@ def get_all_pr_commits_and_head(
 
 def get_pr_commits(pr_num: int, repo: str | None = None, timeout: int = DEFAULT_TIMEOUT_SEC) -> list[dict[str, Any]]:
     """Returns all commits associated with PR #pr_num."""
-    commits, _ = _cli_mod().get_all_pr_commits_and_head(pr_num, repo, timeout=timeout)
+    commits, _ = get_all_pr_commits_and_head(pr_num, repo, timeout=timeout)
     return commits
 
 

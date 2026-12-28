@@ -10,13 +10,13 @@ import unittest
 from unittest.mock import MagicMock, patch
 
 import antigravity_telemetry.cli as vpr
-from antigravity_guard import github
+from antigravity_guard import github, telemetry
 
 
 class TestVerifyPrTelemetry(unittest.TestCase):
     def setUp(self):
         # An unreadable review-thread query now fails closed, so tests that are not about threads stub it out.
-        patcher = patch.object(vpr, "get_unresolved_review_threads", return_value=[])
+        patcher = patch.object(github, "get_unresolved_review_threads", return_value=[])
         patcher.start()
         self.addCleanup(patcher.stop)
 
@@ -40,8 +40,8 @@ class TestVerifyPrTelemetry(unittest.TestCase):
         # No session IDs
         self.assertEqual(vpr.extract_session_ids_from_text("regular commit message"), [])
 
-    @patch.object(vpr, "get_all_pr_commits_and_head")
-    @patch.object(vpr, "get_pr_comments")
+    @patch.object(github, "get_all_pr_commits_and_head")
+    @patch.object(github, "get_pr_comments")
     def test_no_antigravity_commits_passes(self, mock_comments, mock_commits):
         mock_commits.return_value = (
             [{"oid": "abc12345", "messageHeadline": "human commit", "messageBody": "no session trailer"}],
@@ -54,8 +54,8 @@ class TestVerifyPrTelemetry(unittest.TestCase):
         self.assertIn("No Antigravity session commits detected", msg)
         self.assertEqual(head_sha, "abc12345678")
 
-    @patch.object(vpr, "get_all_pr_commits_and_head")
-    @patch.object(vpr, "get_pr_comments")
+    @patch.object(github, "get_all_pr_commits_and_head")
+    @patch.object(github, "get_pr_comments")
     def test_missing_telemetry_receipt_fails(self, mock_comments, mock_commits):
         mock_commits.return_value = (
             [
@@ -78,8 +78,8 @@ class TestVerifyPrTelemetry(unittest.TestCase):
         self.assertIn("53ab9a5b-7ca6-4d25-9e39-21463c3bcd6b", msg)
         self.assertIsNone(receipt)
 
-    @patch.object(vpr, "get_all_pr_commits_and_head")
-    @patch.object(vpr, "get_pr_comments")
+    @patch.object(github, "get_all_pr_commits_and_head")
+    @patch.object(github, "get_pr_comments")
     def test_incomplete_sessions_fails(self, mock_comments, mock_commits):
         mock_commits.return_value = (
             [
@@ -112,8 +112,8 @@ class TestVerifyPrTelemetry(unittest.TestCase):
         self.assertIn("INCOMPLETE SESSION PROVENANCE", msg)
         self.assertIn("eeee4444-5555-6666-7777-888899990000", msg)
 
-    @patch.object(vpr, "get_all_pr_commits_and_head")
-    @patch.object(vpr, "get_pr_comments")
+    @patch.object(github, "get_all_pr_commits_and_head")
+    @patch.object(github, "get_pr_comments")
     def test_all_sessions_covered_passes(self, mock_comments, mock_commits):
         mock_commits.return_value = (
             [
@@ -143,8 +143,8 @@ class TestVerifyPrTelemetry(unittest.TestCase):
         assert receipt is not None
         self.assertEqual(receipt.get("total_billed_tokens"), 18605309)
 
-    @patch.object(vpr, "get_all_pr_commits_and_head")
-    @patch.object(vpr, "get_pr_comments")
+    @patch.object(github, "get_all_pr_commits_and_head")
+    @patch.object(github, "get_pr_comments")
     def test_untrusted_commenter_receipt_ignored(self, mock_comments, mock_commits):
         mock_commits.return_value = (
             [
@@ -173,8 +173,8 @@ class TestVerifyPrTelemetry(unittest.TestCase):
         self.assertFalse(passed)
         self.assertIn("MISSING TELEMETRY REPORT", msg)
 
-    @patch.object(vpr, "get_all_pr_commits_and_head")
-    @patch.object(vpr, "get_pr_comments")
+    @patch.object(github, "get_all_pr_commits_and_head")
+    @patch.object(github, "get_pr_comments")
     def test_null_covered_session_ids_handled_safely(self, mock_comments, mock_commits):
         mock_commits.return_value = (
             [
@@ -202,8 +202,8 @@ class TestVerifyPrTelemetry(unittest.TestCase):
         self.assertFalse(passed)
         self.assertIn("INCOMPLETE SESSION PROVENANCE", msg)
 
-    @patch.object(vpr, "get_all_pr_commits_and_head")
-    @patch.object(vpr, "get_pr_comments")
+    @patch.object(github, "get_all_pr_commits_and_head")
+    @patch.object(github, "get_pr_comments")
     def test_malformed_json_receipt_skipped(self, mock_comments, mock_commits):
         mock_commits.return_value = (
             [
@@ -351,9 +351,9 @@ class TestVerifyPrTelemetry(unittest.TestCase):
             vpr.get_all_pr_commits_and_head(11, repo="wryenmeek/pp-docker")
         self.assertIn("Malformed GraphQL response on PR #11 (cursor cursor_1)", str(ctx.exception))
 
-    @patch.object(vpr, "get_all_pr_commits_and_head")
-    @patch.object(vpr, "get_pr_comments")
-    @patch.object(vpr, "get_unresolved_review_threads")
+    @patch.object(github, "get_all_pr_commits_and_head")
+    @patch.object(github, "get_pr_comments")
+    @patch.object(github, "get_unresolved_review_threads")
     def test_unresolved_review_threads_fails_guard(self, mock_threads, mock_comments, mock_commits):
         mock_commits.return_value = (
             [
@@ -390,9 +390,9 @@ class TestVerifyPrTelemetry(unittest.TestCase):
         self.assertTrue(passed_ignored)
         self.assertIn("ANTIGRAVITY MERGE GUARD PASSED", msg_ignored)
 
-    @patch.object(vpr, "get_all_pr_commits_and_head")
-    @patch.object(vpr, "get_pr_comments")
-    @patch.object(vpr, "get_unresolved_review_threads")
+    @patch.object(github, "get_all_pr_commits_and_head")
+    @patch.object(github, "get_pr_comments")
+    @patch.object(github, "get_unresolved_review_threads")
     def test_resolved_review_threads_passes_guard(self, mock_threads, mock_comments, mock_commits):
         mock_commits.return_value = (
             [
@@ -448,7 +448,8 @@ class TestVerifyPrTelemetry(unittest.TestCase):
             }
         }
         mock_run.return_value = MagicMock(returncode=0, stdout=json.dumps(graphql_resp))
-        unresolved = github.get_unresolved_review_threads(11, repo="wryenmeek/pp-docker")
+        # `setUp` stubs the owner module, so call the real function through the compatibility namespace.
+        unresolved = vpr.get_unresolved_review_threads(11, repo="wryenmeek/pp-docker")
         self.assertEqual(len(unresolved), 1)
         self.assertEqual(unresolved[0]["id"], "PRRT_open")
         self.assertEqual(unresolved[0]["author"], "user2")
@@ -472,8 +473,8 @@ class TestVerifyPrTelemetry(unittest.TestCase):
         )
 
     @patch("subprocess.run")
-    @patch.object(vpr, "get_session_telemetry")
-    @patch.object(vpr, "get_pr_commits")
+    @patch.object(telemetry, "get_session_telemetry")
+    @patch.object(github, "get_pr_commits")
     def test_mixed_tool_pr_post_includes_external_attestation_and_receipt(self, mock_commits, mock_tel, mock_run):
         mock_commits.return_value = [
             {
@@ -512,9 +513,9 @@ class TestVerifyPrTelemetry(unittest.TestCase):
         self.assertIn("0ba7b819-f031-4b58-affb-e5bae59ff052", body)
         self.assertIn('"external_session_ids"', body)
 
-    @patch.object(vpr, "get_unresolved_review_threads", return_value=[])
-    @patch.object(vpr, "get_all_pr_commits_and_head")
-    @patch.object(vpr, "get_pr_comments")
+    @patch.object(github, "get_unresolved_review_threads", return_value=[])
+    @patch.object(github, "get_all_pr_commits_and_head")
+    @patch.object(github, "get_pr_comments")
     def test_mixed_tool_pr_verify_requires_external_session_coverage(self, mock_comments, mock_commits, _mock_threads):
         mock_commits.return_value = (
             [
@@ -559,9 +560,9 @@ class TestVerifyPrTelemetry(unittest.TestCase):
         self.assertIn("ANTIGRAVITY MERGE GUARD PASSED", msg_ok)
         self.assertIn("2 committed session IDs verified", msg_ok)
 
-    @patch.object(vpr, "get_unresolved_review_threads", return_value=[])
-    @patch.object(vpr, "get_all_pr_commits_and_head")
-    @patch.object(vpr, "get_pr_comments")
+    @patch.object(github, "get_unresolved_review_threads", return_value=[])
+    @patch.object(github, "get_all_pr_commits_and_head")
+    @patch.object(github, "get_pr_comments")
     def test_pass_message_counts_external_only_sessions(self, mock_comments, mock_commits, _mock_threads):
         """A PR with only Claude/external sessions must not report '0 committed session IDs verified'."""
         sid = "0ba7b819-f031-4b58-affb-e5bae59ff052"
@@ -581,8 +582,8 @@ class TestVerifyPrTelemetry(unittest.TestCase):
         self.assertIn("1 committed session IDs verified", msg)
 
     @patch("subprocess.run")
-    @patch.object(vpr, "get_session_telemetry")
-    @patch.object(vpr, "get_pr_commits")
+    @patch.object(telemetry, "get_session_telemetry")
+    @patch.object(github, "get_pr_commits")
     def test_post_rolls_up_workflow_and_subagent_child_sessions(self, mock_commits, mock_tel, mock_run):
         import os
         import tempfile
@@ -674,8 +675,8 @@ class TestVerifyPrTelemetry(unittest.TestCase):
         self.assertIn('"total_billed_tokens": 5500', body)
 
     @patch("subprocess.run")
-    @patch.object(vpr, "get_session_telemetry")
-    @patch.object(vpr, "get_pr_commits")
+    @patch.object(telemetry, "get_session_telemetry")
+    @patch.object(github, "get_pr_commits")
     def test_post_rolls_up_many_child_agents_by_model_and_deduplicates_direct(self, mock_commits, mock_tel, mock_run):
         import os
         import tempfile

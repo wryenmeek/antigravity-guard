@@ -7,13 +7,12 @@ import json
 import threading
 import time
 from pathlib import Path
-from types import SimpleNamespace
 from typing import Any
 from unittest.mock import patch
 
 import pytest
 
-from antigravity_guard import hooks
+from antigravity_guard import github, hooks, telemetry
 from antigravity_guard.skill_receipts import _invoke_skill_call, extract_skill_from_command
 
 
@@ -147,23 +146,17 @@ def _merge_env(monkeypatch: pytest.MonkeyPatch, *, telemetry_ok: bool, resolved:
     """Stubs git context, PR resolution and telemetry; returns the list of PR numbers verified."""
     checked: list[int] = []
 
-    class _Cli:
-        @staticmethod
-        def resolve_pr_number(
-            selector: str | None, repo: str | None = None, cwd: str | None = None, timeout: int | None = None
-        ) -> int | None:
-            return resolved
+    def _resolve(
+        selector: str | None, repo: str | None = None, cwd: str | None = None, timeout: int | None = None
+    ) -> int | None:
+        return resolved
 
-        @staticmethod
-        def verify_pr_telemetry(
-            pr: int, repo: str | None = None, timeout: int | None = None
-        ) -> tuple[bool, str, int, int]:
-            checked.append(pr)
-            return telemetry_ok, "no telemetry report", 0, 0
+    def _verify(pr: int, repo: str | None = None, timeout: int | None = None) -> tuple[bool, str, int, int]:
+        checked.append(pr)
+        return telemetry_ok, "no telemetry report", 0, 0
 
-        @staticmethod
-        def get_repo_owner_and_name(cwd: str | None = None, timeout: int = 5, use_env: bool = True) -> tuple[str, str]:
-            return "o", "r"
+    def _owner_and_name(cwd: str | None = None, timeout: int = 5, use_env: bool = True) -> tuple[str, str]:
+        return "o", "r"
 
     import atexit
     import shutil
@@ -172,7 +165,9 @@ def _merge_env(monkeypatch: pytest.MonkeyPatch, *, telemetry_ok: bool, resolved:
     fake_repo = Path(tempfile.mkdtemp(prefix="ag-guard-test-repo-"))
     (fake_repo / ".git").mkdir()
     atexit.register(shutil.rmtree, fake_repo, True)
-    monkeypatch.setattr(hooks, "_cli_mod", lambda: _Cli)
+    monkeypatch.setattr(github, "resolve_pr_number", _resolve)
+    monkeypatch.setattr(github, "get_repo_owner_and_name", _owner_and_name)
+    monkeypatch.setattr(telemetry, "verify_pr_telemetry", _verify)
     monkeypatch.setattr(hooks, "resolve_trusted_cwd", lambda cwd: str(fake_repo) if cwd else None)
     monkeypatch.setattr(hooks, "resolve_git_context", lambda cwd: (str(cwd), False, "feat"))
     monkeypatch.setattr(hooks, "_check_merge_issue_audits", lambda root, payload: None)
@@ -486,8 +481,10 @@ def test_merge_gate_gh_calls_use_bounded_timeout() -> None:
         seen["verify"] = timeout
         return True, "ok", None, None
 
-    fake_cli = SimpleNamespace(resolve_pr_number=fake_resolve, verify_pr_telemetry=fake_verify)
-    with patch.object(hooks, "_cli_mod", return_value=fake_cli):
+    with (
+        patch.object(github, "resolve_pr_number", fake_resolve),
+        patch.object(telemetry, "verify_pr_telemetry", fake_verify),
+    ):
         assert hooks._resolve_gh_merge_pr_num(["gh", "pr", "merge"], None, "o/r") == 7
         assert hooks._telemetry_denial(7, "o/r") is None
     assert seen == {"resolve": hooks._GATE_GH_TIMEOUT_SEC, "verify": hooks._GATE_GH_TIMEOUT_SEC}

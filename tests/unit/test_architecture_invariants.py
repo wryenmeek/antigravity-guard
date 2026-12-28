@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import ast
 import subprocess
+import sys
 from pathlib import Path
 from typing import Any
 from unittest.mock import patch
@@ -31,6 +32,50 @@ def _write(root: Path, name: str, text: str) -> Path:
     return path
 
 
+# --- cli-back-import -----------------------------------------------------------------------------------------------
+
+
+def test_cli_back_import_clean_on_repo() -> None:
+    assert ar.find_cli_back_import_violations(ar.SRC_ROOT) == []
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        "import antigravity_guard.cli",
+        "from antigravity_guard import cli",
+        "from antigravity_guard.cli import main",
+        "from . import cli",
+        "from .cli import main",
+        "import importlib; importlib.import_module('antigravity_guard.cli')",
+        "import importlib; importlib.import_module('.cli', __package__)",
+        "def _cli_mod(): ...",
+    ],
+)
+def test_cli_back_import_flags_every_form(tmp_path: Path, source: str) -> None:
+    _write(tmp_path, "hooks.py", f"X = 1\n{source}\n")
+    violations = ar.find_cli_back_import_violations(tmp_path)
+    assert _lines(violations) == [2]
+    assert "antigravity_guard.telemetry" in violations[0]
+
+
+def test_cli_back_import_allows_lower_modules(tmp_path: Path) -> None:
+    _write(
+        tmp_path,
+        "hooks.py",
+        "from antigravity_guard import github, workflow_cli\nfrom antigravity_guard.telemetry import verify_pr_telemetry\n",
+    )
+    assert ar.find_cli_back_import_violations(tmp_path) == []
+
+
+@pytest.mark.parametrize("module", ["github", "telemetry", "hooks"])
+def test_module_imports_alone_without_a_cycle_or_cli(module: str) -> None:
+    """Each module loads first in a new interpreter, and loading it does not pull in `cli`."""
+    code = f"import sys, antigravity_guard.{module}; sys.exit('antigravity_guard.cli' in sys.modules)"
+    res = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=30, check=False)
+    assert res.returncode == 0, res.stderr
+
+
 # --- git / gh subprocess and duplicate helpers ---------------------------------------------------------------------
 
 
@@ -47,13 +92,11 @@ def test_git_gh_and_duplicate_helpers_flags_synthetic(tmp_path: Path) -> None:
         "    return {}\n"
         "def _run_git():\n"  # 4
         "    return subprocess.run(['git', 'status'])\n"  # 5
-        "def _cli_mod():\n"  # 6
-        "    return None\n"
         "def fetch():\n"
-        "    return subprocess.run(['gh', 'pr', 'view', '1'])\n",  # 9
+        "    return subprocess.run(['gh', 'pr', 'view', '1'])\n",  # 7
     )
-    violations = ar.find_architecture_violations(tmp_path, cli_mod_budget={}, gh_budget={})
-    assert sorted(_lines(violations)) == [2, 4, 5, 6, 9]
+    violations = ar.find_architecture_violations(tmp_path, gh_budget={})
+    assert sorted(_lines(violations)) == [2, 4, 5, 7]
     joined = "\n".join(violations)
     assert "antigravity_guard._git.run_git" in joined
     assert "antigravity_guard.github.run_gh" in joined
@@ -61,19 +104,17 @@ def test_git_gh_and_duplicate_helpers_flags_synthetic(tmp_path: Path) -> None:
 
 def test_git_gh_and_duplicate_helpers_allow_owner_and_budget(tmp_path: Path) -> None:
     _write(tmp_path, "_git.py", "import subprocess\ndef _run_git():\n    return subprocess.run(['git', 'x'])\n")
-    _write(tmp_path, "c.py", "def _cli_mod():\n    return None\n")
     _write(tmp_path, "g.py", "import subprocess\nsubprocess.run(['gh', 'x'])\n")
-    assert ar.find_architecture_violations(tmp_path, cli_mod_budget={"c.py": 1}, gh_budget={"g.py": 1}) == []
+    assert ar.find_architecture_violations(tmp_path, gh_budget={"g.py": 1}) == []
 
 
 def test_git_gh_and_duplicate_helpers_budgets_only_shrink(tmp_path: Path) -> None:
-    _write(tmp_path, "c.py", "def _cli_mod():\n    return None\n")
     _write(tmp_path, "g.py", "import subprocess\nsubprocess.run(['gh', 'x'])\nsubprocess.run(['gh', 'y'])\n")
-    over = ar.find_architecture_violations(tmp_path, cli_mod_budget={"c.py": 1}, gh_budget={"g.py": 1})
+    over = ar.find_architecture_violations(tmp_path, gh_budget={"g.py": 1})
     assert _lines(over) == [2, 3]  # more sites than budgeted: every site is reported
-    stale = ar.find_architecture_violations(tmp_path, cli_mod_budget={"c.py": 3}, gh_budget={"g.py": 2})
+    stale = ar.find_architecture_violations(tmp_path, gh_budget={"g.py": 3})
     assert len(stale) == 1
-    assert "budget 3 exceeds actual 1" in stale[0] and "budgets only shrink" in stale[0]
+    assert "budget 3 exceeds actual 2" in stale[0] and "budgets only shrink" in stale[0]
 
 
 @pytest.mark.parametrize("exc", [subprocess.TimeoutExpired(cmd=["git"], timeout=5), OSError("git missing")])
@@ -429,7 +470,7 @@ def test_private_helper_test_calls_import_forms(tmp_path: Path, source: str) -> 
 )
 def test_git_subprocess_flags_every_call_form(tmp_path: Path, call: str) -> None:
     _write(tmp_path, "x.py", f"import subprocess\nfrom subprocess import run\n{call}\n")
-    violations = ar.find_architecture_violations(tmp_path, cli_mod_budget={}, gh_budget={})
+    violations = ar.find_architecture_violations(tmp_path, gh_budget={})
     assert _lines(violations) == [3] and "antigravity_guard._git.run_git" in violations[0]
 
 

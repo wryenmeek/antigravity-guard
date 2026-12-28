@@ -5,8 +5,9 @@ runs against the real tree and a synthetic `tmp_path` tree. Messages name the ca
 
 Ratchets, by name:
 
+- `cli-back-import`: no `src/` module imports `antigravity_guard.cli`, at the top or at run time (`_cli_mod`).
 - `git-subprocess`, `gh-subprocess`, `duplicate-helpers`: raw `subprocess.run(["git"|"gh", ...])` and copied
-  `_run_git` / `_clean_env` / `_cli_mod` helpers (`find_architecture_violations`).
+  `_run_git` / `_clean_env` helpers (`find_architecture_violations`).
 - `commit-message-join`: only `telemetry.commit_message_text` joins `messageHeadline` and `messageBody`.
 - `untrusted-wording`: the untrusted-data framing lives only in `workflows._untrusted_note`.
 - `subprocess-json`: `json.loads` of subprocess output routes through `github.run_gh_json` (remaining sites budgeted).
@@ -40,13 +41,13 @@ PRIVATE_HELPER_BASELINE_PATH = Path(__file__).with_name("private_helper_baseline
 Owner = tuple[str, str | None]
 Scope = tuple[ast.AST, ...]  # enclosing function definitions, outermost first
 
+CLI_OWNER: Owner = ("cli.py", None)
 COMMIT_MESSAGE_OWNER: Owner = ("telemetry.py", "commit_message_text")
 UNTRUSTED_NOTE_OWNER: Owner = ("workflows.py", "_untrusted_note")
 GIT_OWNER: Owner = ("_git.py", None)
 SUBPROCESS_JSON_OWNER: Owner = ("github.py", "run_gh_json")
 
 # Pre-existing violations, counted per file. These only shrink (see `check_budget`).
-CLI_MOD_BUDGET: dict[str, int] = {"github.py": 1, "hooks.py": 1, "telemetry.py": 1}
 GH_SUBPROCESS_BUDGET: dict[str, int] = {"github.py": 2, "issue_lint.py": 1}
 SUBPROCESS_JSON_BUDGET: dict[str, int] = {"github.py": 6, "workflows.py": 5, "issue_lint.py": 2}
 
@@ -131,6 +132,38 @@ def check_budget(sites: Mapping[str, list[int]], budget: Mapping[str, int], mess
     return found
 
 
+# --- cli-back-import ---------------------------------------------------------------------------------------------
+
+_CLI_MODULE = "antigravity_guard.cli"
+
+
+def _is_cli_back_import(node: ast.AST, _scope: Scope) -> bool:
+    """A static or `import_module` import of `cli` (absolute or relative), or a `_cli_mod` helper."""
+    if isinstance(node, ast.FunctionDef):
+        return node.name == "_cli_mod"
+    if isinstance(node, ast.Import):
+        return any(a.name == _CLI_MODULE for a in node.names)
+    if isinstance(node, ast.ImportFrom):
+        if node.module == _CLI_MODULE or (node.level and node.module == "cli"):
+            return True
+        from_package = node.module == "antigravity_guard" or (node.level and node.module is None)
+        return bool(from_package) and any(a.name == "cli" for a in node.names)
+    if isinstance(node, ast.Call) and call_name(node) in {"import_module", "__import__"}:
+        return bool(string_constants(node) & {_CLI_MODULE, ".cli"})
+    return False
+
+
+def find_cli_back_import_violations(src_dir: Path) -> list[str]:
+    """`cli-back-import`: `cli` is the top of the import graph, so no other module may import it."""
+    return find_owner_only(
+        (src_dir,),
+        CLI_OWNER,
+        _is_cli_back_import,
+        "import of `antigravity_guard.cli` from a lower module; import the owner instead: `antigravity_guard.github`, "
+        "`antigravity_guard.telemetry` or `antigravity_guard.git_worktree`",
+    )
+
+
 # --- git / gh subprocess and duplicate helpers --------------------------------------------------------------------
 
 
@@ -176,10 +209,9 @@ def _sites(roots: tuple[Path, ...], is_site: Callable[[ast.AST], bool]) -> dict[
 def find_architecture_violations(
     src_dir: Path,
     *,
-    cli_mod_budget: Mapping[str, int] = CLI_MOD_BUDGET,
     gh_budget: Mapping[str, int] = GH_SUBPROCESS_BUDGET,
 ) -> list[str]:
-    """`git-subprocess`, `gh-subprocess` and `duplicate-helpers` over `src_dir` (budgets default to the real ones)."""
+    """`git-subprocess`, `gh-subprocess` and `duplicate-helpers` over `src_dir` (the budget defaults to the real one)."""
     roots = (src_dir,)
     found = find_owner_only(
         roots,
@@ -192,11 +224,6 @@ def find_architecture_violations(
         GIT_OWNER,
         lambda n, _s: isinstance(n, ast.FunctionDef) and n.name in {"_run_git", "_clean_env"},
         "duplicate `_run_git`/`_clean_env` definition; use `antigravity_guard._git.run_git` / `clean_env`",
-    )
-    found += check_budget(
-        _sites(roots, lambda n: isinstance(n, ast.FunctionDef) and n.name == "_cli_mod"),
-        cli_mod_budget,
-        "duplicate `_cli_mod` definition outside budget; reuse the module's existing `_cli_mod` (issue #55)",
     )
     found += check_budget(
         _sites(roots, lambda n: isinstance(n, ast.Call) and is_gh_subprocess_call(n)),

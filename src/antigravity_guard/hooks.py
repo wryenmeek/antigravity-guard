@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import contextlib
-import importlib
 import json
 import os
 import re
@@ -14,6 +13,7 @@ from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
+from antigravity_guard import git_worktree, github, telemetry
 from antigravity_guard.git_worktree import resolve_git_context, resolve_trusted_cwd
 from antigravity_guard.issue_audit import handle_stop_hook, verify_issue_audits
 from antigravity_guard.skill_receipts import (
@@ -67,10 +67,6 @@ _GIT_ARG_FLAGS = frozenset({"-C", "-c", "--git-dir", "--work-tree", "--namespace
 _MAX_MERGE_DIRS = 6
 _MERGE_ABORT_FLAGS = frozenset({"--abort", "--continue", "--quit"})
 _ADD_WILDCARD_ARGS = frozenset({"-A", "--all", "-u", "--update", ".", ".."})
-
-
-def _cli_mod() -> Any:
-    return importlib.import_module("antigravity_guard.cli")
 
 
 def _lex_segments(cmd_line: str) -> list[list[str]]:
@@ -728,7 +724,7 @@ def _merge_dir_slug(dirs: list[str]) -> str | None:
         trusted = resolve_trusted_cwd(candidate)
         if trusted is None or not any((d / ".git").exists() for d in (Path(trusted), *Path(trusted).parents)):
             continue  # `gh pr merge` cannot find a repository there, so it fails without merging
-        owner, name = _cli_mod().get_repo_owner_and_name(cwd=trusted, timeout=5, use_env=False)
+        owner, name = github.get_repo_owner_and_name(cwd=trusted, timeout=5, use_env=False)
         if not (owner and name):
             return None
         slugs.add(f"{owner}/{name}")
@@ -812,14 +808,14 @@ def _resolve_gh_merge_pr_num(merge_seg: list[str], raw_cwd: str | None, repo_slu
     if explicit is not None:
         return explicit
     trusted = resolve_trusted_cwd(raw_cwd) if raw_cwd else None
-    return _cli_mod().resolve_pr_number(
+    return github.resolve_pr_number(
         _gh_merge_target(merge_seg), repo=repo_slug, cwd=trusted, timeout=_GATE_GH_TIMEOUT_SEC
     )
 
 
 def _telemetry_denial(pr_num: int, repo_slug: str | None) -> dict[str, Any] | None:
     """Denies a merge unless the PR carries a passing telemetry report."""
-    passed, msg, _, _ = _cli_mod().verify_pr_telemetry(pr_num, repo=repo_slug, timeout=_GATE_GH_TIMEOUT_SEC)
+    passed, msg, _, _ = telemetry.verify_pr_telemetry(pr_num, repo=repo_slug, timeout=_GATE_GH_TIMEOUT_SEC)
     if passed:
         return None
     return {
@@ -1153,7 +1149,7 @@ def handle_post_tool_hook(harness: str | None = None) -> None:
 
     if tool_call.get("name") == "run_command" and _find_merge_segment(_split_shell_segments(cmd_line)) is not None:
         try:
-            prune_res = _cli_mod().prune_merged_branches_and_worktrees(raw_cwd, quiet=True)
+            prune_res = git_worktree.prune_merged_branches_and_worktrees(raw_cwd, quiet=True)
             branches = prune_res.get("pruned_branches", [])
             worktrees = prune_res.get("pruned_worktrees", [])
             if branches or worktrees:

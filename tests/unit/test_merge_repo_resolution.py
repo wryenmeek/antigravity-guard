@@ -44,7 +44,7 @@ def checked(monkeypatch: pytest.MonkeyPatch) -> list[tuple[int, str | None]]:
         seen.append((pr, repo))
         return True, "", None, None
 
-    monkeypatch.setattr("antigravity_guard.cli.verify_pr_telemetry", _verify)
+    monkeypatch.setattr("antigravity_guard.telemetry.verify_pr_telemetry", _verify)
     return seen
 
 

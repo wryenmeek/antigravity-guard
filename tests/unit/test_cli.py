@@ -12,12 +12,13 @@ import unittest
 from unittest.mock import MagicMock, patch
 
 import antigravity_telemetry.cli as cli
+from antigravity_guard import git_worktree, github, telemetry
 
 
 class TestAntigravityTelemetryCli(unittest.TestCase):
     def setUp(self):
         # An unreadable review-thread query now fails closed, so tests that are not about threads stub it out.
-        patcher = patch.object(cli, "get_unresolved_review_threads", return_value=[])
+        patcher = patch.object(github, "get_unresolved_review_threads", return_value=[])
         patcher.start()
         self.addCleanup(patcher.stop)
 
@@ -40,8 +41,8 @@ class TestAntigravityTelemetryCli(unittest.TestCase):
         cost = cli.calc_usd_cost(1_000_000, 1_000_000, 1_000_000)
         self.assertAlmostEqual(cost, 1.575, places=3)
 
-    @patch.object(cli, "get_all_pr_commits_and_head")
-    @patch.object(cli, "get_pr_comments")
+    @patch.object(github, "get_all_pr_commits_and_head")
+    @patch.object(github, "get_pr_comments")
     def test_verify_no_commits_passes(self, mock_comments, mock_commits):
         mock_commits.return_value = (
             [{"oid": "abc12345", "messageHeadline": "feat: human", "messageBody": ""}],
@@ -53,8 +54,8 @@ class TestAntigravityTelemetryCli(unittest.TestCase):
         self.assertIn("No Antigravity session commits detected", msg)
         self.assertEqual(head, "abc12345678")
 
-    @patch.object(cli, "get_all_pr_commits_and_head")
-    @patch.object(cli, "get_pr_comments")
+    @patch.object(github, "get_all_pr_commits_and_head")
+    @patch.object(github, "get_pr_comments")
     def test_verify_missing_receipt_fails(self, mock_comments, mock_commits):
         mock_commits.return_value = (
             [
@@ -72,8 +73,8 @@ class TestAntigravityTelemetryCli(unittest.TestCase):
         self.assertIn("ANTIGRAVITY MERGE GUARD FAILED", msg)
         self.assertIsNone(receipt)
 
-    @patch.object(cli, "get_all_pr_commits_and_head")
-    @patch.object(cli, "get_pr_comments")
+    @patch.object(github, "get_all_pr_commits_and_head")
+    @patch.object(github, "get_pr_comments")
     def test_verify_incomplete_provenance_fails(self, mock_comments, mock_commits):
         mock_commits.return_value = (
             [
@@ -103,8 +104,8 @@ class TestAntigravityTelemetryCli(unittest.TestCase):
         self.assertIn("INCOMPLETE SESSION PROVENANCE", msg)
         self.assertIn("00000000-0000-0000-0000-000000000000", msg)
 
-    @patch.object(cli, "get_all_pr_commits_and_head")
-    @patch.object(cli, "get_pr_comments")
+    @patch.object(github, "get_all_pr_commits_and_head")
+    @patch.object(github, "get_pr_comments")
     def test_verify_complete_provenance_passes(self, mock_comments, mock_commits):
         mock_commits.return_value = (
             [
@@ -129,8 +130,8 @@ class TestAntigravityTelemetryCli(unittest.TestCase):
         self.assertIn("ANTIGRAVITY MERGE GUARD PASSED", msg)
         self.assertIn("18,608,875", msg)
 
-    @patch.object(cli, "get_all_pr_commits_and_head")
-    @patch.object(cli, "get_pr_comments")
+    @patch.object(github, "get_all_pr_commits_and_head")
+    @patch.object(github, "get_pr_comments")
     def test_untrusted_comment_ignored(self, mock_comments, mock_commits):
         mock_commits.return_value = (
             [
@@ -198,7 +199,7 @@ class TestAntigravityTelemetryCli(unittest.TestCase):
             )
         ),
     )
-    @patch.object(cli, "verify_pr_telemetry")
+    @patch.object(telemetry, "verify_pr_telemetry")
     @patch("sys.stdout", new_callable=io.StringIO)
     def test_handle_pre_tool_hook_merge_blocking(self, mock_stdout, mock_verify):
         mock_verify.return_value = (False, "Missing receipt", None, "head123")
@@ -251,7 +252,7 @@ class TestAntigravityTelemetryCli(unittest.TestCase):
             )
         ),
     )
-    @patch.object(cli, "prune_merged_branches_and_worktrees")
+    @patch.object(git_worktree, "prune_merged_branches_and_worktrees")
     @patch("sys.stdout", new_callable=io.StringIO)
     def test_handle_post_tool_hook_on_merge(self, mock_stdout, mock_prune):
         mock_prune.return_value = {"pruned_branches": ["feat-done"], "pruned_worktrees": []}
@@ -304,7 +305,7 @@ class TestAntigravityTelemetryCli(unittest.TestCase):
     @patch("subprocess.run")
     @patch("os.path.isdir", return_value=True)
     @patch("pathlib.Path.exists", new=lambda self: self.name == ".git")
-    @patch.object(cli, "verify_pr_telemetry")
+    @patch.object(telemetry, "verify_pr_telemetry")
     @patch("sys.stdout", new_callable=io.StringIO)
     def test_handle_pre_tool_hook_payload_cwd_resolution(self, mock_stdout, mock_verify, mock_isdir, mock_run):
         def side_effect(cmd, **kwargs):
@@ -331,7 +332,7 @@ class TestAntigravityTelemetryCli(unittest.TestCase):
         output = json.loads(mock_stdout.getvalue())
         self.assertEqual(output["decision"], "allow")
 
-    @patch.object(cli, "prune_merged_branches_and_worktrees")
+    @patch.object(git_worktree, "prune_merged_branches_and_worktrees")
     @patch("sys.stdout", new_callable=io.StringIO)
     def test_handle_post_tool_hook_payload_cwd(self, mock_stdout, mock_prune):
         mock_prune.return_value = {"pruned_branches": [], "pruned_worktrees": []}
