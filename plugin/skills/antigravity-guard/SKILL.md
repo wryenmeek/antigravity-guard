@@ -45,6 +45,8 @@ antigravity-guard workflow {matrix,start,request,submit,next,advance}  # drive a
 antigravity-guard version
 ```
 
+When `validate-plugin` or `sync-plugin` warns that the installed plugin content differs from the repository's `plugin/` bundle, the installed rules, skills, or workflows are stale even though the versions match: run `antigravity-guard sync-plugin --clean-legacy` from an up-to-date `main`.
+
 ### 5. Skill Governance, Promotion & Glob Sizing Rubric
 - **Setup & Discovery (`.github/required-skills.json`):** Run `antigravity-guard discover-skills --link-missing` to inventory local roots and symlink `~/.agents/skills/` clusters, then `antigravity-guard init-skills --auto` to generate repo-tailored rules (`"gate"` or `"advisory"`). Run `audit-skills --strict` to catch dead globs, missing skills, missing transitive deps, overly broad wildcards (root catch-alls or `>= 80%` of tracked files), and overlapping same-skill rules.
 - **Advisory → Gate Promotion (`audit-skills --check-promotion`):** Promote an `advisory` rule to `gate` only after $\ge 80\%$ adoption across $\ge 3$ commits/PRs, `0` manual overrides, clean CI runs, and tight globs.

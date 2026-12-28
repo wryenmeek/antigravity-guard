@@ -39,6 +39,7 @@ Quality, coding, and harness hook standards, architectural contracts, and releas
    - PRs closing issues (`Closes #<N>`) must include an Issue Audit Ledger (`.infigraph/reviews/issue_<N>_audit.json`) in Verified Complete (`VERIFIED_COMPLETE`) Audit Phase corroborated by an `invoke_subagent` review, plus fresh Skill Receipts and Commit Receipt `validated-by:` trailers for all rules in `.github/required-skills.json`.
    - After merging to `main`, run `uv run antigravity-guard sync-plugin` and `uv tool install --force .` so local Antigravity and global CLI binaries stay in sync.
    - Version parity is checked at runtime: `validate-plugin`, `sync-plugin`, and the `PreToolUse`/`PostToolUse` hooks warn on stderr (never blocking) when `~/.gemini/config/plugins/antigravity-guard/plugin.json` and the running CLI report different versions. Keep that check local-file-only and non-blocking (ADR-0001, ADR-0005).
+   - Content parity is checked by `validate-plugin` and `sync-plugin` only. They warn when the versions match but the installed bundle's SHA-256 content hash (`plugin_sync.plugin_content_hash`) differs from the repository's `plugin/`. The warning is expected on a branch that changes `plugin/`; sync after the merge, not from the branch. Never call this check from a hook: it reads the whole bundle, and `tests/unit/test_plugin_content_drift.py` fails if `hook-pre-tool` or `hook-post-tool` lists or reads any bundle file other than the installed `plugin.json`.
 
 ---
 
