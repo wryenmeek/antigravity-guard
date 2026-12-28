@@ -14,20 +14,31 @@ RELEASE_YML = Path(__file__).resolve().parents[2] / ".github" / "workflows" / "r
 _RUN_KEY_RE = re.compile(r"^(?P<indent>\s*(?:-\s+)?)run:\s*(?P<inline>.*)$")
 
 
+_GITHUB_CONTEXT_EXPR_RE = re.compile(r"\$\{\{(?:(?!\}\}).)*\bgithub\.", re.DOTALL)
+
+
 def _run_scripts(workflow: str) -> list[tuple[int, str]]:
-    """Returns `(line number, script line)` for every inline or block `run:` value in a workflow."""
+    """Returns `(start line number, script text)` for every inline or block `run:` value in a workflow."""
     found: list[tuple[int, str]] = []
+    block_start: int | None = None
     block_indent: int | None = None
+    block_lines: list[str] = []
     for num, line in enumerate(workflow.splitlines(), start=1):
         if block_indent is not None:
             if not line.strip() or len(line) - len(line.lstrip()) > block_indent:
-                found.append((num, line))
+                block_lines.append(line)
                 continue
-            block_indent = None
+            assert block_start is not None
+            found.append((block_start, "\n".join(block_lines)))
+            block_start = block_indent = None
+            block_lines = []
         match = _RUN_KEY_RE.match(line)
         if match:
+            block_start = num
             block_indent = len(match["indent"])
-            found.append((num, match["inline"]))
+            block_lines = [match["inline"]]
+    if block_indent is not None and block_start is not None:
+        found.append((block_start, "\n".join(block_lines)))
     return found
 
 
@@ -147,8 +158,8 @@ def test_run_scripts_do_not_interpolate_github_context(workflow: Path) -> None:
     """`${{ github.* }}` in a `run:` script is shell injection; pass the value through `env:`."""
     bad = [
         f"{workflow.name}:{n}"
-        for n, line in _run_scripts(workflow.read_text(encoding="utf-8"))
-        if re.search(r"\$\{\{[^}]*\bgithub\.", line)
+        for n, script in _run_scripts(workflow.read_text(encoding="utf-8"))
+        if _GITHUB_CONTEXT_EXPR_RE.search(script)
     ]
     assert not bad, f"move these expressions to env: {bad}"
 
@@ -159,12 +170,13 @@ def test_run_scripts_do_not_interpolate_github_context(workflow: Path) -> None:
         "      - run: echo ${{ github.ref_name }}\n",
         "      - name: x\n        run: |\n          true\n\n          echo ${{ github.ref_name }}\n        env:\n          A: b\n",
         "      - run: >-\n          echo ${{ format('{0}', github.ref_name) }}\n",
+        "      - run: |\n          echo ${{\n            github.ref_name\n          }}\n",
     ],
 )
 def test_run_script_scan_finds_inline_and_block_scripts(snippet: str) -> None:
-    assert any("github.ref_name" in line for _, line in _run_scripts(snippet))
+    assert any(_GITHUB_CONTEXT_EXPR_RE.search(script) for _, script in _run_scripts(snippet))
 
 
 def test_run_script_scan_ignores_env_values() -> None:
     snippet = "      - run: |\n          echo hi\n        env:\n          TAG: ${{ github.ref_name }}\n"
-    assert not any("github." in line for _, line in _run_scripts(snippet))
+    assert not any(_GITHUB_CONTEXT_EXPR_RE.search(script) for _, script in _run_scripts(snippet))
