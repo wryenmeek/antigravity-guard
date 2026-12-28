@@ -24,6 +24,21 @@ from antigravity_guard.skill_receipts import (
 _PATH_TOKEN_RE = re.compile(
     r"(?:^|[\s`\"'(])([a-zA-Z0-9_.\-]+(?:/[a-zA-Z0-9_.\-*{}]+)+(?:\.[a-zA-Z0-9]+)?|[a-zA-Z0-9_.\-]+\.[a-zA-Z0-9]{1,6})(?=$|[\s`\"'),:;])"
 )
+# The bounded target-versus-reference convention (#58). A path counts as a deliverable unless every mention of it is
+# excluded here, so an undeclared or ambiguous path still enforces its required skills.
+_REFERENCE_ONLY_HEADING_RE = re.compile(r"^#{2,6}\s+reference[- ]only\s+paths\s*:?\s*$", re.IGNORECASE)
+# A heading, a horizontal rule (or heading underline), or a checklist item.
+_SECTION_END_RE = re.compile(r"^(?:#{1,6}\s|\s*(?:[-*+]|\d+[.)])\s+\[[ xX]\]|\s*[-=*_]{3,}\s*$)")
+_FENCE_RE = re.compile(r"^\s*(`{3,}|~{3,})(.*)$")
+_CODE_SPAN_RE = re.compile(r"(?<!`)`([^`\n]+)`(?!`)")
+_PYTEST_COMMAND_RE = re.compile(r"^(?:(?:uv|poetry)\s+run\s+(?:-\S+\s+)*)?(?:python3?\s+-m\s+)?pytest\s[^|&;<>$()]*$")
+_WRITING_OPTION_RE = re.compile(r"\s-\S*(?:update|regen|overwrite|fix|create|writ)", re.IGNORECASE)
+_EDIT_WORD_RE = re.compile(
+    r"\b(?:(?:add|writ|creat|extend|expand|updat|modif|chang|edit|refactor|fix|remov|delet|renam|implement)\w*"
+    r"|covers?|new|positive|negative|regression)\b",
+    re.IGNORECASE,
+)
+_TEST_WORD_RE = re.compile(r"\b(?:py)?test(?:s|ed|ing)?\b", re.IGNORECASE)
 _VERSION_RE = re.compile(r"^v?\d+(?:\.\d+)+$")
 _BLAST_RADIUS_RE = re.compile(
     r"\b(?:blast[\s\-_]?radius|infigraph|file-deps|ripple\s+effects?|impact)\b", re.IGNORECASE
@@ -60,17 +75,67 @@ def _normalize_skill(name: str) -> str:
 
 
 def _extract_referenced_paths(text: str) -> list[str]:
-    """Extracts plausible repository-relative file paths or filenames from issue text."""
+    """Extracts plausible repository-relative file paths or filenames from issue text.
+
+    Skips a path that is the whole of a double-quoted literal (`"README.md"`), which is usually a fixture value.
+    """
     seen: set[str] = set()
     paths: list[str] = []
-    for raw in _PATH_TOKEN_RE.findall(text):
-        cleaned = raw.removeprefix("./").lstrip("/")
+    for match in _PATH_TOKEN_RE.finditer(text):
+        if match.group(0).startswith('"') and text[match.end() : match.end() + 1] == '"':
+            continue
+        cleaned = match.group(1).removeprefix("./").lstrip("/")
         if not cleaned or _VERSION_RE.match(cleaned) or cleaned.startswith("http"):
             continue
         if cleaned not in seen:
             seen.add(cleaned)
             paths.append(cleaned)
     return paths
+
+
+def _drop_reference_only_sections(body: str) -> str:
+    """Removes each `### Reference-only paths` section, up to the next heading, horizontal rule, or checklist item.
+
+    A heading inside a code fence never opens a section, so a quoted example of the convention hides nothing.
+    """
+    kept: list[str] = []
+    fence = ""
+    in_section = False
+    for line in body.splitlines():
+        marker = _FENCE_RE.match(line)
+        if marker and not fence:
+            fence = marker.group(1)
+        elif marker and marker.group(1).startswith(fence) and not marker.group(2).strip():
+            fence = ""
+        if _SECTION_END_RE.match(line):
+            in_section = not fence and _REFERENCE_ONLY_HEADING_RE.match(line) is not None
+        if not in_section:
+            kept.append(line)
+    return "\n".join(kept)
+
+
+def _only_runs_existing_tests(command: str, repo_root: Path) -> bool:
+    """True for a plain `pytest` command that names existing files and has no option that rewrites them."""
+    if not _PYTEST_COMMAND_RE.match(command.strip()) or _WRITING_OPTION_RE.search(command):
+        return False
+    return all((repo_root / path).exists() for path in _extract_referenced_paths(command))
+
+
+def _mentions_test_edits(text: str) -> bool:
+    """True when any single line pairs an editing word with a word for tests."""
+    return any(_EDIT_WORD_RE.search(line) and _TEST_WORD_RE.search(line) for line in text.splitlines())
+
+
+def _extract_deliverable_paths(body: str, repo_root: Path) -> list[str]:
+    """Extracts the paths an issue may edit: all referenced paths minus the ones it only reads or runs.
+
+    Fails closed: a path mentioned anywhere else counts, and `pytest` arguments count when any line of the issue
+    talks about adding or changing tests.
+    """
+    text = _drop_reference_only_sections(body)
+    if not _mentions_test_edits(text):
+        text = _CODE_SPAN_RE.sub(lambda m: "" if _only_runs_existing_tests(m.group(1), repo_root) else m.group(0), text)
+    return _extract_referenced_paths(text)
 
 
 def _matching_required_skills(repo_root: Path, paths: list[str]) -> list[str]:
@@ -249,8 +314,7 @@ def lint_issue_body(
     if not _BLAST_RADIUS_RE.search(body):
         errors.append("Missing blast-radius / `infigraph` verification section or note.")
 
-    ref_paths = _extract_referenced_paths(body)
-    matched_skills = _matching_required_skills(repo_root, ref_paths)
+    matched_skills = _matching_required_skills(repo_root, _extract_deliverable_paths(body, repo_root))
     body_lower = body.lower()
     missing_skills = [s for s in matched_skills if not _skill_mentioned_in_body(s, body_lower)]
     if missing_skills:

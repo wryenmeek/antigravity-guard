@@ -199,15 +199,22 @@ Schema:
 In repositories with `.github/required-skills.json` or `.infigraph/`, validate issue readiness singly or in bounded parallel batches (`ThreadPoolExecutor(max_workers=5)`):
 
 ```bash
+antigravity-guard lint-issue --file draft.md --strict   # before `gh issue create --body-file draft.md`
 antigravity-guard lint-issue --issue 23
 antigravity-guard lint-issue --issues 23..25 --strict --json
 antigravity-guard lint-issue --all-ready
 ```
 
+Lint a new issue as a local draft first: write the body to a file, run `lint-issue --file <draft.md> --strict` until it passes, then publish that file. `--file` needs no network and catches missing skill criteria before the issue is public. It cannot check labels or native `blocked_by` edges, so run `lint-issue --issue <N> --strict` once the issue exists.
+
 What `lint-issue` enforces beyond raw file-glob matching:
 - **`blocked_by` DAG consistency & cycle detection:** Cross-checks `## Blocked by` markdown links against GitHub native `blocked_by` edges, running a bounded BFS (`depth <= 10`) for single issues and a subgraph 3-color DFS in batch mode.
 - **HITL-vs-`ready-for-agent` guard:** Warns (or fails with `--strict`) when a `ready-for-agent` issue contains human-only prerequisites (manual curation, private Google Drive uploads, live paid approvals) unless relabeled `ready-for-human` or explicitly annotated with `<!-- lint-issue: allow-hitl -->`.
 - **`### Skill Review Criteria` parity:** Ensures every skill listed under `### Skill Review Criteria` also appears as an actionable check in `## Acceptance Criteria`, alongside `infigraph` blast-radius and documentation criteria.
+- **Reference-only paths:** A path in the issue is a deliverable, and its required skills must be in the acceptance criteria, unless every mention of it is one of the three below. Undeclared intent always counts as a deliverable.
+  1. It is listed under a `### Reference-only paths` heading (level 2 to 6). The section ends at the next heading, horizontal rule, or `- [ ]` item. Put files there that the issue cites as context and will not edit.
+  2. It is the whole of a double-quoted literal, such as `"README.md"` in a test fixture. Write real targets in backticks.
+  3. It is an argument of an inline `` `pytest <path>` `` command (`uv run`, `poetry run`, and `python -m` prefixes are accepted), the file already exists, and no line of the issue talks about adding or changing tests.
 - **Strict structural completeness (`--strict`):** Fails closed when `## Acceptance Criteria` is missing or has no `- [ ]` checklist items, or when no required skills match concrete repo paths and no `### Skill Review Criteria` section is present (preventing unsliced PRDs/specs from passing vacuously).
 
 ---
