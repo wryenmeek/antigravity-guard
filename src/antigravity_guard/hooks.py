@@ -11,7 +11,7 @@ import sys
 import threading
 from collections.abc import Iterator
 from pathlib import Path
-from typing import Any
+from typing import Any, Protocol
 
 from antigravity_guard import git_worktree, github, telemetry
 from antigravity_guard.git_worktree import resolve_git_context, resolve_trusted_cwd
@@ -67,6 +67,32 @@ _GIT_ARG_FLAGS = frozenset({"-C", "-c", "--git-dir", "--work-tree", "--namespace
 _MAX_MERGE_DIRS = 6
 _MERGE_ABORT_FLAGS = frozenset({"--abort", "--continue", "--quit"})
 _ADD_WILDCARD_ARGS = frozenset({"-A", "--all", "-u", "--update", ".", ".."})
+
+
+class MergeGitHub(Protocol):
+    """GitHub lookups used by the merge gate. `antigravity_guard.github` is the default; tests can inject a fake."""
+
+    def get_repo_owner_and_name(
+        self, repo: str | None = None, cwd: str | None = None, timeout: int = ..., use_env: bool = ...
+    ) -> tuple[str | None, str | None]: ...
+
+    def resolve_pr_number(
+        self, selector: str | None = None, *, repo: str | None = None, cwd: str | None = None, timeout: int = ...
+    ) -> int | None: ...
+
+
+class TelemetryVerifier(Protocol):
+    """Callable matching `telemetry.verify_pr_telemetry`; tests can inject a fake."""
+
+    def __call__(
+        self, pr_num: int, *, repo: str | None = None, timeout: int = ...
+    ) -> tuple[bool, str, dict[str, Any] | None, str | None]: ...
+
+
+class WorktreePruner(Protocol):
+    """Callable matching `git_worktree.prune_merged_branches_and_worktrees`; tests can inject a fake."""
+
+    def __call__(self, cwd: str | None = None, *, quiet: bool = ...) -> dict[str, Any]: ...
 
 
 def _lex_segments(cmd_line: str) -> list[list[str]]:
@@ -717,14 +743,14 @@ def _merge_dirs(segments: list[list[str]], merge_seg: list[str], base: str) -> l
     return dirs
 
 
-def _merge_dir_slug(dirs: list[str]) -> str | None:
+def _merge_dir_slug(dirs: list[str], *, gh: MergeGitHub = github) -> str | None:
     """Returns the repository shared by all `dirs`, or None if they differ or one cannot be determined."""
     slugs: set[str] = set()
     for candidate in dirs:
         trusted = resolve_trusted_cwd(candidate)
         if trusted is None or not any((d / ".git").exists() for d in (Path(trusted), *Path(trusted).parents)):
             continue  # `gh pr merge` cannot find a repository there, so it fails without merging
-        owner, name = github.get_repo_owner_and_name(cwd=trusted, timeout=5, use_env=False)
+        owner, name = gh.get_repo_owner_and_name(cwd=trusted, timeout=5, use_env=False)
         if not (owner and name):
             return None
         slugs.add(f"{owner}/{name}")
@@ -733,7 +759,9 @@ def _merge_dir_slug(dirs: list[str]) -> str | None:
     return slugs.pop() if len(slugs) == 1 else None
 
 
-def _resolve_merge_repo(cmd_line: str, dirs: list[str], merge_seg: list[str]) -> tuple[str | None, bool]:
+def _resolve_merge_repo(
+    cmd_line: str, dirs: list[str], merge_seg: list[str], *, gh: MergeGitHub = github
+) -> tuple[str | None, bool]:
     """Returns `(repo, certain)` for the repository that this one `gh pr merge` acts on, in the order `gh` uses."""
     flag, certain = _gh_merge_repo_flag(merge_seg)
     if not certain:
@@ -750,7 +778,7 @@ def _resolve_merge_repo(cmd_line: str, dirs: list[str], merge_seg: list[str]) ->
         return None, False
     if os.getenv("GH_REPO"):
         return os.environ["GH_REPO"], True
-    slug = _merge_dir_slug(dirs)
+    slug = _merge_dir_slug(dirs, gh=gh)
     return slug, slug is not None
 
 
@@ -802,20 +830,23 @@ def _extract_gh_merge_pr_num(merge_seg: list[str]) -> int | None:
     return int(url.group(1)) if url else None
 
 
-def _resolve_gh_merge_pr_num(merge_seg: list[str], raw_cwd: str | None, repo_slug: str | None) -> int | None:
+def _resolve_gh_merge_pr_num(
+    merge_seg: list[str], raw_cwd: str | None, repo_slug: str | None, *, gh: MergeGitHub = github
+) -> int | None:
     """Resolves the PR a `gh pr merge` call will act on, asking `gh pr view` for branch or bare selectors."""
     explicit = _extract_gh_merge_pr_num(merge_seg)
     if explicit is not None:
         return explicit
     trusted = resolve_trusted_cwd(raw_cwd) if raw_cwd else None
-    return github.resolve_pr_number(
-        _gh_merge_target(merge_seg), repo=repo_slug, cwd=trusted, timeout=_GATE_GH_TIMEOUT_SEC
-    )
+    return gh.resolve_pr_number(_gh_merge_target(merge_seg), repo=repo_slug, cwd=trusted, timeout=_GATE_GH_TIMEOUT_SEC)
 
 
-def _telemetry_denial(pr_num: int, repo_slug: str | None) -> dict[str, Any] | None:
+def _telemetry_denial(
+    pr_num: int, repo_slug: str | None, *, verify_telemetry: TelemetryVerifier | None = None
+) -> dict[str, Any] | None:
     """Denies a merge unless the PR carries a passing telemetry report."""
-    passed, msg, _, _ = telemetry.verify_pr_telemetry(pr_num, repo=repo_slug, timeout=_GATE_GH_TIMEOUT_SEC)
+    verify = verify_telemetry or telemetry.verify_pr_telemetry
+    passed, msg, _, _ = verify(pr_num, repo=repo_slug, timeout=_GATE_GH_TIMEOUT_SEC)
     if passed:
         return None
     return {
@@ -876,6 +907,9 @@ def _handle_merge_hook(
     payload: dict[str, Any],
     merge_seg: list[str] | None = None,
     segments: list[list[str]] | None = None,
+    *,
+    gh: MergeGitHub = github,
+    verify_telemetry: TelemetryVerifier | None = None,
 ) -> dict[str, Any] | None:
     """Enforces worktree safety, issue audit completion, and PR telemetry before merging."""
     denial, repo_root = _worktree_and_audit_denial(raw_cwd, payload)
@@ -887,7 +921,7 @@ def _handle_merge_hook(
     denial = _merge_dirs_denial(dirs)
     if dirs is None or denial is not None:
         return denial
-    repo_slug, certain = _resolve_merge_repo(cmd_line, dirs, merge_seg)
+    repo_slug, certain = _resolve_merge_repo(cmd_line, dirs, merge_seg, gh=gh)
     if not certain:
         return {
             "decision": "deny",
@@ -897,7 +931,7 @@ def _handle_merge_hook(
                 "Action Required: name the repository in each merge, e.g. `gh pr merge <N> --repo <owner>/<repo>`."
             ),
         }
-    pr_num = _resolve_gh_merge_pr_num(merge_seg, raw_cwd, repo_slug)
+    pr_num = _resolve_gh_merge_pr_num(merge_seg, raw_cwd, repo_slug, gh=gh)
     if pr_num is None:
         return {
             "decision": "deny",
@@ -907,7 +941,11 @@ def _handle_merge_hook(
                 "Action Required: pass the PR number explicitly, e.g. `gh pr merge <N>`."
             ),
         }
-    return _telemetry_denial(pr_num, repo_slug)
+    return (
+        _telemetry_denial(pr_num, repo_slug, verify_telemetry=verify_telemetry)
+        if verify_telemetry is not None
+        else _telemetry_denial(pr_num, repo_slug)
+    )
 
 
 _MCP_MERGE_TOOL_RE = re.compile(r"^(?:mcp__.*|.*[_.:/-])?merge_pull_request$")
@@ -923,7 +961,11 @@ def _mcp_merge_pr(tool_input: dict[str, Any]) -> tuple[int | None, str | None]:
 
 
 def _handle_mcp_merge_hook(
-    tool_input: dict[str, Any], raw_cwd: str | None, payload: dict[str, Any]
+    tool_input: dict[str, Any],
+    raw_cwd: str | None,
+    payload: dict[str, Any],
+    *,
+    verify_telemetry: TelemetryVerifier | None = None,
 ) -> dict[str, Any] | None:
     """Applies the merge gates to a GitHub MCP `merge_pull_request` call, which has no shell command to parse."""
     denial, _ = _worktree_and_audit_denial(raw_cwd, payload)
@@ -935,7 +977,11 @@ def _handle_mcp_merge_hook(
             "decision": "deny",
             "reason": "[ANTIGRAVITY MERGE GUARD BLOCKED]\nCould not read the pull request number from the MCP merge call.",
         }
-    return _telemetry_denial(pr_num, slug)
+    return (
+        _telemetry_denial(pr_num, slug, verify_telemetry=verify_telemetry)
+        if verify_telemetry is not None
+        else _telemetry_denial(pr_num, slug)
+    )
 
 
 _CLAUDE_MARK = "_claude_harness"
@@ -990,22 +1036,32 @@ def _render_claude_pre_tool(decision: dict[str, Any], original: dict[str, Any]) 
     return {}
 
 
-def _evaluate_mcp_merge(payload: dict[str, Any]) -> dict[str, Any]:
+def _evaluate_mcp_merge(
+    payload: dict[str, Any],
+    *,
+    verify_telemetry: TelemetryVerifier | None = None,
+) -> dict[str, Any]:
     """Runs the merge gates for an MCP `merge_pull_request` payload."""
     mcp_input = payload.get("mcpInput")
     decision = _handle_mcp_merge_hook(
         mcp_input if isinstance(mcp_input, dict) else {},
         _extract_payload_cwd(payload, {}),
         payload,
+        verify_telemetry=verify_telemetry,
     )
     return decision or {"decision": "allow"}
 
 
-def _evaluate_pre_tool_payload(payload: dict[str, Any]) -> dict[str, Any]:
+def _evaluate_pre_tool_payload(
+    payload: dict[str, Any],
+    *,
+    gh: MergeGitHub = github,
+    verify_telemetry: TelemetryVerifier | None = None,
+) -> dict[str, Any]:
     """Routes PreToolUse stdin JSON payload through commit, push, and merge guards."""
     tool_call = payload.get("toolCall") or {}
     if _MCP_MERGE_TOOL_RE.match(str(tool_call.get("name", ""))):
-        return _evaluate_mcp_merge(payload)
+        return _evaluate_mcp_merge(payload, verify_telemetry=verify_telemetry)
     if tool_call.get("name") != "run_command":
         return {"decision": "allow"}
     raw_args = tool_call.get("args")
@@ -1029,7 +1085,9 @@ def _evaluate_pre_tool_payload(payload: dict[str, Any]) -> dict[str, Any]:
             return decision
     # Every merge in a chained command must pass its gates, not only the first.
     for merge_seg in _find_merge_segments(segments):
-        decision = _handle_merge_hook(cmd_line, raw_cwd, payload, merge_seg, segments)
+        decision = _handle_merge_hook(
+            cmd_line, raw_cwd, payload, merge_seg, segments, gh=gh, verify_telemetry=verify_telemetry
+        )
         if decision is not None:
             return decision
     return rewrite or {"decision": "allow"}
@@ -1045,19 +1103,30 @@ def _requests_merge(payload: dict[str, Any]) -> bool:
     return _find_merge_segment(_split_shell_segments(cmd_line)) is not None
 
 
-def _evaluate_within_deadline(payload: dict[str, Any]) -> dict[str, Any]:
+def _evaluate_within_deadline(
+    payload: dict[str, Any],
+    *,
+    gh: MergeGitHub = github,
+    verify_telemetry: TelemetryVerifier | None = None,
+) -> dict[str, Any]:
     """Evaluates the payload, denying a merge that cannot be evaluated within `_MERGE_DEADLINE_SEC`.
 
     The evaluation runs in a daemon thread, so a hung call cannot delay the denial or the exit of the hook process.
     """
+
+    def _run() -> dict[str, Any]:
+        if gh is github and verify_telemetry is None:
+            return _evaluate_pre_tool_payload(payload)
+        return _evaluate_pre_tool_payload(payload, gh=gh, verify_telemetry=verify_telemetry)
+
     if not _requests_merge(payload):
-        return _evaluate_pre_tool_payload(payload)
+        return _run()
     decisions: list[dict[str, Any]] = []
     errors: list[Exception] = []
 
     def _evaluate() -> None:
         try:
-            decisions.append(_evaluate_pre_tool_payload(payload))
+            decisions.append(_run())
         except Exception as exc:
             errors.append(exc)
 
@@ -1092,7 +1161,12 @@ def _deny_unparseable(reason: str) -> dict[str, Any]:
     }
 
 
-def handle_pre_tool_hook(harness: str | None = None) -> None:
+def handle_pre_tool_hook(
+    harness: str | None = None,
+    *,
+    gh: MergeGitHub = github,
+    verify_telemetry: TelemetryVerifier | None = None,
+) -> None:
     """PreToolUse stdin/stdout JSON hook entrypoint; denies input it cannot classify instead of allowing it.
 
     `harness` is the explicit `--harness` routing; None falls back to payload-shape sniffing.
@@ -1111,11 +1185,16 @@ def handle_pre_tool_hook(harness: str | None = None) -> None:
                 "antigravity-guard --harness claude received a payload that is not Claude-shaped (no string tool_name)."
             )
         elif payload_is_claude(payload, harness):
-            result = _render_claude_pre_tool(_evaluate_within_deadline(_normalize_claude_pre_tool(payload)), payload)
+            result = _render_claude_pre_tool(
+                _evaluate_within_deadline(
+                    _normalize_claude_pre_tool(payload), gh=gh, verify_telemetry=verify_telemetry
+                ),
+                payload,
+            )
         elif "toolCall" in payload:
             # The Claude marker is set only by our own normaliser; never trust it from raw Antigravity input.
             payload.pop(_CLAUDE_MARK, None)
-            result = _evaluate_within_deadline(payload)
+            result = _evaluate_within_deadline(payload, gh=gh, verify_telemetry=verify_telemetry)
         else:
             result = _deny_unparseable("antigravity-guard did not recognise the PreToolUse payload shape.")
     except Exception as exc:
@@ -1126,7 +1205,11 @@ def handle_pre_tool_hook(harness: str | None = None) -> None:
     sys.stdout.write(json.dumps(result))
 
 
-def handle_post_tool_hook(harness: str | None = None) -> None:
+def handle_post_tool_hook(
+    harness: str | None = None,
+    *,
+    prune_worktrees: WorktreePruner | None = None,
+) -> None:
     """Antigravity PostToolUse hook capturing skill receipts and auto-pruning merged worktrees."""
     try:
         payload = json.load(sys.stdin)
@@ -1149,7 +1232,8 @@ def handle_post_tool_hook(harness: str | None = None) -> None:
 
     if tool_call.get("name") == "run_command" and _find_merge_segment(_split_shell_segments(cmd_line)) is not None:
         try:
-            prune_res = git_worktree.prune_merged_branches_and_worktrees(raw_cwd, quiet=True)
+            prune = prune_worktrees or git_worktree.prune_merged_branches_and_worktrees
+            prune_res = prune(raw_cwd, quiet=True)
             branches = prune_res.get("pruned_branches", [])
             worktrees = prune_res.get("pruned_worktrees", [])
             if branches or worktrees:
