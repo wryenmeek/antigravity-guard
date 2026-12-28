@@ -162,11 +162,18 @@ def _merge_env(monkeypatch: pytest.MonkeyPatch, *, telemetry_ok: bool, resolved:
             return telemetry_ok, "no telemetry report", 0, 0
 
         @staticmethod
-        def get_repo_owner_and_name(cwd: str | None = None, timeout: int = 5) -> tuple[str, str]:
+        def get_repo_owner_and_name(cwd: str | None = None, timeout: int = 5, use_env: bool = True) -> tuple[str, str]:
             return "o", "r"
 
+    import atexit
+    import shutil
+    import tempfile
+
+    fake_repo = Path(tempfile.mkdtemp(prefix="ag-guard-test-repo-"))
+    (fake_repo / ".git").mkdir()
+    atexit.register(shutil.rmtree, fake_repo, True)
     monkeypatch.setattr(hooks, "_cli_mod", lambda: _Cli)
-    monkeypatch.setattr(hooks, "resolve_trusted_cwd", lambda cwd: str(cwd) if cwd else None)
+    monkeypatch.setattr(hooks, "resolve_trusted_cwd", lambda cwd: str(fake_repo) if cwd else None)
     monkeypatch.setattr(hooks, "resolve_git_context", lambda cwd: (str(cwd), False, "feat"))
     monkeypatch.setattr(hooks, "_check_merge_issue_audits", lambda root, payload: None)
     return checked

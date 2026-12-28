@@ -303,6 +303,7 @@ class TestAntigravityTelemetryCli(unittest.TestCase):
     @patch.dict(os.environ, {"GITHUB_REPOSITORY": ""})
     @patch("subprocess.run")
     @patch("os.path.isdir", return_value=True)
+    @patch("pathlib.Path.exists", new=lambda self: self.name == ".git")
     @patch.object(cli, "verify_pr_telemetry")
     @patch("sys.stdout", new_callable=io.StringIO)
     def test_handle_pre_tool_hook_payload_cwd_resolution(self, mock_stdout, mock_verify, mock_isdir, mock_run):

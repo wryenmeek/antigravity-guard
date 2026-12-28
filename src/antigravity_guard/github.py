@@ -130,12 +130,13 @@ def get_repo_owner_and_name(
     repo: str | None = None,
     cwd: str | None = None,
     timeout: int = DEFAULT_TIMEOUT_SEC,
+    use_env: bool = True,
 ) -> tuple[str | None, str | None]:
-    """Resolves owner and repo name from explicit arg, GITHUB_REPOSITORY, git remote, or gh CLI."""
+    """Resolves owner and repo name from explicit arg, GITHUB_REPOSITORY (if `use_env`), git remote, or gh CLI."""
     if repo and "/" in repo:
         owner, name = repo.split("/", 1)
         return owner, name
-    env_repo = os.getenv("GITHUB_REPOSITORY", "")
+    env_repo = os.getenv("GITHUB_REPOSITORY", "") if use_env else ""
     if "/" in env_repo:
         owner, name = env_repo.split("/", 1)
         return owner, name

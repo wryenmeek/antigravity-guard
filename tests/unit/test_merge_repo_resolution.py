@@ -2,7 +2,11 @@
 
 from __future__ import annotations
 
+import io
+import json
+import os
 import subprocess
+import time
 from pathlib import Path
 from typing import Any
 
@@ -14,8 +18,6 @@ from antigravity_guard import hooks
 @pytest.fixture
 def repos(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     """Checkouts `one` (o/one), `one-clone` (o/one), `two` (o/two), `no-remote`, and a plain directory `plain`."""
-    import os
-
     clean_env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
     for name, remote in (("one", "o/one"), ("one-clone", "o/one"), ("two", "o/two"), ("no-remote", None)):
         (tmp_path / name).mkdir()
@@ -226,3 +228,124 @@ def test_other_gh_commands_are_not_treated_as_a_merge(
 def test_an_empty_argument_does_not_split_the_command() -> None:
     assert hooks._find_merge_segment(hooks._split_shell_segments("gh '' pr merge 2")) is not None
     assert hooks._split_shell_segments("gh pr merge 2 -b '' && ls") == [["gh", "pr", "merge", "2", "-b", ""], ["ls"]]
+
+
+@pytest.fixture
+def linked_worktree(repos: Path) -> Path:
+    """A linked worktree `wt` of `one`."""
+    git = ["git", "-C", str(repos / "one"), "-c", "user.name=t", "-c", "user.email=t@example.invalid"]
+    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+    subprocess.run([*git, "commit", "-q", "--allow-empty", "-m", "x"], env=env, check=True)
+    subprocess.run([*git, "worktree", "add", "-q", str(repos / "wt"), "-b", "feat"], env=env, check=True)
+    return repos / "wt"
+
+
+@pytest.mark.parametrize(
+    ("cmd", "expected"),
+    [
+        ("eval 'gh pr merge 2 -R b/y'", [(2, "b/y")]),
+        ("eval gh pr merge 2", [(2, "o/one")]),
+        ("eval -- 'gh pr' 'merge 2'", [(2, "o/one")]),
+        ("""eval "eval 'gh pr merge 2'" """, [(2, "o/one")]),
+        ("bash -c \"eval 'gh pr merge 2'\"", [(2, "o/one")]),
+        ("eval 'gh pr merge 1; gh pr merge 2 -R b/y'", [(1, "o/one"), (2, "b/y")]),
+    ],
+)
+def test_merge_inside_eval_is_checked(
+    cmd: str, expected: list[tuple[int, str]], repos: Path, checked: list[tuple[int, str | None]]
+) -> None:
+    assert _decide(cmd, repos / "one") == {"decision": "allow"}
+    assert checked == expected
+
+
+@pytest.mark.parametrize("script", ["git push origin main", "git commit --no-verify -m x"])
+def test_other_guards_also_read_eval(script: str, repos: Path) -> None:
+    assert _decide(f"eval '{script}'", repos / "one")["decision"] == "deny"
+
+
+@pytest.mark.parametrize("cmd", ["eval " * 40 + "gh pr merge 2", "eval " * 5000 + "x" * 20_000])
+def test_shell_nesting_that_is_too_deep_is_denied_quickly(
+    cmd: str, repos: Path, checked: list[tuple[int, str | None]], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    payload = {"tool_name": "Bash", "session_id": "s", "cwd": str(repos / "one"), "tool_input": {"command": cmd}}
+    out = io.StringIO()
+    monkeypatch.setattr("sys.stdin", io.StringIO(json.dumps(payload)))
+    monkeypatch.setattr("sys.stdout", out)
+    started = time.monotonic()
+    hooks.handle_pre_tool_hook("claude")
+    assert time.monotonic() - started < 5
+    assert json.loads(out.getvalue())["hookSpecificOutput"]["permissionDecision"] == "deny"
+    assert checked == []
+
+
+@pytest.mark.parametrize("cmd", ["gh pr merge 2", "cd src && gh pr merge 2"])
+def test_github_repository_does_not_change_the_checked_repo(
+    cmd: str, repos: Path, checked: list[tuple[int, str | None]], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """`gh` ignores `GITHUB_REPOSITORY`, so the guard must ignore it as well."""
+    monkeypatch.setenv("GITHUB_REPOSITORY", "x/y")
+    assert _decide(cmd, repos / "one") == {"decision": "allow"}
+    assert checked == [(2, "o/one")]
+
+
+@pytest.mark.parametrize(
+    "cmd",
+    [
+        "cd ../wt && gh pr merge 2",
+        "cd ../wt && gh pr merge 2 -R o/one",
+        "cd .. && cd wt && gh pr merge 2 -R o/one",
+        "eval 'cd ../wt' && gh pr merge 2 -R o/one",
+        "env -C ../wt gh pr merge 2 -R o/one",
+    ],
+)
+def test_merge_after_a_change_into_a_linked_worktree_is_denied(
+    cmd: str, repos: Path, linked_worktree: Path, checked: list[tuple[int, str | None]]
+) -> None:
+    decision = _decide(cmd, repos / "one")
+    assert decision["decision"] == "deny"
+    assert "WORKTREE GUARD" in decision["reason"]
+    assert str(linked_worktree) in decision["reason"]
+    assert checked == []
+
+
+def test_merge_before_a_change_into_a_linked_worktree_is_allowed(
+    repos: Path, linked_worktree: Path, checked: list[tuple[int, str | None]]
+) -> None:
+    assert _decide(f"gh pr merge 2 && cd {linked_worktree}", repos / "one") == {"decision": "allow"}
+    assert checked == [(2, "o/one")]
+
+
+@pytest.mark.parametrize("cd", ['cd "$DIR"', "cd -", "cd ../new-dir", 'env -C "$DIR"'])
+def test_repo_flag_does_not_replace_a_known_directory(
+    cd: str, repos: Path, checked: list[tuple[int, str | None]]
+) -> None:
+    sep = " " if cd.startswith("env") else " && "
+    decision = _decide(f"{cd}{sep}gh pr merge 2 -R b/y", repos / "one")
+    assert decision["decision"] == "deny"
+    assert "literal path" in decision["reason"]
+    assert checked == []
+
+
+@pytest.mark.parametrize(
+    "prefix",
+    [
+        "env -C ../two",
+        "env -C../two",
+        "env --chdir=../two",
+        "env --chdir ../two",
+        "env -iC ../two",
+        "FOO=1 env -u X -C ../two B=2",
+        "sudo -D ../two",
+        "sudo --chdir=../two",
+        "nohup env -C ../two",
+    ],
+)
+def test_directory_option_of_a_wrapper_is_followed(
+    prefix: str, repos: Path, checked: list[tuple[int, str | None]]
+) -> None:
+    assert _decide(f"{prefix} gh pr merge 2", repos / "one")["decision"] == "deny"
+    assert _decide(f"{prefix} bash -c 'gh pr merge 2'", repos / "one")["decision"] == "deny"
+    assert checked == []
+    assert _decide(f"{prefix} gh pr merge 2 -R o/two", repos / "one") == {"decision": "allow"}
+    assert _decide(f"{prefix.replace('../two', 'src')} gh pr merge 2", repos / "one") == {"decision": "allow"}
+    assert checked == [(2, "o/two"), (2, "o/one")]

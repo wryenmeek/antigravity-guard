@@ -36,8 +36,8 @@ _RESERVED_PREFIXES = frozenset({"{", "!", "if", "elif", "while", "until", "then"
 _SHELL_NAMES = frozenset({"bash", "sh", "zsh", "dash", "ksh"})
 # Command wrappers that run their trailing command; value = flags that consume the next token.
 _WRAPPER_ARG_FLAGS: dict[str, frozenset[str]] = {
-    "sudo": frozenset({"-u", "-g", "-h", "-p", "-C", "-D", "-R", "-T", "-U"}),
-    "env": frozenset({"-u", "-C", "-S"}),
+    "sudo": frozenset({"-u", "-g", "-h", "-p", "-C", "-D", "-R", "-T", "-U", "--chdir"}),
+    "env": frozenset({"-u", "-C", "-S", "--chdir"}),
     "nice": frozenset({"-n"}),
     "command": frozenset(),
     "builtin": frozenset(),
@@ -45,6 +45,13 @@ _WRAPPER_ARG_FLAGS: dict[str, frozenset[str]] = {
     "time": frozenset(),
     "exec": frozenset({"-a"}),
 }
+# Wrapper options that change the directory of the wrapped command.
+_WRAPPER_CHDIR_FLAGS: dict[str, frozenset[str]] = {
+    "sudo": frozenset({"-D", "--chdir"}),
+    "env": frozenset({"-C", "--chdir"}),
+}
+# First token of the segment that `_split_shell_segments` adds before a command with such an option.
+_CHDIR_MARK = "<chdir>"
 _MAX_UNWRAP_DEPTH = 4
 _GH_ARG_FLAGS = frozenset({"-R", "--repo", "--hostname"})
 _GH_GLOBAL_BOOL_FLAGS = frozenset({"-h", "--help", "--version"})
@@ -92,25 +99,44 @@ def _lex_segments(cmd_line: str) -> list[list[str]]:
     return segments
 
 
-def _strip_command_prefix(tokens: list[str]) -> list[str]:
-    """Drops leading reserved words (`{`, `then`), `VAR=value` assignments and wrapper commands (`sudo`, `env`, ...) from a segment."""
+def _split_command_prefix(tokens: list[str]) -> tuple[list[str], list[str]]:
+    """Splits a segment into `(directories, command)`.
+
+    Leading reserved words (`{`, `then`), `VAR=value` assignments and wrapper commands (`sudo`, `env`, ...) are dropped.
+    `directories` holds the values of wrapper options that change the directory, such as `env -C <dir>`.
+    """
+    dirs: list[str] = []
     idx = 0
     while idx < len(tokens):
         tok = tokens[idx].strip("`")
         if tok in _RESERVED_PREFIXES or _ENV_ASSIGN_RE.match(tok):
             idx += 1
             continue
-        arg_flags = _WRAPPER_ARG_FLAGS.get(Path(tok).name)
+        wrapper = Path(tok).name
+        arg_flags = _WRAPPER_ARG_FLAGS.get(wrapper)
         if arg_flags is None:
             break
         idx += 1
         while idx < len(tokens) and tokens[idx].startswith("-"):
-            idx += 2 if tokens[idx] in arg_flags else 1
-    return [t.strip("`") for t in tokens[idx:]]
+            name, attached, value = _split_flag(tokens[idx], arg_flags)
+            idx += 1
+            if name in arg_flags and not attached:
+                value = tokens[idx] if idx < len(tokens) else ""
+                idx += 1
+            if name in _WRAPPER_CHDIR_FLAGS.get(wrapper, ()):
+                dirs.append(value)
+    return dirs, [t.strip("`") for t in tokens[idx:]]
 
 
-def _shell_c_script(tokens: list[str]) -> str | None:
-    """Returns the script string of `bash -c '<script>'` style invocations, if `tokens` is one."""
+def _strip_command_prefix(tokens: list[str]) -> list[str]:
+    """Drops leading reserved words, `VAR=value` assignments and wrapper commands from a segment."""
+    return _split_command_prefix(tokens)[1]
+
+
+def _nested_script(tokens: list[str]) -> str | None:
+    """Returns the script that `eval <words>` or a `bash -c '<script>'` style invocation runs, if `tokens` is one."""
+    if tokens and tokens[0] == "eval":
+        return " ".join(tokens[2:] if tokens[1:2] == ["--"] else tokens[1:])
     if not tokens or Path(tokens[0]).name not in _SHELL_NAMES:
         return None
     for idx in range(1, len(tokens) - 1):
@@ -123,14 +149,20 @@ def _shell_c_script(tokens: list[str]) -> str | None:
 def _split_shell_segments(cmd_line: str, _depth: int = 0) -> list[list[str]]:
     """Splits a command string into effective command segments.
 
-    Env-assignment prefixes and wrappers are stripped, `sh -c '...'` scripts are expanded in place, and the command
-    names of a `gh` call are moved before its flags, so the git/gh gates see the command that would actually run.
+    Env-assignment prefixes and wrappers are stripped, `eval` and `sh -c '...'` scripts are expanded in place, and the
+    command names of a `gh` call are moved before its flags, so the git/gh gates see the command that would actually
+    run. A `[_CHDIR_MARK, <dir>]` segment comes before a command whose wrapper changes the directory.
+
+    Raises ValueError when scripts are nested too deeply to read, so the PreToolUse hook denies the command.
     """
     out: list[list[str]] = []
     for raw in _lex_segments(cmd_line):
-        seg = _strip_command_prefix(raw)
-        script = _shell_c_script(seg)
-        if script is not None and _depth < _MAX_UNWRAP_DEPTH:
+        dirs, seg = _split_command_prefix(raw)
+        out.extend([_CHDIR_MARK, target] for target in dirs)
+        script = _nested_script(seg)
+        if script is not None:
+            if _depth >= _MAX_UNWRAP_DEPTH:
+                raise ValueError(f"shell scripts are nested more than {_MAX_UNWRAP_DEPTH} levels deep")
             out.extend(_split_shell_segments(script, _depth + 1))
         elif seg:
             gh = _gh_subcommand(seg)
@@ -667,7 +699,7 @@ def _merge_url_slug(target: str | None) -> str | None:
 
 
 def _merge_dirs(segments: list[list[str]], merge_seg: list[str], base: str) -> list[str] | None:
-    """Returns every directory that `merge_seg` can run in after the earlier `cd`/`pushd` segments.
+    """Returns every directory that `merge_seg` can run in after the earlier `cd`, `pushd` and `env -C` segments.
 
     A `cd` can fail or run in a subshell, so the directories before it stay candidates. None means that a target
     cannot be resolved without running the command, or that there are too many candidates.
@@ -676,7 +708,7 @@ def _merge_dirs(segments: list[list[str]], merge_seg: list[str], base: str) -> l
     for seg in segments:
         if seg is merge_seg:
             break
-        if Path(seg[0]).name not in {"cd", "pushd"}:
+        if Path(seg[0]).name not in {"cd", "pushd", _CHDIR_MARK}:
             continue
         args = [t for t in seg[1:] if t != "--"] or ["~"]
         joined = [_join_static_dir(cur, args[0]) for cur in dirs]
@@ -696,7 +728,7 @@ def _merge_dir_slug(dirs: list[str]) -> str | None:
         trusted = resolve_trusted_cwd(candidate)
         if trusted is None or not any((d / ".git").exists() for d in (Path(trusted), *Path(trusted).parents)):
             continue  # `gh pr merge` cannot find a repository there, so it fails without merging
-        owner, name = _cli_mod().get_repo_owner_and_name(cwd=trusted, timeout=5)
+        owner, name = _cli_mod().get_repo_owner_and_name(cwd=trusted, timeout=5, use_env=False)
         if not (owner and name):
             return None
         slugs.add(f"{owner}/{name}")
@@ -705,21 +737,7 @@ def _merge_dir_slug(dirs: list[str]) -> str | None:
     return slugs.pop() if len(slugs) == 1 else None
 
 
-def _discover_repo_slug_for_merge(raw_cwd: str | None, repo_root: str | None) -> str | None:
-    """Resolves `owner/repo` from the payload CWD or the resolved repo_root."""
-    cli = _cli_mod()
-    for candidate in (raw_cwd, repo_root):
-        trusted = resolve_trusted_cwd(candidate)
-        if trusted:
-            owner, name = cli.get_repo_owner_and_name(cwd=trusted, timeout=5)
-            if owner and name:
-                return f"{owner}/{name}"
-    return None
-
-
-def _resolve_merge_repo(
-    cmd_line: str, segments: list[list[str]], merge_seg: list[str], raw_cwd: str | None, repo_root: str | None
-) -> tuple[str | None, bool]:
+def _resolve_merge_repo(cmd_line: str, dirs: list[str], merge_seg: list[str]) -> tuple[str | None, bool]:
     """Returns `(repo, certain)` for the repository that this one `gh pr merge` acts on, in the order `gh` uses."""
     flag, certain = _gh_merge_repo_flag(merge_seg)
     if not certain:
@@ -736,12 +754,7 @@ def _resolve_merge_repo(
         return None, False
     if os.getenv("GH_REPO"):
         return os.environ["GH_REPO"], True
-    base = raw_cwd or repo_root or ""
-    dirs = _merge_dirs(segments, merge_seg, base)
-    if dirs == [base]:
-        slug = _discover_repo_slug_for_merge(raw_cwd, repo_root)
-    else:
-        slug = _merge_dir_slug(dirs) if dirs else None
+    slug = _merge_dir_slug(dirs)
     return slug, slug is not None
 
 
@@ -819,23 +832,46 @@ def _telemetry_denial(pr_num: int, repo_slug: str | None) -> dict[str, Any] | No
     }
 
 
+def _worktree_denial(worktree: str | None, repo_root: str | None) -> dict[str, Any]:
+    return {
+        "decision": "deny",
+        "reason": (
+            f"[ANTIGRAVITY WORKTREE GUARD BLOCKED]\n"
+            f"Active working directory is inside a git worktree: {worktree}\n"
+            f"Executing merges from inside a mounted worktree causes git deletion locks and checkout conflicts.\n\n"
+            f"Action Required: Switch working directory to primary repository root ({repo_root}) "
+            f"and detach/remove the worktree before executing merge."
+        ),
+    }
+
+
 def _worktree_and_audit_denial(
     raw_cwd: str | None, payload: dict[str, Any]
 ) -> tuple[dict[str, Any] | None, str | None]:
     """Applies the worktree and issue-audit merge gates; returns `(denial, repo_root)`."""
     repo_root, is_worktree, _ = resolve_git_context(raw_cwd)
     if is_worktree:
+        return _worktree_denial(raw_cwd, repo_root), repo_root
+    return _check_merge_issue_audits(repo_root, payload), repo_root
+
+
+def _merge_dirs_denial(dirs: list[str] | None) -> dict[str, Any] | None:
+    """Denies a `gh pr merge` that can run in a linked worktree, or in a directory that is not known."""
+    if dirs is None:
         return {
             "decision": "deny",
             "reason": (
-                f"[ANTIGRAVITY WORKTREE GUARD BLOCKED]\n"
-                f"Active working directory is inside a git worktree: {raw_cwd}\n"
-                f"Executing merges from inside a mounted worktree causes git deletion locks and checkout conflicts.\n\n"
-                f"Action Required: Switch working directory to primary repository root ({repo_root}) "
-                f"and detach/remove the worktree before executing merge."
+                "[ANTIGRAVITY MERGE GUARD BLOCKED]\n"
+                "Could not determine the directory in which `gh pr merge` runs, so the merge cannot be checked.\n\n"
+                "Action Required: run the merge as a separate command from the primary repository root, or change the "
+                "directory with a literal path that exists. Name the repository with `--repo <owner>/<repo>`."
             ),
-        }, repo_root
-    return _check_merge_issue_audits(repo_root, payload), repo_root
+        }
+    for candidate in dirs[1:]:  # the first one is the payload directory, which is already checked
+        repo_root, is_worktree, _ = resolve_git_context(candidate)
+        if is_worktree:
+            return _worktree_denial(candidate, repo_root)
+    return None
 
 
 def _handle_merge_hook(
@@ -851,7 +887,11 @@ def _handle_merge_hook(
         return denial
     if merge_seg is None or _gh_subcommand(merge_seg) is None:
         return None
-    repo_slug, certain = _resolve_merge_repo(cmd_line, segments or [merge_seg], merge_seg, raw_cwd, repo_root)
+    dirs = _merge_dirs(segments or [merge_seg], merge_seg, raw_cwd or repo_root or "")
+    denial = _merge_dirs_denial(dirs)
+    if dirs is None or denial is not None:
+        return denial
+    repo_slug, certain = _resolve_merge_repo(cmd_line, dirs, merge_seg)
     if not certain:
         return {
             "decision": "deny",
