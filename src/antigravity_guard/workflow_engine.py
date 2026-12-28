@@ -88,6 +88,30 @@ class WorkflowProtocolError(ValueError):
     """Raised when a workflow message or persisted state violates its contract."""
 
 
+class WorkflowCapabilityError(WorkflowProtocolError):
+    """Raised when a harness adapter lacks a capability required by a workflow."""
+
+
+def check_adapter_capabilities(
+    required_capabilities: tuple[str, ...] | list[str],
+    available_capabilities: tuple[str, ...] | list[str] | set[str] | frozenset[str],
+    *,
+    harness: str | None = None,
+    workflow_id: str | None = None,
+) -> None:
+    """Fail closed when an adapter is missing any required capability."""
+    required = set(required_capabilities)
+    available = set(available_capabilities)
+    missing = sorted(required - available)
+    if missing:
+        target = f" for workflow '{workflow_id}'" if workflow_id else ""
+        host = f" in harness '{harness}'" if harness else ""
+        raise WorkflowCapabilityError(
+            f"Missing required capabilities{target}{host}: {', '.join(missing)}. "
+            "Execution stopped; do not fall back to a weaker check."
+        )
+
+
 def _strict_mapping(value: Any, fields: frozenset[str], name: str) -> Mapping[str, Any]:
     if not isinstance(value, Mapping):
         raise WorkflowProtocolError(f"{name} must be an object")
@@ -663,3 +687,350 @@ def _read_state(path: Path) -> WorkflowState:
         raise WorkflowProtocolError("workflow run state was not found") from exc
     except (OSError, UnicodeError, json.JSONDecodeError) as exc:
         raise WorkflowProtocolError(f"workflow state contains invalid JSON or cannot be read: {exc}") from exc
+
+
+# ---------------------------------------------------------------------------
+# Canonical contracts for remaining three Bundled Workflows
+# ---------------------------------------------------------------------------
+
+_ALLOWED_MODELS = frozenset({"flash_lite", "flash", "inherit", "pro"})
+
+ISSUE_READINESS_WORKFLOW_ID = "issue-readiness-audit"
+ISSUE_READINESS_WORKFLOW_VERSION = "1"
+ISSUE_READINESS_PHASES = ("discover", "audit", "render")
+_ISSUE_READINESS_ARGUMENTS = frozenset(
+    {"repo_path", "repo_slug", "label", "issues", "limit", "fast_fail_lint", "model", "dry_run"}
+)
+ISSUE_READINESS_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "required": [
+        "number",
+        "title",
+        "readiness",
+        "lint_passed",
+        "already_landed",
+        "gaps",
+        "recommended_labels",
+    ],
+    "properties": {
+        "number": {"type": "integer"},
+        "title": {"type": "string"},
+        "readiness": {
+            "type": "string",
+            "enum": ["ready-for-agent", "needs-fixes", "ready-for-human", "close-already-landed"],
+        },
+        "lint_passed": {"type": "boolean"},
+        "already_landed": {"type": "boolean"},
+        "gaps": {"type": "array", "items": {"type": "string"}},
+        "recommended_labels": {"type": "array", "items": {"type": "string"}},
+    },
+}
+
+PRE_COMMIT_REVIEW_WORKFLOW_ID = "pre-commit-review"
+PRE_COMMIT_REVIEW_WORKFLOW_VERSION = "1"
+PRE_COMMIT_REVIEW_PHASES = ("precheck", "review", "reverify")
+_PRE_COMMIT_REVIEW_ARGUMENTS = frozenset(
+    {
+        "repo_path",
+        "pre_checks",
+        "extra_skills",
+        "light_skills",
+        "heavy_skills",
+        "heavy_model",
+        "light_model",
+        "fix_and_reverify",
+        "issue",
+        "dry_run",
+    }
+)
+PRE_COMMIT_REVIEW_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "required": ["skill", "enforcement", "verdict", "findings"],
+    "properties": {
+        "skill": {"type": "string"},
+        "enforcement": {"type": "string", "enum": ["gate", "advisory"]},
+        "verdict": {"type": "string", "enum": ["pass", "changes_requested", "error"]},
+        "findings": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "required": ["severity", "file", "issue", "suggested_fix"],
+                "properties": {
+                    "severity": {"type": "string", "enum": ["high", "medium", "low"]},
+                    "file": {"type": "string"},
+                    "line": {"type": ["integer", "null"]},
+                    "issue": {"type": "string"},
+                    "suggested_fix": {"type": "string"},
+                },
+            },
+        },
+    },
+}
+
+ISSUE_IMPLEMENT_WORKFLOW_ID = "issue-implement"
+ISSUE_IMPLEMENT_WORKFLOW_VERSION = "1"
+ISSUE_IMPLEMENT_PHASES = ("select", "implement", "review", "audit", "commit", "push", "pr")
+_ISSUE_IMPLEMENT_ARGUMENTS = frozenset(
+    {
+        "repo_path",
+        "repo_slug",
+        "issue",
+        "label",
+        "base_branch",
+        "branch_prefix",
+        "pre_checks",
+        "extra_skills",
+        "light_skills",
+        "heavy_skills",
+        "heavy_model",
+        "light_model",
+        "max_fix_rounds",
+        "fail_on_lint",
+        "write_audit_ledger",
+        "draft",
+        "post_telemetry",
+        "cleanup_worktree",
+        "dry_run",
+    }
+)
+ISSUE_IMPLEMENT_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "required": ["summary_bullets", "files_changed", "tests_run"],
+    "properties": {
+        "summary_bullets": {"type": "array", "items": {"type": "string"}},
+        "files_changed": {"type": "array", "items": {"type": "string"}},
+        "tests_run": {"type": "array", "items": {"type": "string"}},
+        "notes": {"type": "string"},
+    },
+}
+
+
+def _optional_string(value: Any, name: str) -> str | None:
+    if value is None:
+        return None
+    return _string(value, name)
+
+
+def _model(value: Any, default: str, name: str) -> str:
+    chosen = _string(default if value is None else value, name)
+    if chosen not in _ALLOWED_MODELS:
+        raise WorkflowProtocolError(f"unsupported {name}: {chosen}")
+    return chosen
+
+
+def normalize_issue_readiness_arguments(value: Any) -> dict[str, Any]:
+    raw = _json_object(value, "issue-readiness-audit arguments")
+    unexpected = raw.keys() - _ISSUE_READINESS_ARGUMENTS
+    if unexpected:
+        raise WorkflowProtocolError(f"unsupported issue-readiness-audit arguments: {sorted(unexpected)}")
+    issues_raw = raw.get("issues", [])
+    if not isinstance(issues_raw, (list, tuple)):
+        raise WorkflowProtocolError("issues must be an array")
+    issues = [_bounded_integer(item, "issues", 2**31 - 1) for item in issues_raw]
+    return {
+        "repo_path": _optional_string(raw.get("repo_path"), "repo_path"),
+        "repo_slug": _optional_string(raw.get("repo_slug"), "repo_slug"),
+        "label": _optional_string(raw.get("label"), "label"),
+        "issues": issues,
+        "limit": _bounded_integer(raw.get("limit", 15), "limit", 50),
+        "fast_fail_lint": _boolean(raw.get("fast_fail_lint", False), "fast_fail_lint"),
+        "model": _model(raw.get("model"), "flash", "model"),
+        "dry_run": _boolean(raw.get("dry_run", False), "dry_run"),
+    }
+
+
+def normalize_pre_commit_review_arguments(value: Any) -> dict[str, Any]:
+    raw = _json_object(value, "pre-commit-review arguments")
+    unexpected = raw.keys() - _PRE_COMMIT_REVIEW_ARGUMENTS
+    if unexpected:
+        raise WorkflowProtocolError(f"unsupported pre-commit-review arguments: {sorted(unexpected)}")
+    issue_val = raw.get("issue")
+    return {
+        "repo_path": _optional_string(raw.get("repo_path"), "repo_path"),
+        "pre_checks": list(_string_tuple(raw.get("pre_checks", []), "pre_checks")),
+        "extra_skills": list(_string_tuple(raw.get("extra_skills", []), "extra_skills")),
+        "light_skills": list(_string_tuple(raw.get("light_skills", []), "light_skills")),
+        "heavy_skills": list(_string_tuple(raw.get("heavy_skills", []), "heavy_skills")),
+        "heavy_model": _model(raw.get("heavy_model"), "inherit", "heavy_model"),
+        "light_model": _model(raw.get("light_model"), "flash", "light_model"),
+        "fix_and_reverify": _boolean(raw.get("fix_and_reverify", False), "fix_and_reverify"),
+        "issue": None if issue_val is None else _bounded_integer(issue_val, "issue", 2**31 - 1),
+        "dry_run": _boolean(raw.get("dry_run", False), "dry_run"),
+    }
+
+
+def normalize_issue_implement_arguments(value: Any) -> dict[str, Any]:
+    raw = _json_object(value, "issue-implement arguments")
+    unexpected = raw.keys() - _ISSUE_IMPLEMENT_ARGUMENTS
+    if unexpected:
+        raise WorkflowProtocolError(f"unsupported issue-implement arguments: {sorted(unexpected)}")
+    issue_val = raw.get("issue")
+    max_fix_rounds = _integer(raw.get("max_fix_rounds", 2), "max_fix_rounds")
+    if max_fix_rounds > 4:
+        raise WorkflowProtocolError("max_fix_rounds must be between 0 and 4")
+    return {
+        "repo_path": _optional_string(raw.get("repo_path"), "repo_path"),
+        "repo_slug": _optional_string(raw.get("repo_slug"), "repo_slug"),
+        "issue": None if issue_val is None else _bounded_integer(issue_val, "issue", 2**31 - 1),
+        "label": _string(raw.get("label", "ready-for-agent"), "label"),
+        "base_branch": _optional_string(raw.get("base_branch"), "base_branch"),
+        "branch_prefix": _optional_string(raw.get("branch_prefix"), "branch_prefix"),
+        "pre_checks": list(_string_tuple(raw.get("pre_checks", []), "pre_checks")),
+        "extra_skills": list(_string_tuple(raw.get("extra_skills", []), "extra_skills")),
+        "light_skills": list(_string_tuple(raw.get("light_skills", []), "light_skills")),
+        "heavy_skills": list(_string_tuple(raw.get("heavy_skills", []), "heavy_skills")),
+        "heavy_model": _model(raw.get("heavy_model"), "inherit", "heavy_model"),
+        "light_model": _model(raw.get("light_model"), "flash", "light_model"),
+        "max_fix_rounds": max_fix_rounds,
+        "fail_on_lint": _boolean(raw.get("fail_on_lint", False), "fail_on_lint"),
+        "write_audit_ledger": _boolean(raw.get("write_audit_ledger", True), "write_audit_ledger"),
+        "draft": _boolean(raw.get("draft", False), "draft"),
+        "post_telemetry": _boolean(raw.get("post_telemetry", True), "post_telemetry"),
+        "cleanup_worktree": _boolean(raw.get("cleanup_worktree", True), "cleanup_worktree"),
+        "dry_run": _boolean(raw.get("dry_run", False), "dry_run"),
+    }
+
+
+def validate_issue_readiness_result(value: Any) -> dict[str, Any]:
+    result = _json_object(value, "issue-readiness-audit result")
+    missing = set(ISSUE_READINESS_SCHEMA["required"]) - result.keys()
+    if missing:
+        raise WorkflowProtocolError(f"issue-readiness-audit result is missing fields: {sorted(missing)}")
+    _bounded_integer(result["number"], "number", 2**31 - 1)
+    _string(result["title"], "title")
+    readiness = _string(result["readiness"], "readiness")
+    if readiness not in {"ready-for-agent", "needs-fixes", "ready-for-human", "close-already-landed"}:
+        raise WorkflowProtocolError(f"invalid issue-readiness-audit readiness: {readiness}")
+    _boolean(result["lint_passed"], "lint_passed")
+    _boolean(result["already_landed"], "already_landed")
+    result["gaps"] = list(_string_tuple(result["gaps"], "gaps"))
+    result["recommended_labels"] = list(_string_tuple(result["recommended_labels"], "recommended_labels"))
+    return result
+
+
+def validate_pre_commit_review_result(value: Any) -> dict[str, Any]:
+    result = _json_object(value, "pre-commit-review result")
+    missing = set(PRE_COMMIT_REVIEW_SCHEMA["required"]) - result.keys()
+    if missing:
+        raise WorkflowProtocolError(f"pre-commit-review result is missing fields: {sorted(missing)}")
+    _string(result["skill"], "skill")
+    enforcement = _string(result["enforcement"], "enforcement")
+    if enforcement not in {"gate", "advisory"}:
+        raise WorkflowProtocolError(f"invalid pre-commit-review enforcement: {enforcement}")
+    verdict = _string(result["verdict"], "verdict")
+    if verdict not in {"pass", "changes_requested", "error"}:
+        raise WorkflowProtocolError(f"invalid pre-commit-review verdict: {verdict}")
+    findings = _array(result["findings"], "findings")
+    for finding in findings:
+        if not isinstance(finding, dict):
+            raise WorkflowProtocolError("pre-commit-review findings must be objects")
+        f_missing = {"severity", "file", "issue", "suggested_fix"} - finding.keys()
+        if f_missing:
+            raise WorkflowProtocolError(f"pre-commit-review finding is missing fields: {sorted(f_missing)}")
+        severity = _string(finding["severity"], "finding.severity")
+        if severity not in {"high", "medium", "low"}:
+            raise WorkflowProtocolError(f"invalid pre-commit-review finding severity: {severity}")
+        _string(finding["file"], "finding.file")
+        line = finding.get("line")
+        if line is not None:
+            _integer(line, "finding.line")
+        _string(finding["issue"], "finding.issue")
+        _string(finding["suggested_fix"], "finding.suggested_fix")
+    return result
+
+
+def validate_issue_implement_result(value: Any) -> dict[str, Any]:
+    result = _json_object(value, "issue-implement result")
+    missing = set(ISSUE_IMPLEMENT_SCHEMA["required"]) - result.keys()
+    if missing:
+        raise WorkflowProtocolError(f"issue-implement result is missing fields: {sorted(missing)}")
+    result["summary_bullets"] = list(_string_tuple(result["summary_bullets"], "summary_bullets"))
+    result["files_changed"] = list(_string_tuple(result["files_changed"], "files_changed"))
+    result["tests_run"] = list(_string_tuple(result["tests_run"], "tests_run"))
+    if "notes" in result and result["notes"] is not None:
+        _string(result["notes"], "notes")
+    return result
+
+
+def resolve_required_capabilities(workflow_id: str, arguments: Any = None) -> tuple[str, ...]:
+    """Return required adapter capabilities, accounting for conditional arguments."""
+    spec = get_workflow_spec(workflow_id)
+    caps = list(spec.required_capabilities)
+    if workflow_id == PRE_COMMIT_REVIEW_WORKFLOW_ID and arguments is not None:
+        canonical = spec.normalize_arguments(arguments)
+        if canonical.get("fix_and_reverify"):
+            for extra in ("agent.edit", "host.git_mutation"):
+                if extra not in caps:
+                    caps.append(extra)
+    return tuple(caps)
+
+
+@dataclass(frozen=True)
+class WorkflowSpec:
+    workflow_id: str
+    workflow_version: str
+    phases: tuple[str, ...]
+    required_capabilities: tuple[str, ...]
+    harness_targets: tuple[str, ...]
+    result_schema: dict[str, Any]
+    normalize_arguments: Callable[[Any], dict[str, Any]]
+    host_scoped_reason: str | None = None
+
+
+WORKFLOW_SPECS: dict[str, WorkflowSpec] = {
+    PR_TRIAGE_WORKFLOW_ID: WorkflowSpec(
+        workflow_id=PR_TRIAGE_WORKFLOW_ID,
+        workflow_version=PR_TRIAGE_WORKFLOW_VERSION,
+        phases=PR_TRIAGE_PHASES,
+        required_capabilities=("agent.research",),
+        harness_targets=("antigravity", "claude"),
+        result_schema=PR_TRIAGE_SCHEMA,
+        normalize_arguments=normalize_pr_triage_arguments,
+    ),
+    ISSUE_READINESS_WORKFLOW_ID: WorkflowSpec(
+        workflow_id=ISSUE_READINESS_WORKFLOW_ID,
+        workflow_version=ISSUE_READINESS_WORKFLOW_VERSION,
+        phases=ISSUE_READINESS_PHASES,
+        required_capabilities=("agent.research",),
+        harness_targets=("antigravity", "claude"),
+        result_schema=ISSUE_READINESS_SCHEMA,
+        normalize_arguments=normalize_issue_readiness_arguments,
+    ),
+    PRE_COMMIT_REVIEW_WORKFLOW_ID: WorkflowSpec(
+        workflow_id=PRE_COMMIT_REVIEW_WORKFLOW_ID,
+        workflow_version=PRE_COMMIT_REVIEW_WORKFLOW_VERSION,
+        phases=PRE_COMMIT_REVIEW_PHASES,
+        required_capabilities=("agent.review",),
+        harness_targets=("antigravity", "claude"),
+        result_schema=PRE_COMMIT_REVIEW_SCHEMA,
+        normalize_arguments=normalize_pre_commit_review_arguments,
+    ),
+    ISSUE_IMPLEMENT_WORKFLOW_ID: WorkflowSpec(
+        workflow_id=ISSUE_IMPLEMENT_WORKFLOW_ID,
+        workflow_version=ISSUE_IMPLEMENT_WORKFLOW_VERSION,
+        phases=ISSUE_IMPLEMENT_PHASES,
+        required_capabilities=("agent.edit", "agent.review", "host.git_mutation"),
+        harness_targets=("antigravity", "claude"),
+        result_schema=ISSUE_IMPLEMENT_SCHEMA,
+        normalize_arguments=normalize_issue_implement_arguments,
+    ),
+}
+
+
+def get_workflow_spec(workflow_id: str) -> WorkflowSpec:
+    spec = WORKFLOW_SPECS.get(workflow_id)
+    if spec is None:
+        raise WorkflowProtocolError(f"unknown workflow_id: {workflow_id}")
+    return spec
+
+
+def build_workflow_state(repository_id: str, workflow_id: str, arguments: Any) -> WorkflowState:
+    spec = get_workflow_spec(workflow_id)
+    canonical_args = spec.normalize_arguments(arguments)
+    return WorkflowEngine.create_state(
+        repository_id=repository_id,
+        workflow_id=spec.workflow_id,
+        workflow_version=spec.workflow_version,
+        arguments=canonical_args,
+        phases=spec.phases,
+    )
