@@ -17,6 +17,7 @@ from antigravity_guard.github import (
     fetch_issue_via_gh,
     get_repo_owner_and_name,
 )
+from antigravity_guard.skill_discovery import discover_skills
 from antigravity_guard.skill_receipts import (
     _pattern_matches,
     _read_required_skills_config,
@@ -68,8 +69,6 @@ _AC_SEC_RE = re.compile(
 )
 _AC_CHECKLIST_RE = re.compile(r"(?m)^\s*-\s+\[\s*\]")
 _SKILL_TOKEN_RE = re.compile(r"`([a-zA-Z0-9][a-zA-Z0-9_-]{1,63})`")
-# Words that describe a rule in `### Skill Review Criteria`; they are skills only when a rule configures them.
-_GOVERNANCE_TERMS = frozenset({"gate", "advisory", "strict", "required", "optional"})
 _ZERO_CALLERS_RE = re.compile(r"(?<![\w.])(?:0|zero|no)[`*]*\s+(?:\w+\s+){0,2}callers?\b", re.IGNORECASE)
 _IMPORT_GRAPH_TOOL_RE = re.compile(r"\b(?:file[-_]deps|find[-_]refs|impact)\b", re.IGNORECASE)
 _SEARCH_CODE_RE = re.compile(r"\bsearch[-_]code\b", re.IGNORECASE)
@@ -178,26 +177,32 @@ def _extract_markdown_blocked_by(body: str) -> set[int]:
     return {int(n) for n in _ISSUE_REF_RE.findall(match.group(0))}
 
 
-def _configured_skills(repo_root: Path) -> frozenset[str]:
-    """Normalized names of every skill that `.github/required-skills.json` configures."""
+def _known_skills(repo_root: Path) -> frozenset[str]:
+    """Normalized names of skills in `.github/required-skills.json` and `discover_skills(repo_root)`."""
     rules, _ = _read_required_skills_config(repo_root) or ([], [])
     names = (rule.get("required_skills") for rule in rules)
-    return frozenset(_normalize_skill(str(s)) for skills in names if isinstance(skills, list) for s in skills)
+    known = {_normalize_skill(str(s)) for skills in names if isinstance(skills, list) for s in skills}
+    catalog = discover_skills(repo_root)
+    for entry in catalog.get("skills", []):
+        for key in ("id", "name"):
+            val = entry.get(key)
+            if val:
+                known.add(_normalize_skill(str(val)))
+    return frozenset(known)
 
 
-def _extract_skill_review_criteria(body: str, configured: frozenset[str] = frozenset()) -> list[str]:
+def _extract_skill_review_criteria(body: str, known_skills: frozenset[str] = frozenset()) -> list[str]:
     """Extracts skill names listed under `### Skill Review Criteria`.
 
-    Skips governance words such as `gate` unless they are in `configured`. Any other token still counts as a skill, so
-    a skill that is not installed on this machine keeps its acceptance criterion.
+    Keeps only tokens whose normalized name is in `known_skills` (the allowlist built from
+    `discover_skills(repo_root)` and `.github/required-skills.json`).
     """
     match = _SKILL_CRITERIA_SEC_RE.search(body)
     if not match:
         return []
     skills: list[str] = []
-    ignored = _GOVERNANCE_TERMS - configured
     for tok in _SKILL_TOKEN_RE.findall(match.group(1)):
-        if tok not in skills and _normalize_skill(tok) not in ignored:
+        if tok not in skills and _normalize_skill(tok) in known_skills:
             skills.append(tok)
     return skills
 
@@ -427,7 +432,7 @@ def lint_issue_body(
     if missing_skills:
         errors.append(f"Missing acceptance criteria for matching required skill(s): {', '.join(missing_skills)}.")
 
-    listed_skills = _extract_skill_review_criteria(body, _configured_skills(repo_root))
+    listed_skills = _extract_skill_review_criteria(body, _known_skills(repo_root))
     errors.extend(_check_skill_ac_parity(body, listed_skills))
     if not _DOC_CRITERION_RE.search(body):
         errors.append(

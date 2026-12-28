@@ -565,16 +565,18 @@ def test_governance_words_in_skill_criteria_are_not_skills(tmp_path: Path, word:
 
 
 def test_unknown_or_configured_skill_tokens_still_need_a_criterion(tmp_path: Path) -> None:
-    """Only governance words are dropped, and not when a rule configures a skill with that name (#116)."""
+    """Only tokens in the allowlist (discovered skills or `.github/required-skills.json`) are checked (#116)."""
     _write_required_skills(tmp_path)
     body = "### Skill Review Criteria\n- `not-installed-here`, `gate`\n" + _FOOTER
-    _, msg = issue_lint.lint_issue_body(body, tmp_path)
-    assert "missing from `## Acceptance Criteria`: not-installed-here." in msg
+    ok, msg = issue_lint.lint_issue_body(body, tmp_path)
+    assert ok, msg
+    assert "not-installed-here" not in msg
 
     rule = {"pattern": "src/**", "required_skills": ["gate"], "enforcement": "gate"}
     (tmp_path / ".github" / "required-skills.json").write_text(json.dumps({"rules": [rule]}), encoding="utf-8")
-    _, msg_configured = issue_lint.lint_issue_body(body, tmp_path)
-    assert "missing from `## Acceptance Criteria`: not-installed-here, gate." in msg_configured
+    ok_configured, msg_configured = issue_lint.lint_issue_body(body, tmp_path)
+    assert not ok_configured
+    assert "missing from `## Acceptance Criteria`: gate." in msg_configured
 
 
 def _write_import_style(repo: Path, style: str) -> None:
