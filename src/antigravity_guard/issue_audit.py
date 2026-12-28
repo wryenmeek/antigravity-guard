@@ -21,6 +21,9 @@ from antigravity_guard.skill_receipts import (
     payload_is_claude,
 )
 
+# `commit` gates one commit; `strict` gates a pull request, a merge, or the end of a session.
+AuditMode = Literal["commit", "strict"]
+
 _CLAUDE_AGENT_ID_RE = re.compile(r"^[0-9a-f]{17}$")
 _CLOSE_ISSUE_RE = re.compile(r"(?i)\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?)\s+#(\d+)\b")
 _BOOTSTRAP_PREFIXES = ("tests/", ".infigraph/", "docs/", "references/")
@@ -313,7 +316,7 @@ def _read_ledger_phase(ledger: Path) -> str:
 
 
 def _select_target_ledgers(
-    repo_root: Path, issue_num: int | None, closed_ids: list[int], *, mode: str = "commit"
+    repo_root: Path, issue_num: int | None, closed_ids: list[int], *, mode: AuditMode
 ) -> list[Path]:
     """Picks ledgers to verify. Closing keywords add targets; in strict mode they never narrow the full scan."""
     reviews_dir = repo_root / ".infigraph" / "reviews"
@@ -357,7 +360,6 @@ def verify_issue_audits(
     closing_text: str = "",
     transcript_path: str | Path | None = None,
     verify_transcripts: bool = True,
-    extra_staged_paths: list[str] | None = None,
 ) -> tuple[bool, str]: ...
 
 
@@ -365,17 +367,31 @@ def verify_issue_audits(
     cwd: str | Path | None = None,
     *,
     issue_num: int | None = None,
-    mode: str = "commit",
+    mode: AuditMode = "commit",
     closing_text: str = "",
     transcript_path: str | Path | None = None,
     verify_transcripts: bool = True,
     extra_staged_paths: list[str] | None = None,
 ) -> tuple[bool, str]:
-    """Enforces `.infigraph/reviews/issue_<N>_audit.json` completeness per 3-rule activation.
+    """Checks that the Issue Audit Ledgers (`.infigraph/reviews/issue_<N>_audit.json`) in scope are complete.
 
-    `closing_text` is any text that may carry GitHub closing keywords (a commit message, a PR body, or both).
-    Its `Closes|Fixes|Resolves #<N>` references add target ledgers, and in `commit` mode it also carries the
-    `Gate-3-Red: true` bootstrap marker. In `strict` mode it never narrows the full active-ledger scan.
+    `closing_text` is any text that may carry a Closing Keyword: a commit message, a PR body, or both. An active
+    ledger is one that is not Verified Complete, or that changed in the working tree or on this branch.
+
+    Both modes: `issue_num` selects that one ledger, and Closing Keywords then select nothing.
+
+    `commit` mode gates one commit, so `closing_text` is required:
+
+    - Closing Keywords select only their own ledgers. With no Closing Keyword and no `issue_num`, all active ledgers
+      are checked and Seeded Open is allowed.
+    - Without a Closing Keyword, a Bootstrap Commit (judged by the staged files plus `extra_staged_paths`) or a
+      `Gate-3-Red: true` marker in `closing_text` passes. Only this mode reads that marker and those paths.
+    - A repository with no ledgers passes when neither `issue_num` nor a Closing Keyword names one.
+
+    `strict` mode gates a pull request, a merge, or the end of a session:
+
+    - All active ledgers are checked. Closing Keywords add their ledgers and never narrow that scan.
+    - Seeded Open is never allowed, and a repository with no ledgers fails.
     """
     repo_root = _resolve_repo_root(cwd)
     closed_ids = extract_closed_issue_numbers(closing_text)
