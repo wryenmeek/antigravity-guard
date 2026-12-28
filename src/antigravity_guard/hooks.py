@@ -30,7 +30,6 @@ from antigravity_guard.skill_receipts import (
 
 _NO_VERIFY_RE = re.compile(r"(?:^|\s)(?:--no-verify|-n)(?:\s|$)")
 _DASH_F_RE = re.compile(r"(?:^|\s)-F\s+(?:\"([^\"]+)\"|'([^']+)'|([^\s]+))")
-_SHELL_OPS = frozenset({";", "&", "&&", "|", "||", "(", ")"})
 _ENV_ASSIGN_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*=")
 # Shell reserved words that can prefix a command in the same segment (`{ cd x; ...; }`, `if cd x`, `then cd x`, `! cmd`).
 _RESERVED_PREFIXES = frozenset({"{", "!", "if", "elif", "while", "until", "then", "do", "else", "time"})
@@ -48,6 +47,7 @@ _WRAPPER_ARG_FLAGS: dict[str, frozenset[str]] = {
 }
 _MAX_UNWRAP_DEPTH = 4
 _GH_ARG_FLAGS = frozenset({"-R", "--repo", "--hostname"})
+_GH_GLOBAL_BOOL_FLAGS = frozenset({"-h", "--help", "--version"})
 _PROTECTED_BRANCHES = frozenset({"main", "master"})
 # Per-call `gh` budget for the merge gate, sized so the usual calls of one merge (PR view + 3 telemetry calls + repo slug)
 # fit in `_MERGE_DEADLINE_SEC`. Extra pages or fallbacks can still reach the deadline, which denies.
@@ -81,7 +81,7 @@ def _lex_segments(cmd_line: str) -> list[list[str]]:
     segments: list[list[str]] = []
     current: list[str] = []
     for tok in tokens:
-        if tok in _SHELL_OPS or set(tok) <= set(";&|()\n"):
+        if tok and set(tok) <= set(";&|()\n"):  # an empty quoted argument is not an operator
             if current:
                 segments.append(current)
                 current = []
@@ -123,8 +123,8 @@ def _shell_c_script(tokens: list[str]) -> str | None:
 def _split_shell_segments(cmd_line: str, _depth: int = 0) -> list[list[str]]:
     """Splits a command string into effective command segments.
 
-    Env-assignment prefixes and wrappers are stripped, and `sh -c '...'` scripts are expanded in place,
-    so the git/gh gates see the command that would actually run.
+    Env-assignment prefixes and wrappers are stripped, `sh -c '...'` scripts are expanded in place, and the command
+    names of a `gh` call are moved before its flags, so the git/gh gates see the command that would actually run.
     """
     out: list[list[str]] = []
     for raw in _lex_segments(cmd_line):
@@ -133,7 +133,8 @@ def _split_shell_segments(cmd_line: str, _depth: int = 0) -> list[list[str]]:
         if script is not None and _depth < _MAX_UNWRAP_DEPTH:
             out.extend(_split_shell_segments(script, _depth + 1))
         elif seg:
-            out.append(seg)
+            gh = _gh_subcommand(seg)
+            out.append([seg[0], gh[0], gh[1], *gh[2]] if gh else seg)
     return out
 
 
@@ -202,16 +203,37 @@ def _has_push_segment(segments: list[list[str]]) -> bool:
     return any((_git_subcommand(seg) or ("", []))[0] == "push" for seg in segments)
 
 
+def _gh_command_index(tokens: list[str], idx: int) -> int | None:
+    """Returns the index of the next `gh` command name at or after `idx`, skipping flags the way `gh` (cobra) does.
+
+    `gh` accepts the flags of a command before its name. When it looks for the name, it takes the token after any
+    `--flag` or `-f` without `=` as the value of that flag, unless the flag is a known boolean.
+    """
+    while idx < len(tokens):
+        tok = tokens[idx]
+        if tok == "--":
+            return None
+        if tok and not tok.startswith("-"):
+            return idx
+        # `gh` never takes a value for a cluster such as `-sR` here, so the next token is the command name.
+        takes_value = (tok.startswith("--") or len(tok) == 2) and "=" not in tok and tok not in _GH_GLOBAL_BOOL_FLAGS
+        idx += 2 if takes_value else 1
+    return None
+
+
 def _gh_subcommand(tokens: list[str]) -> tuple[str, str, list[str]] | None:
-    """Returns `(group, action, remaining_args)` for a `gh <group> <action>` call, skipping global flags."""
+    """Returns `(group, action, args)` for a `gh <group> <action>` call, skipping flags before each name.
+
+    `args` is what the command itself parses: every other token, including the flags before the names.
+    """
     if not tokens or Path(tokens[0]).name != "gh":
         return None
-    idx = 1
-    while idx < len(tokens) and tokens[idx].startswith("-"):
-        idx += 1 if "=" in tokens[idx] or tokens[idx] not in _GH_ARG_FLAGS else 2
-    if idx + 1 >= len(tokens):
+    group = _gh_command_index(tokens, 1)
+    action = None if group is None else _gh_command_index(tokens, group + 1)
+    if group is None or action is None:
         return None
-    return tokens[idx], tokens[idx + 1], tokens[idx + 2 :]
+    args = tokens[1:group] + tokens[group + 1 : action] + tokens[action + 1 :]
+    return tokens[group], tokens[action], args
 
 
 def _find_merge_segments(segments: list[list[str]]) -> list[list[str]]:

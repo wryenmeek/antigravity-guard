@@ -168,3 +168,61 @@ def test_merge_from_unknown_repo_dir_or_no_cwd_is_denied(
     assert decision["decision"] == "deny"
     assert "--repo" in decision["reason"]
     assert checked == []
+
+
+@pytest.mark.parametrize(
+    ("cmd", "expected"),
+    [
+        ("gh pr -R b/y merge 2", (2, "b/y")),
+        ("gh pr --repo b/y merge 2", (2, "b/y")),
+        ("gh pr --repo=b/y merge 2", (2, "b/y")),
+        ("gh pr -Rb/y merge 2", (2, "b/y")),
+        ("gh pr -sRb/y merge 2", (2, "b/y")),
+        # `gh` finds "merge" first, then parses the rest as `-sR b/y 2` and `-sb 1 2`.
+        ("gh pr -sR merge b/y 2", (2, "b/y")),
+        ("gh pr -sb merge 1 2", (2, "o/one")),
+        ("gh -sR pr merge b/y 2", (2, "b/y")),
+        ("gh pr -R=b/y merge 2 -R a/x", (2, "a/x")),
+        ("gh -R b/y pr merge 2", (2, "b/y")),
+        ("gh pr -t subject merge 2", (2, "o/one")),
+        ("gh pr --subject merge merge 2", (2, "o/one")),
+        ("gh -t pr pr merge 2", (2, "o/one")),
+        ("gh pr --squash=true merge 2", (2, "o/one")),
+        ("gh pr -sd merge 2", (2, "o/one")),
+        ("gh pr --help merge 2 --help=false", (2, "o/one")),
+        ("sudo gh pr -R b/y merge 2", (2, "b/y")),
+    ],
+)
+def test_merge_is_found_when_flags_come_before_the_command_names(
+    cmd: str, expected: tuple[int, str], repos: Path, checked: list[tuple[int, str | None]]
+) -> None:
+    assert _decide(cmd, repos / "one") == {"decision": "allow"}
+    assert checked == [expected]
+
+
+@pytest.mark.parametrize(
+    "cmd",
+    [
+        "gh",
+        "gh pr",
+        "gh pr -R",
+        "gh pr -R b/y",
+        "gh pr -R b/y view 2",
+        "gh pr -R merge view 2",
+        "gh pr -sR b/y merge 2",  # `gh` rejects this: it reads `b/y` as the command name
+        "gh pr --search merge list",
+        "gh pr -- merge 2",
+        "gh pr view merge",
+        "gh issue -R b/y list",
+    ],
+)
+def test_other_gh_commands_are_not_treated_as_a_merge(
+    cmd: str, repos: Path, checked: list[tuple[int, str | None]]
+) -> None:
+    assert _decide(cmd, repos / "one") == {"decision": "allow"}
+    assert checked == []
+
+
+def test_an_empty_argument_does_not_split_the_command() -> None:
+    assert hooks._find_merge_segment(hooks._split_shell_segments("gh '' pr merge 2")) is not None
+    assert hooks._split_shell_segments("gh pr merge 2 -b '' && ls") == [["gh", "pr", "merge", "2", "-b", ""], ["ls"]]
