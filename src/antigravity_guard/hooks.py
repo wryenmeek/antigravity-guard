@@ -10,6 +10,7 @@ import re
 import shlex
 import sys
 import threading
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
@@ -603,24 +604,39 @@ def _handle_push_hook(cmd_line: str, raw_cwd: str | None) -> dict[str, Any] | No
     }
 
 
+def _iter_gh_merge_tokens(raw_tokens: list[str]) -> Iterator[tuple[str, str, bool]]:
+    """Yields `(flag_name, value, after_hash)` for each flag or positional token using `_split_flag` and `--`.
+
+    For positional tokens (including any token after `--`), `flag_name` is `""` and `value` is the token itself.
+    For value-taking flags, `value` is the attached or following token (or `""` if missing).
+    """
+    value_flags = _GH_ARG_FLAGS | _GH_MERGE_VALUE_FLAGS
+    after_hash = False
+    after_double_dash = False
+    tokens = iter(raw_tokens)
+    for tok in tokens:
+        if not after_double_dash:
+            after_hash = after_hash or tok.startswith("#")
+            if tok == "--":
+                after_double_dash = True
+                continue
+            if tok.startswith("-"):
+                name, sep, value = _split_flag(tok, value_flags)
+                if name in value_flags:
+                    if not sep:
+                        value = next(tokens, "")
+                    yield name, value, after_hash
+                continue
+        yield "", tok, after_hash
+
+
 def _gh_merge_repo_flag(merge_seg: list[str]) -> tuple[str | None, bool]:
     """Returns `(repo, certain)` for the `-R`/`--repo` value that `gh` would use: the last one, in any spelling.
 
     `certain` is False when the flag has no value or follows a `#`: the lexer cannot tell a comment from a quoted `#`.
     """
-    value_flags = _GH_ARG_FLAGS | _GH_MERGE_VALUE_FLAGS
     repo: str | None = None
-    after_hash = False
-    tokens = iter(merge_seg[1:])
-    for tok in tokens:
-        after_hash = after_hash or tok.startswith("#")
-        if tok == "--":
-            break
-        name, sep, value = _split_flag(tok, value_flags)
-        if name not in value_flags:
-            continue
-        if not sep:
-            value = next(tokens, "")
+    for name, value, after_hash in _iter_gh_merge_tokens(merge_seg[1:]):
         if name in {"-R", "--repo"}:
             repo = value.strip("\"' ,")
             if after_hash or not repo:
@@ -760,17 +776,9 @@ def _gh_merge_target(merge_seg: list[str]) -> str | None:
     gh = _gh_subcommand(merge_seg)
     if not gh or gh[:2] != ("pr", "merge"):
         return None
-    value_flags = _GH_ARG_FLAGS | _GH_MERGE_VALUE_FLAGS
-    tokens = iter(gh[2])
-    for tok in tokens:
-        if tok == "--":
-            return next(tokens, None)
-        if tok.startswith("-"):
-            name, sep, _ = _split_flag(tok, value_flags)
-            if name in value_flags and not sep:
-                next(tokens, "")
-            continue
-        return tok
+    for name, value, _ in _iter_gh_merge_tokens(gh[2]):
+        if not name:
+            return value
     return None
 
 
