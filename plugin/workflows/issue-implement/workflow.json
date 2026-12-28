@@ -32,11 +32,16 @@
         "type": "string",
         "description": "Optional git branch prefix override (defaults to 'fix' for bug-labeled issues, else 'feat')."
       },
+      "bootstrap_env": {
+        "type": "boolean",
+        "default": true,
+        "description": "When true, run the `install` shell command from the target repository's `.agents/environment.json` in the worktree before any agent starts (10-minute limit). A failure stops the run. Set to false for a repository whose install command you do not want to run."
+      },
       "pre_checks": {
         "type": "array",
         "items": { "type": "string" },
         "default": [],
-        "description": "Deterministic commands (formatters, linters, typecheck, tests) run before LLM reviews and before commit. When the change has Python files, `ruff format --check .` also runs automatically if the repository configures ruff and its base branch passes that check."
+        "description": "Deterministic commands (formatters, linters, typecheck, tests) run before LLM reviews and before commit, with the worktree's `.venv/bin` first on PATH when it exists. When the change has Python files, `ruff format --check .` also runs automatically if the repository configures ruff and its base branch passes that check."
       },
       "extra_skills": {
         "type": "array",

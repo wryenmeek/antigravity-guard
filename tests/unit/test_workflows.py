@@ -643,6 +643,42 @@ def test_detect_format_check_skips_a_repository_without_the_tool_or_with_unforma
     assert wf.detect_format_check(repo) is None
 
 
+@pytest.mark.parametrize("content", [None, "{}", '{"install": ""}', '{"install": null, "start": "x"}'])
+def test_bootstrap_issue_worktree_without_install_command_is_a_no_op(tmp_path: Path, content: str | None) -> None:
+    if content is not None:
+        (tmp_path / ".agents").mkdir()
+        (tmp_path / ".agents" / "environment.json").write_text(content, encoding="utf-8")
+    with patch("subprocess.run") as run:
+        assert wf.bootstrap_issue_worktree(tmp_path) is None
+    run.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("content", "message"),
+    [
+        ("{not json", "Could not read"),
+        ("[]", "must be a string"),
+        ('{"install": ["uv", "sync"]}', "must be a string"),
+        ('{"install": "sleep 5"}', "timed out after 1 seconds"),
+    ],
+)
+def test_bootstrap_issue_worktree_reports_failures(tmp_path: Path, content: str, message: str) -> None:
+    (tmp_path / ".agents").mkdir()
+    (tmp_path / ".agents" / "environment.json").write_text(content, encoding="utf-8")
+    with pytest.raises(RuntimeError, match=message):
+        wf.bootstrap_issue_worktree(tmp_path, timeout_sec=1)
+
+
+def test_format_check_uses_the_ruff_from_the_worktree_venv(tmp_path: Path) -> None:
+    repo = _repo_with_ruff(tmp_path)
+    ruff = repo / ".venv" / "bin" / "ruff"
+    ruff.parent.mkdir(parents=True)
+    ruff.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    ruff.chmod(0o755)
+    (repo / "uv.lock").write_text('[[package]]\nname = "ruff"\n', encoding="utf-8")
+    assert wf.detect_format_check(repo) == "ruff format --check ."
+
+
 def test_fetch_open_blockers_fails_closed_on_errors() -> None:
     for result in (_completed(returncode=1, stderr="rate limited"), _completed(stdout=""), _completed(stdout="{}")):
         with patch("subprocess.run", return_value=result), pytest.raises(RuntimeError, match="blocked_by"):

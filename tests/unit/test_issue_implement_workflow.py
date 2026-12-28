@@ -185,3 +185,44 @@ def test_unformatted_python_goes_back_to_the_implementer_before_review(
     assert "- `ruff format --check .`" in prompts[0]
     assert "`ruff format --check .` failed" in prompts[1]
     assert "Closes #42" in run.pr_body
+
+
+def _commit_environment(repo: Path, content: str) -> None:
+    (repo / ".agents").mkdir()
+    (repo / ".agents" / "environment.json").write_text(content, encoding="utf-8")
+    git(repo, "add", ".")
+    git(repo, "commit", "-q", "-m", "add environment")
+    git(repo, "push", "-q", "origin", "main")
+
+
+INSTALL_VENV = "mkdir -p .venv/bin && printf '#!/bin/sh\\ntest -d .venv' > .venv/bin/worktree-check && chmod +x .venv/bin/worktree-check && printf '*' > .venv/.gitignore"
+
+
+def test_install_command_prepares_the_worktree_before_the_implementer(repo: Path) -> None:
+    _commit_environment(repo, json.dumps({"install": INSTALL_VENV}))
+
+    class Bootstrapped(ImplementRun):
+        def implement(self) -> None:
+            assert (self.worktree / ".venv" / "bin" / "worktree-check").is_file()
+            super().implement()
+
+    run = Bootstrapped(repo)
+    run.execute({"pre_checks": ["worktree-check"]})  # found only through the worktree's `.venv/bin`
+    assert "Closes #42" in run.pr_body
+    assert not (repo / ".venv").exists()
+
+
+def test_failed_install_command_stops_before_any_agent(repo: Path) -> None:
+    _commit_environment(repo, json.dumps({"install": "echo resolving; echo no such package >&2; exit 3"}))
+    run = ImplementRun(repo)
+    with pytest.raises(RuntimeError, match=r"environment\.json failed in .*issue-42 \(exit 3\):\nresolving\n+no such"):
+        run.execute()
+    assert run.agents == [] and run.gh_calls == []
+    assert run.worktree.is_dir()
+
+
+def test_bootstrap_env_false_skips_the_install_command(repo: Path) -> None:
+    _commit_environment(repo, json.dumps({"install": "exit 3"}))
+    run = ImplementRun(repo)
+    run.execute({"bootstrap_env": False})
+    assert "Closes #42" in run.pr_body

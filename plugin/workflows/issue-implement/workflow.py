@@ -170,6 +170,7 @@ write_audit_ledger = bool(args.get("write_audit_ledger", True))
 draft = bool(args.get("draft", False))
 post_telemetry = bool(args.get("post_telemetry", True))
 cleanup_worktree = bool(args.get("cleanup_worktree", True))
+bootstrap_env = bool(args.get("bootstrap_env", True))
 dry_run = bool(args.get("dry_run", False))
 
 selection = wf.select_ready_issue(
@@ -259,6 +260,9 @@ else:
         branch_name = str(wt_info["branch"])
         resolved_base = str(wt_info["base_branch"])
         log(f"Worktree ready at `{worktree_path}` on branch `{branch_name}` (base `{resolved_base}`).")
+        if bootstrap_env:
+            install_cmd = wf.bootstrap_issue_worktree(worktree_path)
+            log(f"Worktree setup: {f'ran `{install_cmd}`' if install_cmd else 'no install command configured'}.")
         format_check = wf.detect_format_check(worktree_path)
         log(f"Automatic format check for Python changes: {format_check or 'none'}")
 

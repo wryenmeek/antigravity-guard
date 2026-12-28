@@ -360,6 +360,16 @@ def get_scoped_staged_diff(repo_path: Path, files: list[str], *, max_chars: int 
     )
 
 
+def _worktree_env(repo_path: Path) -> dict[str, str]:
+    """Return the environment for repository commands, with `<repo>/.venv` active when it exists."""
+    env = dict(os.environ)
+    bin_dir = repo_path / ".venv" / "bin"
+    if bin_dir.is_dir():
+        env["VIRTUAL_ENV"] = str(bin_dir.parent)
+        env["PATH"] = os.pathsep.join(filter(None, (str(bin_dir), env.get("PATH"))))
+    return env
+
+
 def _run_single_precheck(repo_path: Path, cmd: str, timeout_sec: int) -> dict[str, Any] | None:
     try:
         argv = shlex.split(cmd)
@@ -375,6 +385,7 @@ def _run_single_precheck(repo_path: Path, cmd: str, timeout_sec: int) -> dict[st
             text=True,
             timeout=timeout_sec,
             check=False,
+            env=_worktree_env(repo_path),
         )
     except (subprocess.TimeoutExpired, OSError) as exc:
         return {"command": cmd, "ok": False, "exit_code": 124, "output_tail": str(exc)[-1200:]}
@@ -404,13 +415,14 @@ def detect_format_check(repo_path: Path, *, timeout_sec: int = 120) -> str | Non
     """Return the `ruff format --check .` command for a repository that configures ruff and keeps its files formatted.
 
     Call it on the untouched worktree. The command must pass there: in a repository that does not use the formatter,
-    it would fail on files the change does not touch. The ruff version pinned in `uv.lock` comes before one on `PATH`.
+    it would fail on files the change does not touch. The ruff in `.venv` or pinned in `uv.lock` comes before `PATH`.
     """
     if not _configures_ruff(repo_path):
         return None
-    if _locks_ruff(repo_path) and shutil.which("uv"):
+    in_venv = (repo_path / ".venv" / "bin" / "ruff").is_file()
+    if not in_venv and _locks_ruff(repo_path) and shutil.which("uv"):
         cmd = "uv run --locked ruff format --check ."
-    elif shutil.which("ruff"):
+    elif in_venv or shutil.which("ruff"):
         cmd = "ruff format --check ."
     else:
         return None
@@ -431,6 +443,7 @@ def run_pre_review_checks(
 ) -> list[dict[str, Any]]:
     """Run deterministic pre-review commands (no `shell=True`), failing fast on first error.
 
+    Commands run with `<repo>/.venv/bin` first on `PATH` when it exists.
     `format_check` (from `detect_format_check`) runs first, and only when a Python file is staged.
     """
     if format_check and _has_staged_python(repo_path):
@@ -920,6 +933,53 @@ def prepare_issue_worktree(
         "base_branch": resolved_base,
         "created": True,
     }
+
+
+_ENVIRONMENT_FILE = Path(".agents") / "environment.json"
+
+
+def _read_install_command(worktree_path: Path) -> str | None:
+    env_file = worktree_path / _ENVIRONMENT_FILE
+    if not env_file.is_file():
+        return None
+    try:
+        config = json.loads(env_file.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise RuntimeError(f"Could not read {env_file}: {exc}") from exc
+    install = config.get("install") if isinstance(config, dict) else config
+    if install is not None and not isinstance(install, str):
+        raise RuntimeError(f"`install` in {env_file} must be a string")
+    return (install or "").strip() or None
+
+
+def bootstrap_issue_worktree(worktree_path: Path, *, timeout_sec: int = 600) -> str | None:
+    """Run the `install` command from the worktree's `.agents/environment.json` and return it.
+
+    Returns `None` when there is no command to run, and raises `RuntimeError` when the command fails. The command is
+    a shell line that belongs to the target repository, so it runs in a shell, exactly as written in the file.
+    """
+    install = _read_install_command(worktree_path)
+    if install is None:
+        return None
+    failure = f"Worktree setup command `{install}` from {_ENVIRONMENT_FILE} failed in {worktree_path}"
+    try:
+        proc = subprocess.run(
+            [shutil.which("bash") or "sh", "-c", install],
+            cwd=str(worktree_path),
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            errors="replace",
+            timeout=timeout_sec,
+            check=False,
+            env=_worktree_env(worktree_path),
+        )
+    except (subprocess.TimeoutExpired, OSError) as exc:
+        raise RuntimeError(f"{failure}: {exc}") from exc
+    if proc.returncode != 0:
+        tail = (proc.stdout + "\n" + proc.stderr).strip()[-1200:]
+        raise RuntimeError(f"{failure} (exit {proc.returncode}):\n{tail}")
+    return install
 
 
 def cleanup_issue_worktree(
