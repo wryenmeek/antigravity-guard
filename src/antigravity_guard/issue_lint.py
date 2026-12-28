@@ -191,18 +191,18 @@ def _known_skills(repo_root: Path) -> frozenset[str]:
     return frozenset(known)
 
 
-def _extract_skill_review_criteria(body: str, known_skills: frozenset[str] = frozenset()) -> list[str]:
+def _extract_skill_review_criteria(body: str, known_skills: frozenset[str] | None = None) -> list[str]:
     """Extracts skill names listed under `### Skill Review Criteria`.
 
     Keeps only tokens whose normalized name is in `known_skills` (the allowlist built from
-    `discover_skills(repo_root)` and `.github/required-skills.json`).
+    `discover_skills(repo_root)` and `.github/required-skills.json`). Without `known_skills`, every token counts.
     """
     match = _SKILL_CRITERIA_SEC_RE.search(body)
     if not match:
         return []
     skills: list[str] = []
     for tok in _SKILL_TOKEN_RE.findall(match.group(1)):
-        if tok not in skills and _normalize_skill(tok) in known_skills:
+        if tok not in skills and (known_skills is None or _normalize_skill(tok) in known_skills):
             skills.append(tok)
     return skills
 

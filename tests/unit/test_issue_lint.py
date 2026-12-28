@@ -103,6 +103,9 @@ def test_lint_issue_cli_fetches_via_gh_and_exits_one_on_failure(tmp_path: Path) 
 def test_lint_issue_skill_ac_parity_and_hitl_strictness(tmp_path: Path) -> None:
     """Enforces `### Skill Review Criteria` parity in ACs and HITL-vs-ready-for-agent checks (#24)."""
     _write_required_skills(tmp_path)
+    skill_md = tmp_path / ".github" / "skills" / "codebase-design" / "SKILL.md"  # not from the machine's own skills
+    skill_md.parent.mkdir(parents=True)
+    skill_md.write_text("---\nname: codebase-design\ndescription: Design modules.\n---\n", encoding="utf-8")
     missing_ac = (
         "## Blast Radius (infigraph)\nChecked.\n\n"
         "### Skill Review Criteria\n- `codebase-design`, `tdd`\n\n"
