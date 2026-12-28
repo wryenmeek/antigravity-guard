@@ -132,7 +132,8 @@ Antigravity Guard is designed to work out of the box with minimal setup, but it 
 | `gh pr merge` when the guard cannot tell which repository it acts on, for example after `cd` into a different repository or with `GH_REPO=` in the command | Denied; name the repository with `--repo <owner>/<repo>` in each merge (`GITHUB_REPOSITORY` is intentionally ignored, matching `gh`) |
 | `gh pr merge` after `cd` or `env -C` into a linked worktree, or into a directory that the guard cannot read from the command, for example `cd "$DIR"` | Denied, also with `--repo`; run the merge from the primary repository root |
 | Commands inside `eval` and `bash -c` | Checked like direct commands; denied when they are nested more than 4 levels deep |
-| `git push` to `main` / `master`; `git merge` / `gh pr merge` in a linked worktree (except `git merge --abort`) | Denied |
+| `git push` to `main` / `master`; `git merge` / `gh pr merge` in a linked worktree (except `git merge --abort`, `--continue` and `--quit`) | Denied |
+| `git merge` after `cd`, `env -C` or `git -C` into a linked worktree, or into a directory that the guard cannot read from the command, for example `cd "$DIR"` | Denied, also when a later `cd` goes back to the primary checkout; run the merge as a separate command from the primary repository root |
 | A merge whose checks take longer than 45 seconds in total, for example several `gh pr merge` commands in one line | Denied; run each merge as a separate command |
 | Unparseable or unrecognised payload, or an internal error while evaluating | Denied (fail closed, exit code 0 with a deny decision) |
 | A missing `antigravity-guard` binary | Denied (the manifest converts the failure to exit 2) |

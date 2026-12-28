@@ -698,8 +698,18 @@ def _merge_url_slug(target: str | None) -> str | None:
     return slug if host.lower() == (os.getenv("GH_HOST") or "github.com").lower() else f"{host}/{slug}"
 
 
+def _git_merge_dirs(merge_seg: list[str], dirs: list[str]) -> list[str] | None:
+    """Applies the `git -C <dir>` options of `merge_seg` to `dirs`; None when no directory that results is known.
+
+    The first directory is where the command starts. It stays first, because the caller has already checked it.
+    """
+    joined = [_git_dash_c_dir(merge_seg, cur) for cur in dirs]
+    found = [d for d in joined if d is not None and (d == dirs[0] or resolve_trusted_cwd(d))]
+    return list(dict.fromkeys([dirs[0], *found])) if found else None
+
+
 def _merge_dirs(segments: list[list[str]], merge_seg: list[str], base: str) -> list[str] | None:
-    """Returns every directory that `merge_seg` can run in after the earlier `cd`, `pushd` and `env -C` segments.
+    """Returns `base` and every directory that `merge_seg` can run in after `cd`, `pushd`, `env -C` and `git -C`.
 
     A `cd` can fail or run in a subshell, so the directories before it stay candidates. None means that a target
     cannot be resolved without running the command, or that there are too many candidates.
@@ -718,7 +728,7 @@ def _merge_dirs(segments: list[list[str]], merge_seg: list[str], base: str) -> l
         dirs = list(dict.fromkeys(dirs + found))
         if len(dirs) > _MAX_MERGE_DIRS:
             return None
-    return dirs
+    return _git_merge_dirs(merge_seg, dirs) if _git_subcommand(merge_seg) else dirs
 
 
 def _merge_dir_slug(dirs: list[str]) -> str | None:
@@ -855,16 +865,18 @@ def _worktree_and_audit_denial(
     return _check_merge_issue_audits(repo_root, payload), repo_root
 
 
-def _merge_dirs_denial(dirs: list[str] | None) -> dict[str, Any] | None:
-    """Denies a `gh pr merge` that can run in a linked worktree, or in a directory that is not known."""
+def _merge_dirs_denial(dirs: list[str] | None, is_gh: bool) -> dict[str, Any] | None:
+    """Denies a merge that can run in a linked worktree, or in a directory that is not known."""
     if dirs is None:
+        name = "gh pr merge" if is_gh else "git merge"
+        repo_hint = " Name the repository with `--repo <owner>/<repo>`." if is_gh else ""
         return {
             "decision": "deny",
             "reason": (
                 "[ANTIGRAVITY MERGE GUARD BLOCKED]\n"
-                "Could not determine the directory in which `gh pr merge` runs, so the merge cannot be checked.\n\n"
+                f"Could not determine the directory in which `{name}` runs, so the merge cannot be checked.\n\n"
                 "Action Required: run the merge as a separate command from the primary repository root, or change the "
-                "directory with a literal path that exists. Name the repository with `--repo <owner>/<repo>`."
+                f"directory with a literal path that exists.{repo_hint}"
             ),
         }
     for candidate in dirs[1:]:  # the first one is the payload directory, which is already checked
@@ -885,11 +897,12 @@ def _handle_merge_hook(
     denial, repo_root = _worktree_and_audit_denial(raw_cwd, payload)
     if denial is not None:
         return denial
-    if merge_seg is None or _gh_subcommand(merge_seg) is None:
+    if merge_seg is None:
         return None
+    is_gh = _gh_subcommand(merge_seg) is not None
     dirs = _merge_dirs(segments or [merge_seg], merge_seg, raw_cwd or repo_root or "")
-    denial = _merge_dirs_denial(dirs)
-    if dirs is None or denial is not None:
+    denial = _merge_dirs_denial(dirs, is_gh)
+    if dirs is None or denial is not None or not is_gh:
         return denial
     repo_slug, certain = _resolve_merge_repo(cmd_line, dirs, merge_seg)
     if not certain:

@@ -349,3 +349,76 @@ def test_directory_option_of_a_wrapper_is_followed(
     assert _decide(f"{prefix} gh pr merge 2 -R o/two", repos / "one") == {"decision": "allow"}
     assert _decide(f"{prefix.replace('../two', 'src')} gh pr merge 2", repos / "one") == {"decision": "allow"}
     assert checked == [(2, "o/two"), (2, "o/one")]
+
+
+_INTO_WORKTREE = [
+    "cd ../wt && git merge main",
+    "cd .. && cd wt && git merge main",
+    "pushd ../wt; git merge main",
+    "(cd ../wt; git merge main)",
+    "env -C ../wt git merge main",
+    "sudo -D ../wt git merge main",
+    "git -C ../wt merge main",
+    "git -C .. -C wt merge main",
+    "git -C .. -c user.name=t -C wt --no-pager merge main",
+    "cd src && git -C ../../wt merge main",
+    "eval 'cd ../wt && git merge main'",
+    "bash -c 'cd ../wt && git merge main'",
+    "bash -c 'git -C ../wt merge main'",
+    "git merge main && git -C ../wt merge main",
+]
+
+
+@pytest.mark.parametrize("cmd", _INTO_WORKTREE)
+def test_git_merge_after_a_change_into_a_linked_worktree_is_denied(
+    cmd: str, repos: Path, linked_worktree: Path
+) -> None:
+    decision = _decide(cmd, repos / "one")
+    assert decision["decision"] == "deny"
+    assert "WORKTREE GUARD" in decision["reason"]
+    assert str(linked_worktree) in decision["reason"]
+
+
+@pytest.mark.parametrize("flag", ["--abort", "--continue", "--quit"])
+@pytest.mark.parametrize("cmd", _INTO_WORKTREE[:-1])
+def test_git_merge_can_be_ended_in_a_linked_worktree(cmd: str, flag: str, repos: Path, linked_worktree: Path) -> None:
+    assert _decide(cmd.replace("merge main", f"merge {flag}"), repos / "one") == {"decision": "allow"}
+
+
+@pytest.mark.parametrize(
+    "cmd",
+    [
+        "git merge main",
+        "cd src && git merge main",
+        "cd src && cd .. && git merge main",
+        "git -C src merge main",
+        "git -C src -C .. merge main",
+        "env -C src git merge main",
+        "git merge main && cd ../wt",
+        "git -C ../wt status && git merge main",
+        "git -C ../wt merge --abort && git merge main",
+        "git -C ../two merge main",
+    ],
+)
+def test_git_merge_in_a_primary_checkout_is_allowed(cmd: str, repos: Path, linked_worktree: Path) -> None:
+    assert _decide(cmd, repos / "one") == {"decision": "allow"}
+
+
+@pytest.mark.parametrize(
+    "cmd",
+    [
+        'cd "$DIR" && git merge main',
+        "cd - && git merge main",
+        "cd ../new-dir && git merge main",
+        'env -C "$DIR" git merge main',
+        'git -C "$DIR" merge main',
+        "git -C `pwd` merge main",
+        "git worktree add ../new-dir && git -C ../new-dir merge main",
+    ],
+)
+def test_git_merge_in_an_unknown_directory_is_denied(cmd: str, repos: Path) -> None:
+    decision = _decide(cmd, repos / "one")
+    assert decision["decision"] == "deny"
+    assert "`git merge` runs" in decision["reason"]
+    assert "literal path" in decision["reason"]
+    assert "--repo" not in decision["reason"]
