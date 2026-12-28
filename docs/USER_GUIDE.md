@@ -98,6 +98,7 @@ Antigravity Guard is designed to work out of the box with minimal setup, but it 
 - **Always-on (with plugin/action):** `--no-verify` block, `main`/`master` push block, linked-worktree merge block, session ID trailers, and PR telemetry.
 - **Opt-in per repository:**
   - `verify-skills` & `audit-skills` activate only when `.github/required-skills.json` exists. With `--trusted-base-ref`, `verify-skills` also activates when only the base ref has the file.
+  - The early Conventional Commits check activates only when the `commit-msg` hook that git runs in the repository is executable and holds the subject pattern of this repository's `.githooks/commit-msg`, unchanged. The check reads the subject from `-m` or from a `-F` file. When the subject is known only after the command runs, for example with `-m "$MSG"`, the git hook decides. Other setups, such as commitlint or a Husky v9 shim in `.husky/_/`, are not detected.
   - The pending Pre-Merge Guard status for a missing Telemetry Report activates only with `--pending-when-missing-report` together with `--post-status`; without it, a missing report fails `verify`.
   - `lint-issue` activates only when `.github/required-skills.json` or `.infigraph/` exists.
   - `verify-issue` activates when a commit message or PR body closes an issue (`Closes #N` or another closing keyword) or when an active `.infigraph/reviews/issue_<N>_audit.json` ledger is present.
@@ -128,6 +129,7 @@ Antigravity Guard is designed to work out of the box with minimal setup, but it 
 | :--- | :--- |
 | `git commit --no-verify` / `-n` | Denied, with the reason |
 | `git commit` | Allowed; a `Claude-Session-ID:` trailer is added through `updatedInput`, plus `validated-by:` footers when required skills have fresh receipts |
+| `git commit` with a subject that is not a Conventional Commits subject, in a repository whose own `commit-msg` hook [requires it](#4-always-on-vs-opt-in-boundaries) | Denied before the slow `pre-commit` checks run |
 | Commit staged files covered by a `gate` rule without a fresh Skill Receipt | Denied until the skill is read or invoked |
 | `gh pr merge` when the guard cannot tell which repository it acts on, for example after `cd` into a different repository or with `GH_REPO=` in the command | Denied; name the repository with `--repo <owner>/<repo>` in each merge (`GITHUB_REPOSITORY` is intentionally ignored, matching `gh`) |
 | `gh pr merge` after `cd` or `env -C` into a linked worktree, or into a directory that the guard cannot read from the command, for example `cd "$DIR"` | Denied, also with `--repo`; run the merge from the primary repository root |
