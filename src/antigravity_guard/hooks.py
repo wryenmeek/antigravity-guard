@@ -642,22 +642,52 @@ def _handle_push_hook(cmd_line: str, raw_cwd: str | None) -> dict[str, Any] | No
     }
 
 
-# Every short value flag of `gh pr create` is listed, so a cluster such as `-dt<title>` splits like in `gh`.
-_GH_CREATE_VALUE_FLAGS = _GH_ARG_FLAGS | {"--base", "--body", "--body-file", *(f"-{c}" for c in "aBbFHlmprTt")}
+# Every value flag of `gh pr create` is listed, so `-dt<title>` splits like `gh` and `--title -b` skips `-b`.
+_GH_CREATE_VALUE_FLAGS = _GH_ARG_FLAGS | {
+    "--assignee",
+    "--base",
+    "--body",
+    "--body-file",
+    "--head",
+    "--label",
+    "--milestone",
+    "--project",
+    "--recover",
+    "--reviewer",
+    "--template",
+    "--title",
+    *(f"-{c}" for c in "aBbFHlmprTt"),
+}
+_GH_CREATE_OPTION_ALIASES = {
+    "-R": "repo",
+    "--repo": "repo",
+    "-B": "base",
+    "--base": "base",
+    "-b": "body",
+    "--body": "body",
+    "-F": "body-file",
+    "--body-file": "body-file",
+}
 
 
 def _gh_create_options(args: list[str]) -> dict[str, str]:
-    """Returns the last value of each value flag of a `gh pr create` call, keyed by the flag as written."""
-    return {name: value for name, value, _ in _iter_gh_tokens(args, _GH_CREATE_VALUE_FLAGS) if name}
+    """Returns the last value of relevant `gh pr create` flags, normalized across short and long aliases."""
+    return {
+        _GH_CREATE_OPTION_ALIASES[name]: value
+        for name, value, _ in _iter_gh_tokens(args, _GH_CREATE_VALUE_FLAGS)
+        if name in _GH_CREATE_OPTION_ALIASES
+    }
 
 
 def _read_pr_body(options: dict[str, str], run_dir: str) -> str:
     """Returns the PR body text from `--body` and `--body-file`; stdin and unreadable files give no text."""
-    texts = [options.get("--body", ""), options.get("-b", "")]
-    for flag in ("--body-file", "-F"):
-        path = Path(run_dir, os.path.expanduser(options.get(flag) or "-"))
+    texts = [options.get("body", "")]
+    body_file = options.get("body-file", "")
+    if body_file and body_file != "-":
+        path = Path(run_dir, os.path.expanduser(body_file))
         with contextlib.suppress(OSError):
-            texts.append(path.read_text(encoding="utf-8", errors="ignore") if path.is_file() else "")
+            if path.is_file():
+                texts.append(path.read_text(encoding="utf-8", errors="ignore"))
     return "\n".join(texts)
 
 
@@ -671,10 +701,10 @@ def _duplicate_pr_denial(create_args: list[str], run_dir: str) -> dict[str, Any]
     issues = extract_closed_issue_numbers(_read_pr_body(options, run_dir))
     if not issues:
         return None
-    repo = options.get("--repo") or options.get("-R")
+    repo = options.get("repo") or os.getenv("GH_REPO")
     if repo and repo.lower() != (detect_origin_slug(Path(run_dir)) or "").lower():
         return None
-    base = options.get("--base") or options.get("-B") or detect_default_branch(Path(run_dir), timeout_sec=5)
+    base = options.get("base") or detect_default_branch(Path(run_dir), timeout_sec=5)
     landed = find_closing_commits(run_dir, issues, f"origin/{base}")
     if not landed:
         return None

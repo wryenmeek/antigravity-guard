@@ -56,6 +56,7 @@ def decide(monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) 
         "gh --repo O/R pr create --body='Closes #12' --base main",
         "git push -u origin feat/x && gh pr create --body \"$(cat <<'EOF'\n## Summary\n\nCloses #12\nEOF\n)\"",
         "gh pr create --title x --body-file body.md",
+        "gh pr create --title -b --body 'Closes #12'",
         "cd sub && gh pr create -F ../body.md",
         "cd {repo} && gh pr create -F body.md",
     ],
@@ -92,7 +93,10 @@ def test_landed_commit_that_only_mentions_the_issue_is_allowed(repo: Path, decid
         "gh pr create --body 'Closes #14'",
         "gh pr create --fill",
         "gh pr create --body 'Closes #12' --repo o/other",
+        "gh pr create --repo o/r -R o/other --body 'Closes #12'",
         "gh pr create --body 'Closes #12' --base release-1",
+        "gh pr create --base main -B release-1 --body 'Closes #12'",
+        "gh pr create --body 'Closes #12' -b 'Part of #12'",
         "gh pr create --body-file missing.md",
         "gh pr create --body-file - < body.md",
         "cd $SOMEWHERE && gh pr create --body 'Closes #12'",
@@ -101,7 +105,14 @@ def test_landed_commit_that_only_mentions_the_issue_is_allowed(repo: Path, decid
 )
 def test_other_pr_commands_are_allowed(repo: Path, decide: Any, command: str) -> None:
     _land(repo, "fix: handle x\n\nCloses #12")
+    (repo / "-").write_text("Closes #12\n", encoding="utf-8")
     assert decide(command, repo) == {"decision": "allow"}
+
+
+def test_gh_repo_env_pointing_elsewhere_is_allowed(repo: Path, decide: Any, monkeypatch: pytest.MonkeyPatch) -> None:
+    _land(repo, "fix: handle x\n\nCloses #12")
+    monkeypatch.setenv("GH_REPO", "o/other")
+    assert decide("gh pr create --body 'Closes #12'", repo) == {"decision": "allow"}
 
 
 @pytest.mark.parametrize("reverts", ["This reverts commit {sha}.", "Reverts o/r#13"])

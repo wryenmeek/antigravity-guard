@@ -54,7 +54,7 @@ def _is_reverted(repo_dir: str | Path, ref: str, sha: str, subject: str, timeout
     pr = _SQUASH_PR_RE.search(subject)
     if pr:
         patterns.append(f"Reverts [^ ]*#{pr.group(1)}([^0-9]|$)")
-    args = ["--extended-regexp", f"--grep={'|'.join(patterns)}", "-n", "1", "--format=%H", ref, "--"]
+    args = ["--extended-regexp", f"--grep={'|'.join(patterns)}", "-n", "1", "--format=%H", f"{sha}..{ref}", "--"]
     return bool((_git.run_git_stdout(repo_dir, "log", *args, timeout=timeout) or "").strip())
 
 
