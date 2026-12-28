@@ -514,3 +514,118 @@ def test_pr_triage_workflow_script_execution(tmp_path, capsys):
     live_out = capsys.readouterr().out
     assert "needs-review" in live_out
     assert "draft-skip" in live_out
+
+
+def test_workflow_specs_cover_all_four_bundled_workflows():
+    from antigravity_guard.workflow_engine import (
+        WORKFLOW_SPECS,
+        WorkflowCapabilityError,
+        build_workflow_state,
+        check_adapter_capabilities,
+        get_workflow_spec,
+    )
+
+    expected_ids = {"pr-triage", "issue-readiness-audit", "pre-commit-review", "issue-implement"}
+    assert set(WORKFLOW_SPECS) == expected_ids
+
+    for workflow_id in expected_ids:
+        spec = get_workflow_spec(workflow_id)
+        assert spec.harness_targets == ("antigravity", "claude")
+        assert spec.required_capabilities
+        assert spec.phases
+
+        manifest_path = Path(__file__).parents[2] / f"plugin/workflows/{workflow_id}/workflow.json"
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        assert manifest["name"] == workflow_id
+        defaults = spec.normalize_arguments({})
+        properties = manifest["args"]["properties"]
+        assert set(properties) == set(defaults)
+        for name, prop in properties.items():
+            if "default" in prop:
+                assert defaults[name] == prop["default"]
+
+        state = build_workflow_state("repo-id", workflow_id, {})
+        assert state.workflow_id == workflow_id
+        assert state.phase_index == 0
+        assert state.status == "active"
+
+        # Capability check passes when satisfied, fails closed when missing
+        check_adapter_capabilities(spec.required_capabilities, spec.required_capabilities)
+        with pytest.raises(WorkflowCapabilityError, match=spec.required_capabilities[0]):
+            check_adapter_capabilities(spec.required_capabilities, (), harness="claude", workflow_id=workflow_id)
+
+
+def test_remaining_workflow_result_validators():
+    from antigravity_guard.workflow_engine import (
+        resolve_required_capabilities,
+        validate_issue_implement_result,
+        validate_issue_readiness_result,
+        validate_pre_commit_review_result,
+    )
+
+    assert (
+        validate_issue_readiness_result(
+            {
+                "number": 10,
+                "title": "T",
+                "readiness": "ready-for-agent",
+                "lint_passed": True,
+                "already_landed": False,
+                "gaps": [],
+                "recommended_labels": [],
+            }
+        )["readiness"]
+        == "ready-for-agent"
+    )
+    with pytest.raises(WorkflowProtocolError, match="readiness"):
+        validate_issue_readiness_result(
+            {
+                "number": 10,
+                "title": "T",
+                "readiness": "maybe",
+                "lint_passed": True,
+                "already_landed": False,
+                "gaps": [],
+                "recommended_labels": [],
+            }
+        )
+
+    assert (
+        validate_pre_commit_review_result(
+            {
+                "skill": "tdd",
+                "enforcement": "gate",
+                "verdict": "pass",
+                "findings": [
+                    {
+                        "severity": "low",
+                        "file": "a.py",
+                        "line": None,
+                        "issue": "note",
+                        "suggested_fix": "none",
+                    }
+                ],
+            }
+        )["verdict"]
+        == "pass"
+    )
+    with pytest.raises(WorkflowProtocolError, match="verdict"):
+        validate_pre_commit_review_result({"skill": "tdd", "enforcement": "gate", "verdict": "skip", "findings": []})
+
+    assert validate_issue_implement_result(
+        {
+            "summary_bullets": ["Done"],
+            "files_changed": ["src/a.py"],
+            "tests_run": ["pytest"],
+            "notes": "ok",
+        }
+    )["files_changed"] == ["src/a.py"]
+    with pytest.raises(WorkflowProtocolError, match="missing fields"):
+        validate_issue_implement_result({"summary_bullets": ["Done"]})
+
+    assert resolve_required_capabilities("pre-commit-review", {"fix_and_reverify": False}) == ("agent.review",)
+    assert resolve_required_capabilities("pre-commit-review", {"fix_and_reverify": True}) == (
+        "agent.review",
+        "agent.edit",
+        "host.git_mutation",
+    )
