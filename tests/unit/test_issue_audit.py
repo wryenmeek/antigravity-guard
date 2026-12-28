@@ -388,7 +388,7 @@ def test_in_process_issue_audit_findings_ast_and_stop_hook(
 
     assert issue_audit.extract_closed_issue_numbers("closes #9, fixes #9, resolves #10") == [9, 10]
     assert not issue_audit.is_bootstrap_only_paths([])
-    assert issue_audit.verify_issue_audits(tmp_path / "unopted", mode="commit")[0]
+    assert issue_audit.verify_issue_audits(tmp_path / "unopted", mode="commit", closing_text="")[0]
     empty_reviews = tmp_path / "empty_strict"
     empty_reviews.mkdir()
     assert not issue_audit.verify_issue_audits(empty_reviews, mode="strict")[0]

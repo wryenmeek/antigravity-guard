@@ -412,7 +412,7 @@ def post_commit_status(
     return True, "Commit status posted successfully."
 
 
-def _run_gh_json(cmd: list[str], *, cwd: Path | None = None, timeout: int = 15) -> Any:
+def run_gh_json(cmd: list[str], *, cwd: Path | None = None, timeout: int = 15) -> Any:
     """Runs a `gh` CLI command with hook-env stripping and fail-closed JSON parsing."""
     try:
         res = subprocess.run(
@@ -445,7 +445,7 @@ def fetch_issue_via_gh(
     cmd = ["gh", "issue", "view", str(issue_num), "--json", "title,body,labels"]
     if repo:
         cmd.extend(["-R", repo])
-    data = _run_gh_json(cmd, cwd=repo_root, timeout=timeout)
+    data = run_gh_json(cmd, cwd=repo_root, timeout=timeout)
     if not isinstance(data, dict):
         raise RuntimeError(f"Unexpected gh issue view payload for #{issue_num}")
     return data
@@ -462,7 +462,7 @@ def fetch_blocked_by_via_gh(
     if not repo_slug:
         return None
     try:
-        items = _run_gh_json(
+        items = run_gh_json(
             ["gh", "api", f"repos/{repo_slug}/issues/{issue_num}/dependencies/blocked_by"],
             cwd=repo_root,
             timeout=timeout,
@@ -484,7 +484,7 @@ def fetch_all_ready_issue_numbers(
     cmd = ["gh", "issue", "list", "--state", "open", "--json", "number,labels", "--limit", "200"]
     if repo:
         cmd.extend(["-R", repo])
-    items = _run_gh_json(cmd, cwd=repo_root, timeout=timeout)
+    items = run_gh_json(cmd, cwd=repo_root, timeout=timeout)
     ready_labels = {"ready-for-agent", "ready-for-human"}
     numbers: list[int] = []
     for item in items if isinstance(items, list) else []:

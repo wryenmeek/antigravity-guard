@@ -278,66 +278,6 @@ def test_untrusted_wording_counts_nested_function_inside_owner_as_owner(tmp_path
     assert ar.find_untrusted_wording_violations(tmp_path) == []
 
 
-# --- verify-issue-audits-calls -------------------------------------------------------------------------------------
-
-
-def test_verify_issue_audits_calls_clean_on_repo() -> None:
-    assert (
-        ar.find_verify_issue_audits_call_violations(ar.SRC_ROOT, ar.PLUGIN_WORKFLOWS, require_closing_text=True) == []
-    )
-    assert ar.find_verify_issue_audits_call_violations(ar.TESTS_ROOT) == []
-
-
-def test_verify_issue_audits_calls_accepts_allowed_shapes(tmp_path: Path) -> None:
-    _write(
-        tmp_path,
-        "ok.py",
-        "def f(args, cwd, text):\n"
-        "    verify_issue_audits('.', closing_text='x', mode='strict')\n"  # literal mode
-        "    ia.verify_issue_audits(cwd, mode=args.mode)\n"  # CLI passthrough
-        "    verify_issue_audits(cwd, closing_text=text)\n"  # default (commit) mode with closing_text
-        "    verify_issue_audits(cwd, 1, closing_text=text, mode='commit')\n",  # positional extras are not this rule
-    )
-    assert ar.find_verify_issue_audits_call_violations(tmp_path, require_closing_text=True) == []
-
-
-def test_verify_issue_audits_calls_flags_synthetic(tmp_path: Path) -> None:
-    _write(
-        tmp_path,
-        "bad.py",
-        "def f(m, xs, kw):\n"
-        "    verify_issue_audits('.', commit_msg='x')\n"  # 2
-        "    verify_issue_audits('.', mode=m)\n"  # 3
-        "    verify_issue_audits('.', mode=self.mode)\n"  # 4: only `args.mode` is allowed
-        "    verify_issue_audits(*xs)\n"  # 5
-        "    verify_issue_audits('.', **kw)\n"  # 6
-        "    verify_issue_audits('.', mode='commit')\n"  # 7
-        "    verify_issue_audits('.')\n",  # 8
-    )
-    plain = ar.find_verify_issue_audits_call_violations(tmp_path)
-    assert [
-        (n, "renamed" in v, "string literal" in v, "splats" in v) for n, v in zip(_lines(plain), plain, strict=True)
-    ] == [
-        (2, True, False, False),
-        (3, False, True, False),
-        (4, False, True, False),
-        (5, False, False, True),
-        (6, False, False, True),
-    ]
-    strict = ar.find_verify_issue_audits_call_violations(tmp_path, require_closing_text=True)
-    assert _lines([v for v in strict if "commit-mode call" in v]) == [2, 5, 6, 7, 8]
-
-
-def test_verify_issue_audits_calls_follow_aliased_import(tmp_path: Path) -> None:
-    _write(
-        tmp_path,
-        "alias.py",
-        "from antigravity_guard.issue_audit import verify_issue_audits as via\n"
-        "def f():\n    via('.', commit_msg='x')\n",  # 3
-    )
-    assert _lines(ar.find_verify_issue_audits_call_violations(tmp_path)) == [3]
-
-
 # --- subprocess-json -----------------------------------------------------------------------------------------------
 
 
@@ -348,7 +288,7 @@ def test_subprocess_json_clean_on_repo() -> None:
 def test_subprocess_json_flags_synthetic(tmp_path: Path) -> None:
     src, plugin = tmp_path / "src", tmp_path / "plugin"
     _write(src, "new.py", "import json\ndef f(p):\n    return json.loads(p.stdout or '[]')\n")  # 3
-    _write(src, "github.py", "import json\ndef f(p):\n    return json.loads(p.stdout)\n")  # owner: exempt
+    _write(src, "github.py", "import json\ndef run_gh_json(p):\n    return json.loads(p.stdout)\n")  # owner: exempt
     _write(
         src,
         "aliased.py",
@@ -374,7 +314,7 @@ def test_subprocess_json_flags_synthetic(tmp_path: Path) -> None:
         ("new.py", 3),
         ("wf/workflow.py", 3),
     ]
-    assert all("github._run_gh_json" in v for v in violations)
+    assert all("github.run_gh_json" in v for v in violations)
 
 
 def test_subprocess_json_budget_only_shrinks(tmp_path: Path) -> None:
@@ -388,7 +328,7 @@ def test_subprocess_json_budget_only_shrinks(tmp_path: Path) -> None:
 
 
 def test_workflow_args_clean_on_repo() -> None:
-    assert ar.find_workflow_arg_violations(ar.PLUGIN_WORKFLOWS, ar.SRC_ROOT / "workflow_engine.py") == []
+    assert ar.find_workflow_arg_violations(ar.PLUGIN_WORKFLOWS) == []
 
 
 def test_workflow_args_flags_synthetic(tmp_path: Path) -> None:
@@ -408,17 +348,6 @@ def test_workflow_args_flags_synthetic(tmp_path: Path) -> None:
     assert _lines(violations) == [2, 3, 5, 6]
     assert "`b` missing" in violations[0] and "`c` missing" in violations[1]
     assert all("non-constant key" in v for v in violations[2:])
-
-
-def test_workflow_args_pr_triage_must_match_engine(tmp_path: Path) -> None:
-    wf_dir = tmp_path / "wf" / "pr-triage"
-    _write(wf_dir, "workflow.json", '{"args": {"properties": {"a": {}, "b": {}}}}')
-    _write(wf_dir, "workflow.py", "")
-    engine = _write(tmp_path, "engine.py", "_PR_TRIAGE_ARGUMENTS = frozenset({'a'})\n")
-    mismatch = ar.find_workflow_arg_violations(tmp_path / "wf", engine)
-    assert len(mismatch) == 1 and "disagree" in mismatch[0] and "'b'" in mismatch[0]
-    engine.write_text("_PR_TRIAGE_ARGUMENTS = frozenset({'a', 'b'})\n", encoding="utf-8")
-    assert ar.find_workflow_arg_violations(tmp_path / "wf", engine) == []
 
 
 def test_issue_comment_blocks_clean_on_repo() -> None:

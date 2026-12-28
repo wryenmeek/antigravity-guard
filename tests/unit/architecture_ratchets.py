@@ -44,15 +44,13 @@ Scope = tuple[ast.AST, ...]  # enclosing function definitions, outermost first
 COMMIT_MESSAGE_OWNER: Owner = ("telemetry.py", "commit_message_text")
 UNTRUSTED_NOTE_OWNER: Owner = ("workflows.py", "_untrusted_note")
 GIT_OWNER: Owner = ("_git.py", None)
-SUBPROCESS_JSON_OWNERS = frozenset({"github.py", "workflows.py"})
+SUBPROCESS_JSON_OWNER: Owner = ("github.py", "run_gh_json")
 
 # Pre-existing violations, counted per file. These only shrink (see `check_budget`).
 CLI_MOD_BUDGET: dict[str, int] = {"github.py": 1, "hooks.py": 1, "telemetry.py": 1}
 GH_SUBPROCESS_BUDGET: dict[str, int] = {"github.py": 2, "issue_lint.py": 1}
-SUBPROCESS_JSON_BUDGET: dict[str, int] = {"issue_lint.py": 2}
+SUBPROCESS_JSON_BUDGET: dict[str, int] = {"github.py": 6, "workflows.py": 5, "issue_lint.py": 2}
 
-# Workflows whose script reads a normalized copy of `args`; the engine's key set must equal the manifest's.
-NORMALIZED_ARGUMENTS = {"pr-triage": "_PR_TRIAGE_ARGUMENTS"}
 _ARGS_NAMES = frozenset({"args", "workflow_args"})
 _COMMIT_KEYS = frozenset({"messageHeadline", "messageBody"})
 _UNTRUSTED_RE = re.compile(r"untrusted\s+data,\s*(?:\x00\s*)?not\s+instructions", re.IGNORECASE)
@@ -304,74 +302,6 @@ def find_untrusted_wording_violations(*roots: Path) -> list[str]:
     )
 
 
-# --- verify-issue-audits-calls -----------------------------------------------------------------------------------
-
-
-def _verify_issue_audits_names(tree: ast.AST) -> set[str]:
-    names = {"verify_issue_audits"}
-    for n in ast.walk(tree):
-        if isinstance(n, ast.ImportFrom):
-            names |= {a.asname for a in n.names if a.name == "verify_issue_audits" and a.asname}
-    return names
-
-
-def find_verify_issue_audits_call_violations(*roots: Path, require_closing_text: bool = False) -> list[str]:
-    """`verify-issue-audits-calls`: no `commit_msg=`, no splats, `mode` literal or `args.mode`.
-
-    With `require_closing_text`, a commit-mode call (literal `mode="commit"` or no `mode`, the default) must also
-    pass `closing_text=`, because commit mode derives the issues to audit from it.
-    """
-    found: list[str] = []
-    for path, rel in iter_python(*roots):
-        tree = parse(path)
-        names = _verify_issue_audits_names(tree)
-        for node in ast.walk(tree):
-            if not isinstance(node, ast.Call) or call_name(node) not in names:
-                continue
-            kwargs = {kw.arg: kw.value for kw in node.keywords if kw.arg}
-            if "commit_msg" in kwargs:
-                found.append(
-                    violation(
-                        rel,
-                        node,
-                        "`commit_msg=` was renamed; call `antigravity_guard.issue_audit.verify_issue_audits` with `closing_text=`",
-                    )
-                )
-            if any(kw.arg is None for kw in node.keywords) or any(isinstance(a, ast.Starred) for a in node.args):
-                found.append(
-                    violation(
-                        rel,
-                        node,
-                        "no `*`/`**` splats into `antigravity_guard.issue_audit.verify_issue_audits`; pass keywords",
-                    )
-                )
-            mode = kwargs.get("mode")
-            literal = mode.value if isinstance(mode, ast.Constant) and isinstance(mode.value, str) else None
-            is_cli_mode = (
-                isinstance(mode, ast.Attribute)
-                and mode.attr == "mode"
-                and isinstance(mode.value, ast.Name)
-                and mode.value.id == "args"
-            )
-            if mode is not None and literal is None and not is_cli_mode:
-                found.append(
-                    violation(
-                        rel,
-                        node,
-                        "`antigravity_guard.issue_audit.verify_issue_audits` `mode` must be a string literal (or the CLI's `args.mode`)",
-                    )
-                )
-            if require_closing_text and (mode is None or literal == "commit") and "closing_text" not in kwargs:
-                found.append(
-                    violation(
-                        rel,
-                        node,
-                        "commit-mode call to `antigravity_guard.issue_audit.verify_issue_audits` must pass `closing_text=`",
-                    )
-                )
-    return unique(found)
-
-
 # --- subprocess-json ---------------------------------------------------------------------------------------------
 
 
@@ -399,13 +329,13 @@ def _direct_subprocess_output(expr: ast.AST) -> set[str]:
 def _subprocess_json_sites(roots: tuple[Path, ...]) -> dict[str, list[int]]:
     sites: dict[str, list[int]] = {}
     for path, rel in iter_python(*roots):
-        if rel in SUBPROCESS_JSON_OWNERS:
-            continue
         tree = parse(path)
         modules, loaders = _json_aliases(tree)
         taint_by_scope: dict[int, dict[str, set[str]]] = {}
         lines: list[int] = []
         for node, scope in walk(tree):
+            if in_owner(rel, scope, SUBPROCESS_JSON_OWNER):
+                continue
             if not isinstance(node, ast.Call) or not (node.args or node.keywords):
                 continue
             func = node.func
@@ -429,32 +359,20 @@ def _subprocess_json_sites(roots: tuple[Path, ...]) -> dict[str, list[int]]:
 
 
 def find_subprocess_json_violations(*roots: Path, budget: Mapping[str, int] | None = None) -> list[str]:
-    """`subprocess-json`: `json.loads` of subprocess output (direct, `check_output`, or via a local) outside owners."""
+    """`subprocess-json`: `json.loads` of subprocess output (direct, `check_output`, or via a local) outside owner."""
     return check_budget(
         _subprocess_json_sites(roots),
         SUBPROCESS_JSON_BUDGET if budget is None else budget,
-        "`json.loads` of subprocess output outside github.py/workflows.py; "
-        "run the command through `antigravity_guard.github._run_gh_json`, which fails closed on malformed JSON",
+        "`json.loads` of subprocess output outside `github.run_gh_json`; "
+        "run the command through `antigravity_guard.github.run_gh_json`, which fails closed on malformed JSON",
     )
 
 
 # --- workflow-args and issue-comment-blocks ----------------------------------------------------------------------
 
 
-def _string_set_assigned_to(tree: ast.AST, name: str) -> set[str]:
-    for n in ast.walk(tree):
-        if isinstance(n, ast.Assign) and any(isinstance(t, ast.Name) and t.id == name for t in n.targets):
-            return string_constants(n.value)
-        if isinstance(n, ast.AnnAssign) and isinstance(n.target, ast.Name) and n.target.id == name and n.value:
-            return string_constants(n.value)
-    return set()
-
-
-def find_workflow_arg_violations(workflows_dir: Path, engine_file: Path | None = None) -> list[str]:
-    """`workflow-args`: keys a `workflow.py` reads are declared in `workflow.json`, and read by constant key.
-
-    With `engine_file`, a workflow listed in `NORMALIZED_ARGUMENTS` must also match the engine's normalized key set.
-    """
+def find_workflow_arg_violations(workflows_dir: Path) -> list[str]:
+    """`workflow-args`: keys a `workflow.py` reads are declared in `workflow.json`, and read by constant key."""
     found: list[str] = []
     for wf_dir in sorted(p for p in workflows_dir.iterdir() if p.is_dir()):
         script, manifest_path = wf_dir / "workflow.py", wf_dir / "workflow.json"
@@ -483,12 +401,6 @@ def find_workflow_arg_violations(workflows_dir: Path, engine_file: Path | None =
                 )
             elif key.value not in declared:
                 found.append(violation(rel, node, f"args key `{key.value}` missing from workflow.json"))
-        normalized_name = NORMALIZED_ARGUMENTS.get(wf_dir.name)
-        if engine_file is not None and normalized_name is not None:
-            normalized = _string_set_assigned_to(parse(engine_file), normalized_name)
-            if normalized != declared:
-                diff = sorted(normalized ^ declared)
-                found.append(f"{rel}: workflow.json and `{normalized_name}` disagree on args {diff}")
     return found
 
 

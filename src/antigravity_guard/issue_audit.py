@@ -11,7 +11,7 @@ import re
 import sys
 from collections.abc import Callable
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal, overload
 
 from antigravity_guard import _git
 from antigravity_guard.skill_receipts import (
@@ -370,6 +370,32 @@ def _select_target_ledgers(
         else []
     )
     return list(dict.fromkeys([*active, *closed]))
+
+
+@overload
+def verify_issue_audits(
+    cwd: str | Path | None = None,
+    *,
+    issue_num: int | None = None,
+    mode: Literal["commit"] = ...,
+    closing_text: str,
+    transcript_path: str | Path | None = None,
+    verify_transcripts: bool = True,
+    extra_staged_paths: list[str] | None = None,
+) -> tuple[bool, str]: ...
+
+
+@overload
+def verify_issue_audits(
+    cwd: str | Path | None = None,
+    *,
+    issue_num: int | None = None,
+    mode: Literal["strict"],
+    closing_text: str = "",
+    transcript_path: str | Path | None = None,
+    verify_transcripts: bool = True,
+    extra_staged_paths: list[str] | None = None,
+) -> tuple[bool, str]: ...
 
 
 def verify_issue_audits(
