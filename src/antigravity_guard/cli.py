@@ -51,6 +51,7 @@ from antigravity_guard.telemetry import (
     parse_varints,
     verify_pr_telemetry,
 )
+from antigravity_guard.workflow_cli import add_workflow_parser, run_workflow_command
 
 __all__ = [
     "DEFAULT_TIMEOUT_SEC",
@@ -223,6 +224,7 @@ def _add_maintenance_commands(subparsers: argparse._SubParsersAction[argparse.Ar
     p_sync.add_argument("--repo-root", type=Path, default=None, help="Repository root containing plugin/")
     p_sync.add_argument("--clean-legacy", action="store_true", default=True, help="Remove legacy plugin dir")
 
+    add_workflow_parser(subparsers)
     subparsers.add_parser("version", help="Show version information")
 
 
@@ -505,6 +507,7 @@ def main() -> None:
         "hook-stop": lambda: (handle_stop_hook_cli(args.harness), 0)[1],
         "validate-plugin": lambda: _run_validate_plugin(args),
         "sync-plugin": lambda: _run_sync_plugin(args),
+        "workflow": lambda: run_workflow_command(args),
     }
     sys.exit(handlers[args.command]())
 
