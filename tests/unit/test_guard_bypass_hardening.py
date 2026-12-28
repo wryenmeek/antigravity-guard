@@ -557,7 +557,7 @@ def test_issue_audit_fails_closed_when_git_cannot_list_staged(tmp_path: Path) ->
     from antigravity_guard import issue_audit
 
     with patch("antigravity_guard.issue_audit._git_files", return_value=None):
-        ok, msg = issue_audit.verify_issue_audits(tmp_path, mode="commit", commit_msg="Closes #5")
+        ok, msg = issue_audit.verify_issue_audits(tmp_path, mode="commit", closing_text="Closes #5")
     assert not ok
     assert "git failed" in msg
 

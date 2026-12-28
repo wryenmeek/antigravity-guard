@@ -342,7 +342,7 @@ def _check_commit_gates(
     ok_issue, issue_msg = verify_issue_audits(
         trusted_cwd,
         mode="commit",
-        commit_msg=commit_msg_text or cmd_line,
+        closing_text=commit_msg_text or cmd_line,
         transcript_path=transcript_path,
         verify_transcripts=True,
         extra_staged_paths=extra_staged,
