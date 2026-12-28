@@ -29,7 +29,6 @@ from antigravity_guard.skill_receipts import (
 
 _NO_VERIFY_RE = re.compile(r"(?:^|\s)(?:--no-verify|-n)(?:\s|$)")
 _DASH_F_RE = re.compile(r"(?:^|\s)-F\s+(?:\"([^\"]+)\"|'([^']+)'|([^\s]+))")
-_REPO_FLAG_RE = re.compile(r"(?:-R|--repo)\s+([^\s]+)")
 _SHELL_OPS = frozenset({";", "&", "&&", "|", "||", "(", ")"})
 _ENV_ASSIGN_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*=")
 # Shell reserved words that can prefix a command in the same segment (`{ cd x; ...; }`, `if cd x`, `then cd x`, `! cmd`).
@@ -56,6 +55,8 @@ _GATE_GH_TIMEOUT_SEC = 8
 # outlives the manifest `timeout` (60s) is non-blocking (fail-open) in Claude Code, so the guard must deny before that.
 _MERGE_DEADLINE_SEC = 45
 _GIT_ARG_FLAGS = frozenset({"-C", "-c", "--git-dir", "--work-tree", "--namespace", "--super-prefix"})
+# Upper bound on the directories to look up for one merge after `cd` segments; more than this denies.
+_MAX_MERGE_DIRS = 6
 _MERGE_ABORT_FLAGS = frozenset({"--abort", "--continue", "--quit"})
 _ADD_WILDCARD_ARGS = frozenset({"-A", "--all", "-u", "--update", ".", ".."})
 
@@ -580,11 +581,94 @@ def _handle_push_hook(cmd_line: str, raw_cwd: str | None) -> dict[str, Any] | No
     }
 
 
-def _discover_repo_slug_for_merge(cmd_line: str, raw_cwd: str | None, repo_root: str | None) -> str | None:
-    """Resolves `owner/repo` from `--repo`/`-R` flag, payload CWD, or resolved repo_root."""
-    flag_match = _REPO_FLAG_RE.search(cmd_line)
-    if flag_match:
-        return flag_match.group(1).strip("\"' ,")
+def _gh_merge_repo_flag(merge_seg: list[str]) -> tuple[str | None, bool]:
+    """Returns `(repo, certain)` for the `-R`/`--repo` value that `gh` would use: the last one, in any spelling.
+
+    `certain` is False when the flag has no value or follows a `#`: the lexer cannot tell a comment from a quoted `#`.
+    """
+    value_flags = _GH_ARG_FLAGS | _GH_MERGE_VALUE_FLAGS
+    repo: str | None = None
+    after_hash = False
+    tokens = iter(merge_seg[1:])
+    for tok in tokens:
+        after_hash = after_hash or tok.startswith("#")
+        if tok == "--":
+            break
+        name, sep, value = _split_flag(tok, value_flags)
+        if name not in value_flags:
+            continue
+        if not sep:
+            value = next(tokens, "")
+        if name in {"-R", "--repo"}:
+            repo = value.strip("\"' ,")
+            if after_hash or not repo:
+                return None, False
+    return repo, True
+
+
+def _split_flag(tok: str, value_flags: frozenset[str]) -> tuple[str, bool, str]:
+    """Splits a token into `(flag, has_attached_value, value)`, including short clusters such as `-sRowner/repo`."""
+    if tok.startswith("--"):
+        name, sep, value = tok.partition("=")
+        return name, bool(sep), value
+    if tok.startswith("-"):
+        for idx, char in enumerate(tok[1:], start=1):
+            if f"-{char}" in value_flags:
+                value = tok[idx + 1 :]
+                return f"-{char}", bool(value), value.removeprefix("=")
+    return "", False, ""
+
+
+def _merge_url_slug(target: str | None) -> str | None:
+    """Returns the `[host/]owner/repo` of a PR URL selector, which `gh` prefers over `--repo`."""
+    match = _PR_URL_SLUG_RE.match(target or "")
+    if not match:
+        return None
+    host, slug = match.groups()
+    return slug if host.lower() == (os.getenv("GH_HOST") or "github.com").lower() else f"{host}/{slug}"
+
+
+def _merge_dirs(segments: list[list[str]], merge_seg: list[str], base: str) -> list[str] | None:
+    """Returns every directory that `merge_seg` can run in after the earlier `cd`/`pushd` segments.
+
+    A `cd` can fail or run in a subshell, so the directories before it stay candidates. None means that a target
+    cannot be resolved without running the command, or that there are too many candidates.
+    """
+    dirs = [base]
+    for seg in segments:
+        if seg is merge_seg:
+            break
+        if Path(seg[0]).name not in {"cd", "pushd"}:
+            continue
+        args = [t for t in seg[1:] if t != "--"] or ["~"]
+        joined = [_join_static_dir(cur, args[0]) for cur in dirs]
+        found = [d for d in joined if d is not None and resolve_trusted_cwd(d)]
+        if not found:
+            return None
+        dirs = list(dict.fromkeys(dirs + found))
+        if len(dirs) > _MAX_MERGE_DIRS:
+            return None
+    return dirs
+
+
+def _merge_dir_slug(dirs: list[str]) -> str | None:
+    """Returns the repository shared by all `dirs`, or None if they differ or one cannot be determined."""
+    slugs: set[str] = set()
+    for candidate in dirs:
+        trusted = resolve_trusted_cwd(candidate)
+        if trusted is None or not any((d / ".git").exists() for d in (Path(trusted), *Path(trusted).parents)):
+            continue  # `gh pr merge` cannot find a repository there, so it fails without merging
+        owner, name = _cli_mod().get_repo_owner_and_name(cwd=trusted, timeout=5)
+        if not (owner and name):
+            return None
+        slugs.add(f"{owner}/{name}")
+        if len(slugs) > 1:
+            return None
+    return slugs.pop() if len(slugs) == 1 else None
+
+
+def _discover_repo_slug_for_merge(raw_cwd: str | None, repo_root: str | None) -> str | None:
+    """Resolves `owner/repo` from the payload CWD or the resolved repo_root."""
     cli = _cli_mod()
     for candidate in (raw_cwd, repo_root):
         trusted = resolve_trusted_cwd(candidate)
@@ -593,6 +677,34 @@ def _discover_repo_slug_for_merge(cmd_line: str, raw_cwd: str | None, repo_root:
             if owner and name:
                 return f"{owner}/{name}"
     return None
+
+
+def _resolve_merge_repo(
+    cmd_line: str, segments: list[list[str]], merge_seg: list[str], raw_cwd: str | None, repo_root: str | None
+) -> tuple[str | None, bool]:
+    """Returns `(repo, certain)` for the repository that this one `gh pr merge` acts on, in the order `gh` uses."""
+    flag, certain = _gh_merge_repo_flag(merge_seg)
+    if not certain:
+        return None, False
+    target = _gh_merge_target(merge_seg)
+    url_slug = _merge_url_slug(target)
+    if url_slug:
+        return url_slug, True
+    if "://" in (target or ""):
+        return None, False
+    if flag:
+        return flag, True
+    if "GH_REPO" in cmd_line:
+        return None, False
+    if os.getenv("GH_REPO"):
+        return os.environ["GH_REPO"], True
+    base = raw_cwd or repo_root or ""
+    dirs = _merge_dirs(segments, merge_seg, base)
+    if dirs == [base]:
+        slug = _discover_repo_slug_for_merge(raw_cwd, repo_root)
+    else:
+        slug = _merge_dir_slug(dirs) if dirs else None
+    return slug, slug is not None
 
 
 def _check_merge_issue_audits(repo_root: str | None, payload: dict[str, Any]) -> dict[str, Any] | None:
@@ -615,9 +727,10 @@ def _check_merge_issue_audits(repo_root: str | None, payload: dict[str, Any]) ->
 
 
 _GH_MERGE_VALUE_FLAGS = frozenset(
-    {"-t", "-b", "-F", "--subject", "--body", "--body-file", "--match-head-commit", "--author-email"}
+    {"-t", "-b", "-F", "-A", "--subject", "--body", "--body-file", "--match-head-commit", "--author-email"}
 )
 _PR_URL_RE = re.compile(r"/pull/(\d+)(?:[/?#]|$)")
+_PR_URL_SLUG_RE = re.compile(r"https?://([^/]+)/([^/]+/[^/]+)/pull/\d+(?:[/?#]|$)", re.IGNORECASE)
 
 
 def _gh_merge_target(merge_seg: list[str]) -> str | None:
@@ -625,13 +738,17 @@ def _gh_merge_target(merge_seg: list[str]) -> str | None:
     gh = _gh_subcommand(merge_seg)
     if not gh or gh[:2] != ("pr", "merge"):
         return None
-    args = gh[2]
-    idx = 0
-    while idx < len(args):
-        if args[idx].startswith("-"):
-            idx += 2 if args[idx] in _GH_ARG_FLAGS | _GH_MERGE_VALUE_FLAGS else 1
-        else:
-            return args[idx]
+    value_flags = _GH_ARG_FLAGS | _GH_MERGE_VALUE_FLAGS
+    tokens = iter(gh[2])
+    for tok in tokens:
+        if tok == "--":
+            return next(tokens, None)
+        if tok.startswith("-"):
+            name, sep, _ = _split_flag(tok, value_flags)
+            if name in value_flags and not sep:
+                next(tokens, "")
+            continue
+        return tok
     return None
 
 
@@ -696,15 +813,25 @@ def _handle_merge_hook(
     raw_cwd: str | None,
     payload: dict[str, Any],
     merge_seg: list[str] | None = None,
+    segments: list[list[str]] | None = None,
 ) -> dict[str, Any] | None:
     """Enforces worktree safety, issue audit completion, and PR telemetry before merging."""
     denial, repo_root = _worktree_and_audit_denial(raw_cwd, payload)
     if denial is not None:
         return denial
-    if _gh_subcommand(merge_seg or []) is None:
+    if merge_seg is None or _gh_subcommand(merge_seg) is None:
         return None
-    repo_slug = _discover_repo_slug_for_merge(cmd_line, raw_cwd, repo_root)
-    pr_num = _resolve_gh_merge_pr_num(merge_seg or [], raw_cwd, repo_slug)
+    repo_slug, certain = _resolve_merge_repo(cmd_line, segments or [merge_seg], merge_seg, raw_cwd, repo_root)
+    if not certain:
+        return {
+            "decision": "deny",
+            "reason": (
+                "[ANTIGRAVITY MERGE GUARD BLOCKED]\n"
+                "Could not determine which repository `gh pr merge` acts on, so its telemetry cannot be verified.\n\n"
+                "Action Required: name the repository in each merge, e.g. `gh pr merge <N> --repo <owner>/<repo>`."
+            ),
+        }
+    pr_num = _resolve_gh_merge_pr_num(merge_seg, raw_cwd, repo_slug)
     if pr_num is None:
         return {
             "decision": "deny",
@@ -836,7 +963,7 @@ def _evaluate_pre_tool_payload(payload: dict[str, Any]) -> dict[str, Any]:
             return decision
     # Every merge in a chained command must pass its gates, not only the first.
     for merge_seg in _find_merge_segments(segments):
-        decision = _handle_merge_hook(cmd_line, raw_cwd, payload, merge_seg)
+        decision = _handle_merge_hook(cmd_line, raw_cwd, payload, merge_seg, segments)
         if decision is not None:
             return decision
     return rewrite or {"decision": "allow"}

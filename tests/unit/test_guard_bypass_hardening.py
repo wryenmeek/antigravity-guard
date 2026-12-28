@@ -166,6 +166,7 @@ def _merge_env(monkeypatch: pytest.MonkeyPatch, *, telemetry_ok: bool, resolved:
             return "o", "r"
 
     monkeypatch.setattr(hooks, "_cli_mod", lambda: _Cli)
+    monkeypatch.setattr(hooks, "resolve_trusted_cwd", lambda cwd: str(cwd) if cwd else None)
     monkeypatch.setattr(hooks, "resolve_git_context", lambda cwd: (str(cwd), False, "feat"))
     monkeypatch.setattr(hooks, "_check_merge_issue_audits", lambda root, payload: None)
     return checked
