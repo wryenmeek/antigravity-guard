@@ -64,6 +64,23 @@ def test_probes_agy_gh_and_git_but_never_infigraph(tmp_path: Path, monkeypatch: 
     assert "bob" not in str(fingerprint)
 
 
+def test_gh_probe_turns_off_gh_usage_data(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A newer `gh` writes a device ID and sends usage data even for `gh --version`; this fake acts the same way."""
+    device_id = tmp_path / "device-id"
+    gh = tmp_path / "bin" / "gh"
+    gh.parent.mkdir()
+    script = f'#!/bin/sh\n[ "$GH_TELEMETRY" = false ] || echo id > "{device_id}"\necho "gh version 2.91.0"\n'
+    gh.write_text(script, encoding="utf-8")
+    gh.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{gh.parent}{os.pathsep}{os.environ['PATH']}")
+    monkeypatch.delenv("GH_TELEMETRY", raising=False)
+    subprocess.run(["gh", "--version"], check=True, capture_output=True)
+    assert device_id.exists()
+    device_id.unlink()
+    assert env_fingerprint(tmp_path)["gh"] == "2.91.0"
+    assert not device_id.exists()
+
+
 @pytest.mark.parametrize("error", [FileNotFoundError("gh"), subprocess.TimeoutExpired("gh", 2)])
 def test_missing_or_slow_tools_are_unknown(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, error: Exception) -> None:
     def fail(*_args: Any, **kwargs: Any) -> NoReturn:

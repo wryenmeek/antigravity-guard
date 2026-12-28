@@ -16,6 +16,8 @@ from antigravity_guard.plugin_data import install_salt, resolve_plugin_data_dir,
 from antigravity_guard.plugin_sync import find_agy
 
 PROBE_TIMEOUT_SEC = 2
+# `gh` 2.91 and later sends usage data and writes a device ID even for `gh --version`. A local probe must do neither.
+_GH_QUIET_ENV = {"GH_TELEMETRY": "false", "DO_NOT_TRACK": "true"}
 _OS_FAMILIES = {"darwin": "macos", "linux": "linux", "win32": "windows", "cygwin": "windows"}
 _VERSION_RE = re.compile(r"\d{1,6}(?:\.\d{1,6}){1,3}")
 
@@ -41,7 +43,7 @@ def env_fingerprint(cwd: str | Path | None = None, *, hook_mode: bool = False) -
         **fingerprint,
         "python": python,
         "agy": _probe(_agy_version),
-        "gh": _probe(lambda: run_gh(["--version"], timeout=PROBE_TIMEOUT_SEC)),
+        "gh": _probe(lambda: run_gh(["--version"], timeout=PROBE_TIMEOUT_SEC, extra_env=_GH_QUIET_ENV)),
         "git": _probe(lambda: _git.run_git(root, "--version", timeout=PROBE_TIMEOUT_SEC)),
         "infigraph_dir": (Path(_git.resolve_common_repo_root(root)) / ".infigraph").is_dir(),
         "env_hash": env_hash,
