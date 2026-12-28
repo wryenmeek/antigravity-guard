@@ -46,7 +46,7 @@ _WRAPPER_ARG_FLAGS: dict[str, frozenset[str]] = {
 }
 _MAX_UNWRAP_DEPTH = 4
 _GH_ARG_FLAGS = frozenset({"-R", "--repo", "--hostname"})
-_GH_BOOL_FLAGS = frozenset({"-h", "--help", "--version"})
+_GH_GLOBAL_BOOL_FLAGS = frozenset({"-h", "--help", "--version"})
 _PROTECTED_BRANCHES = frozenset({"main", "master"})
 # Per-call `gh` budget for the merge gate, sized so the usual calls of one merge (PR view + 3 telemetry calls + repo slug)
 # fit in `_MERGE_DEADLINE_SEC`. Extra pages or fallbacks can still reach the deadline, which denies.
@@ -213,7 +213,12 @@ def _gh_command_index(tokens: list[str], idx: int) -> int | None:
             return None
         if tok and not tok.startswith("-"):
             return idx
-        takes_value = (tok.startswith("--") or len(tok) == 2) and "=" not in tok and tok not in _GH_BOOL_FLAGS
+        # Reuse `_split_flag` so short-flag clusters ending in a value flag (e.g. `-sR b/y`) consume their value.
+        name, sep, _ = _split_flag(tok, _GH_ARG_FLAGS)
+        if name in _GH_ARG_FLAGS:
+            idx += 1 if sep else 2
+            continue
+        takes_value = (tok.startswith("--") or len(tok) == 2) and "=" not in tok and tok not in _GH_GLOBAL_BOOL_FLAGS
         idx += 2 if takes_value else 1
     return None
 

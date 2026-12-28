@@ -178,6 +178,7 @@ def test_merge_from_unknown_repo_dir_or_no_cwd_is_denied(
         ("gh pr --repo=b/y merge 2", (2, "b/y")),
         ("gh pr -Rb/y merge 2", (2, "b/y")),
         ("gh pr -sRb/y merge 2", (2, "b/y")),
+        ("gh pr -sR b/y merge 2", (2, "b/y")),
         ("gh pr -R=b/y merge 2 -R a/x", (2, "a/x")),
         ("gh -R b/y pr merge 2", (2, "b/y")),
         ("gh pr -t subject merge 2", (2, "o/one")),
