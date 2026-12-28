@@ -32,6 +32,7 @@ def fake_home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     monkeypatch.setenv("HOME", str(home))
     monkeypatch.setenv("USERPROFILE", str(home))
     monkeypatch.delenv("AGY_BIN", raising=False)
+    monkeypatch.setattr(plugin_sync.shutil, "which", lambda _name: None)
     return home
 
 
