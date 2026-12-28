@@ -14,7 +14,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, NamedTuple
 
-from antigravity_guard import claude_usage, skill_receipts
+from antigravity_guard import _transcripts, claude_usage
 
 RECEIPT_START = "<!-- ANTIGRAVITY-TELEMETRY-RECEIPT-START"
 RECEIPT_END = "ANTIGRAVITY-TELEMETRY-RECEIPT-END -->"
@@ -643,7 +643,7 @@ def _discover_child_sessions(
         for root in roots:
             transcript = Path(os.path.expanduser(root)) / cid / ".system_generated" / "logs" / "transcript.jsonl"
             if transcript.is_file():
-                discovered.update(skill_receipts._extract_child_subagent_ids(transcript))
+                discovered.update(_transcripts.child_subagent_ids(transcript))
                 break
     return sorted(discovered - direct_lower)
 

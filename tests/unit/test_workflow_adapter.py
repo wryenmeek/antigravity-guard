@@ -139,6 +139,10 @@ def test_provenance_requires_matching_harness_tagged_evidence(repo):
     ag = WorkflowSession(repo, harness="antigravity", mode="run_workflow")
     with pytest.raises(WorkflowProtocolError, match="Antigravity UUID"):
         ag.submit(state.run_id, _result(request, harness="antigravity", agent_id=CLAUDE_ID))
+    # Any 36 hex digits and dashes, or a UUID of another version, is not an Antigravity UUIDv4.
+    for bad_id in ("-" * 36, "11111111-2222-1333-8444-555555555555"):
+        with pytest.raises(WorkflowProtocolError, match="Antigravity UUID"):
+            ag.submit(state.run_id, _result(request, harness="antigravity", agent_id=bad_id))
 
 
 def test_resume_from_linked_worktree_without_tracked_files(repo, tmp_path):
