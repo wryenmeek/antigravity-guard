@@ -9,8 +9,7 @@ Ratchets, by name:
   `_run_git` / `_clean_env` / `_cli_mod` helpers (`find_architecture_violations`).
 - `commit-message-join`: only `telemetry.commit_message_text` joins `messageHeadline` and `messageBody`.
 - `untrusted-wording`: the untrusted-data framing lives only in `workflows._untrusted_note`.
-- `verify-issue-audits-calls`: call shape of `issue_audit.verify_issue_audits`.
-- `subprocess-json`: `json.loads` of subprocess output stays in `github.py` / `workflows.py`.
+- `subprocess-json`: `json.loads` of subprocess output routes through `github.run_gh_json` (remaining sites budgeted).
 - `workflow-args`: Bundled Workflow `args` keys are declared in `workflow.json`.
 - `issue-comment-blocks`: workflow scripts embed issue comments through the shared `wf.*_block` helpers.
 - `private-helper-test-calls`: direct test calls to `antigravity_guard` private helpers.
