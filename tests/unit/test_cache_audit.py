@@ -18,6 +18,7 @@ from tests.conftest import (
     FixtureTurn,
     create_turns_db,
     encode_length_delimited,
+    encode_packed_varints,
     encode_timestamp,
     encode_varint_field,
 )
@@ -207,22 +208,35 @@ def test_messages_that_cannot_be_matched_are_reported_not_guessed(home: Path) ->
     assert session["system_message_prefix_busts"] == session["system_message_short_gap_misses"] == 0
 
 
-def test_turn_timestamp_is_found_by_message_shape(home: Path) -> None:
-    """The earliest timestamp of the request wins; repeated (prompt history) and implausible ones are ignored."""
+def test_turn_timestamp_is_resolved_from_steps_metadata(home: Path) -> None:
+    """Turn start time comes from the earliest `steps.metadata` field 1 referenced by `gen_metadata.data` field 2."""
+    import contextlib
+    import sqlite3
 
-    def row(uncached: int, cached: int, extra: bytes) -> bytes:
+    def row(uncached: int, cached: int, step_indices: list[int]) -> bytes:
         usage = encode_varint_field(2, uncached) + encode_varint_field(5, cached)
-        return encode_length_delimited(1, encode_length_delimited(4, usage) + extra)
+        return encode_length_delimited(1, encode_length_delimited(4, usage)) + encode_length_delimited(
+            2, encode_packed_varints(step_indices)
+        )
 
-    history = encode_length_delimited(2, encode_length_delimited(1, encode_timestamp(T0 - 9_000)))
-    far_future = encode_length_delimited(12, encode_timestamp(8_000_000_000))
-    finished = encode_length_delimited(11, encode_timestamp(T0 + 640.25))
-    started = encode_length_delimited(9, encode_length_delimited(4, encode_timestamp(T0 + 600.5)))
-    rows: list[FixtureTurn | bytes] = [
-        FixtureTurn(uncached=0, cached=100_000, started_at=T0),
-        row(90_000, 20_000, history + history + far_future + finished + started),
-    ]
-    matched = _audit_one(home, rows, [_message(T0 + 600.25)])
+    db_path = _write_db(
+        home,
+        [
+            FixtureTurn(uncached=0, cached=100_000, started_at=T0),
+            row(90_000, 20_000, [10, 11]),
+        ],
+    )
+    with contextlib.closing(sqlite3.connect(db_path)) as conn:
+        conn.executemany(
+            "INSERT INTO steps (idx, metadata) VALUES (?, ?)",
+            [
+                (10, encode_length_delimited(1, encode_timestamp(T0 + 600.5))),
+                (11, encode_length_delimited(1, encode_timestamp(T0 + 640.25))),
+            ],
+        )
+        conn.commit()
+    _write_transcript(home, [_message(T0 + 600.25)])
+    matched = audit_cache(session_id=CID)["sessions"][0]
     assert matched["system_message_prefix_busts"] == 1
     _write_transcript(home, [_message(T0 + 601)])
     assert audit_cache(session_id=CID)["totals"]["system_messages_unmatched"] == 1

@@ -59,7 +59,12 @@ def encode_timestamp(epoch: float) -> bytes:
     return encode_varint_field(1, seconds) + (encode_varint_field(2, nanos) if nanos else b"")
 
 
-def encode_turn(turn: FixtureTurn) -> bytes:
+def encode_packed_varints(values: Sequence[int]) -> bytes:
+    """Encodes a sequence of integers into a packed protobuf varint payload."""
+    return b"".join(encode_varint(v) for v in values)
+
+
+def encode_turn(turn: FixtureTurn, step_index: int | None = None) -> bytes:
     """Encodes one `gen_metadata` protobuf row."""
     f4_bytes = (
         encode_varint_field(2, turn.uncached)
@@ -68,20 +73,33 @@ def encode_turn(turn: FixtureTurn) -> bytes:
         + encode_varint_field(10, turn.candidates)
     )
     f1_bytes = encode_length_delimited(4, f4_bytes)
-    if turn.started_at is not None:
-        f1_bytes += encode_length_delimited(9, encode_length_delimited(4, encode_timestamp(turn.started_at)))
     if turn.model is not None:
         f1_bytes += encode_length_delimited(19, turn.model.encode("utf-8"))
-    return encode_length_delimited(1, f1_bytes)
+    payload = encode_length_delimited(1, f1_bytes)
+    if step_index is not None:
+        payload += encode_length_delimited(2, encode_packed_varints([step_index]))
+    return payload
 
 
 def create_turns_db(db_path: Path, rows: Sequence[FixtureTurn | bytes]) -> Path:
     """Creates a real Antigravity SQLite conversation database with one row per turn (raw bytes stored as is)."""
     db_path.parent.mkdir(parents=True, exist_ok=True)
-    blobs = [encode_turn(row) if isinstance(row, FixtureTurn) else row for row in rows]
+    blobs: list[bytes] = []
+    step_rows: list[tuple[int, bytes]] = []
+    for idx, row in enumerate(rows):
+        if isinstance(row, FixtureTurn):
+            step_idx = idx if row.started_at is not None else None
+            blobs.append(encode_turn(row, step_index=step_idx))
+            if row.started_at is not None:
+                step_rows.append((idx, encode_length_delimited(1, encode_timestamp(row.started_at))))
+        else:
+            blobs.append(row)
     with contextlib.closing(sqlite3.connect(db_path)) as conn:
         conn.execute("CREATE TABLE IF NOT EXISTS gen_metadata (idx INTEGER, data BLOB)")
         conn.executemany("INSERT INTO gen_metadata (idx, data) VALUES (?, ?)", enumerate(blobs))
+        if step_rows:
+            conn.execute("CREATE TABLE IF NOT EXISTS steps (idx INTEGER, metadata BLOB)")
+            conn.executemany("INSERT INTO steps (idx, metadata) VALUES (?, ?)", step_rows)
         conn.commit()
     return db_path
 

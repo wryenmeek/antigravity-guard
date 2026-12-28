@@ -29,6 +29,7 @@ class ClaudeSpend(NamedTuple):
 
 
 _METADATA_SQL = "SELECT idx, data FROM gen_metadata ORDER BY idx"
+_STEPS_SQL = "SELECT idx, metadata FROM steps ORDER BY idx"
 _SESSION_ID_RE = re.compile(r"Antigravity-Session-ID:\s*([a-f0-9\-]{36})", re.IGNORECASE)
 _EXTERNAL_SESSION_RE = re.compile(
     r"^(?P<prefix>Claude|External)-Session-ID:\s*(?P<sid>[a-zA-Z0-9._\-]{4,128})(?:\s+\((?P<tool>[^)]+)\))?",
@@ -762,18 +763,46 @@ def _proto_timestamp(value: Any) -> float | None:
     return seconds + nanos / 1_000_000_000
 
 
-def _row_started_at(blob: bytes) -> float | None:
-    """Finds a turn's start time: the earliest `Timestamp` in the request metadata, up to one message deep.
+def _unpack_varints(data: bytes) -> list[int]:
+    """Unpacks a protobuf packed-varint payload into a list of integers."""
+    values: list[int] = []
+    pos = 0
+    limit = len(data)
+    while pos < limit:
+        val, pos = _read_varint(data, pos)
+        values.append(val)
+    return values
 
-    The runtime publishes no field number for it, so the message shape identifies it. Repeated fields hold prompt
-    history, whose timestamps belong to earlier turns, and are skipped.
-    """
-    request = parse_varints(blob).get(1)
-    if not isinstance(request, bytes):
+
+def _fetch_step_timestamps(db_path: Path) -> dict[int, float]:
+    """Reads step start timestamps from `steps.metadata` field 1; returns empty dict if unavailable."""
+    timestamps: dict[int, float] = {}
+    with contextlib.suppress(sqlite3.Error):
+        uri = f"file:{db_path.as_posix()}?mode=ro"
+        with contextlib.closing(sqlite3.connect(uri, uri=True)) as conn:
+            cursor = conn.cursor()
+            cursor.execute(_STEPS_SQL)
+            for idx, metadata in cursor.fetchall():
+                if not isinstance(idx, int) or not isinstance(metadata, bytes):
+                    continue
+                with contextlib.suppress(TypeError, ValueError, KeyError):
+                    ts = _proto_timestamp(parse_varints(metadata).get(1))
+                    if ts is not None:
+                        timestamps[idx] = ts
+    return timestamps
+
+
+def _row_started_at(blob: bytes, step_timestamps: dict[int, float] | None = None) -> float | None:
+    """Finds a turn's start time from `gen_metadata.data` field 2 (packed step indices) and `steps.metadata` field 1."""
+    if not step_timestamps:
         return None
-    values = [v for v in parse_varints(request).values() if isinstance(v, bytes)]
-    nested = [inner for v in values for inner in parse_varints(v).values()]
-    return min((ts for v in (*values, *nested) if (ts := _proto_timestamp(v)) is not None), default=None)
+    step_field = parse_varints(blob).get(2)
+    if not isinstance(step_field, bytes):
+        return None
+    with contextlib.suppress(TypeError, ValueError):
+        step_indices = _unpack_varints(step_field)
+        return min((step_timestamps[i] for i in step_indices if i in step_timestamps), default=None)
+    return None
 
 
 def _load_turns(db_path: Path) -> list[_Turn] | None:
@@ -781,6 +810,7 @@ def _load_turns(db_path: Path) -> list[_Turn] | None:
     rows = _fetch_metadata_rows(db_path)
     if rows is None:
         return None
+    step_timestamps = _fetch_step_timestamps(db_path)
     turns: list[_Turn] = []
     for _idx, data in rows:
         if not isinstance(data, bytes):
@@ -788,7 +818,7 @@ def _load_turns(db_path: Path) -> list[_Turn] | None:
         with contextlib.suppress(TypeError, ValueError):
             uncached, cached, _thoughts, _candidates, model = _decode_row_metrics(data)
             if uncached + cached > 0:
-                turns.append(_Turn(uncached, cached, model, _row_started_at(data)))
+                turns.append(_Turn(uncached, cached, model, _row_started_at(data, step_timestamps)))
     return turns
 
 
