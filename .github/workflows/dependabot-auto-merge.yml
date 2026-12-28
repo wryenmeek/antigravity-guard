@@ -1,7 +1,7 @@
 # Merges Dependabot patch updates, but only after every other CI check on the
 # PR has finished and passed.
 #
-# - Only PRs opened by Dependabot from this repository.
+# - Only open PRs opened by Dependabot from this repository.
 # - Only patch updates: every "update-type" line in Dependabot's commit message
 #   must be version-update:semver-patch. A grouped PR that holds a minor or
 #   major update is left for a person.
@@ -37,6 +37,7 @@ jobs:
   automerge:
     name: dependabot-auto-merge
     if: >-
+      github.event.pull_request.state == 'open' &&
       github.event.pull_request.user.login == 'dependabot[bot]' &&
       github.event.pull_request.head.repo.full_name == github.repository
     runs-on: ubuntu-latest
@@ -112,8 +113,8 @@ jobs:
             exit 0
           fi
 
-          if gh api -X PUT "repos/$REPO/pulls/$PR/merge" -f merge_method=squash -f sha="$SHA" >/dev/null; then
+          if out=$(gh api -X PUT "repos/$REPO/pulls/$PR/merge" -f merge_method=squash -f sha="$SHA" 2>&1); then
             summary "Merged #$PR after all CI checks passed."
           else
-            summary "All CI checks passed, but GitHub did not allow the merge (for example, a required review is missing). This runs again when a review is submitted."
+            summary "All CI checks passed, but GitHub did not allow the merge: ${out//$'\n'/ }. If a review is required, this runs again when one is submitted."
           fi
