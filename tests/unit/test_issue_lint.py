@@ -408,7 +408,7 @@ def test_lint_issues_batch_all_ready_non_empty_uses_github_adapter(tmp_path: Pat
 def test_github_gh_adapter_enforces_timeout_15_and_strips_git_hook_env(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Positive test: github._run_gh_json passes timeout=15 and strips _GIT_HOOK_ENV_VARS."""
+    """Positive test: github.run_gh_json passes timeout=15 and strips _GIT_HOOK_ENV_VARS."""
     monkeypatch.setenv("GIT_DIR", "/tmp/fake-git-dir")
     monkeypatch.setenv("GIT_WORK_TREE", "/tmp/fake-work-tree")
     captured: dict[str, object] = {}
