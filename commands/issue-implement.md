@@ -1,0 +1,11 @@
+---
+description: Implement an unblocked ready-for-agent issue in an isolated worktree and open a PR
+argument-hint: '[canonical workflow arguments as JSON, e.g. {"issue": 123}]'
+allowed-tools: Bash(antigravity-guard workflow:*), Task
+---
+
+# `issue-implement` Bundled Workflow (Claude Code adapter)
+
+Follow the shared runner protocol in [docs/workflow-runner.md](../docs/workflow-runner.md) with:
+- **Workflow ID:** `issue-implement`
+- **Subagent:** one implementer subagent in the worktree, then read-only review and AC audit subagents using the Task tool.

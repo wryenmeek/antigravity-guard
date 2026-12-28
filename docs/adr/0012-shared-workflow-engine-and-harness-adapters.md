@@ -20,9 +20,11 @@ A required capability that is unavailable in a Harness mode fails closed with an
 
 The four existing Bundled Workflow identifiers and Antigravity argument contracts remain compatible. Delivery starts with read-only PR triage, then proceeds through issue-readiness audit, pre-commit review, and issue implementation. Commit, push, and PR actions continue to honor the active Harness's permission controls and must be safe to recover without repeating completed external effects.
 
-## Initial implementation scope
+## Implementation scope
 
-The first PR-triage slice introduces the versioned request/result protocol, state transition and persistence primitives, and shared argument, prompt, and result validation used by the existing Antigravity Bundled Workflow. It does not yet route execution through the shared engine or `WorkflowRunStore`, provide a Claude Code adapter, or certify cross-harness parity. Those remain subsequent implementation and certification work under issue #136.
+The shared engine (`workflow_engine`) owns the versioned request/result protocol, canonical arguments, `Phase` metadata (`mutates`, `validate`) on `WorkflowSpec`, run state, and `WorkflowRunStore` for all four Bundled Workflows. `workflow_adapter` is the single host-adapter seam: it declares per-(Harness, mode) capabilities, fails closed on missing ones, corroborates child evidence through the existing `Corroborator` registry (explicit `harness` tag; Antigravity UUIDv4 `subagent_conversation_id` is never populated from Claude IDs), delegates schema validation to `WorkflowSpec.phase(...)`, and refuses to reissue or complete mutation phases (`commit`, `push`, `pr`) without a `verified` outcome. Claude Code reaches it through `antigravity-guard workflow` and the `commands/` entry points (documented in `docs/workflow-runner.md`); Antigravity `pr-triage` now drives `WorkflowSession` directly, while the remaining three `run_workflow` scripts are tracked for follow-up migration.
+
+Host-scoped exceptions are declared per workflow via `WorkflowSpec.host_scoped_reason`; none of the four current workflows needs one. Support claims in the matrix (`antigravity-guard workflow matrix`) are capability declarations, not certification: real installed-host certification per Claude mode and workflow remains tracked under #75 and has not been inferred from these tests.
 
 ## Consequences
 

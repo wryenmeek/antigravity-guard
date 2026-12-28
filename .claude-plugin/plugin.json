@@ -9,5 +9,6 @@
   "skills": "./plugin/skills",
   "homepage": "https://github.com/wryenmeek/antigravity-guard",
   "repository": "https://github.com/wryenmeek/antigravity-guard",
-  "license": "MIT"
+  "license": "MIT",
+  "commands": "./commands"
 }
