@@ -256,6 +256,25 @@ def test_get_scoped_staged_diff_inline_and_truncated(tmp_path: Path) -> None:
     assert "a.py | 500" in out
 
 
+def test_get_scoped_staged_diff_survives_undecodable_files(tmp_path: Path) -> None:
+    _git(tmp_path, "init", "-q")
+    # No NUL byte, so git diffs it as text; 0xe2 followed by an ASCII byte is not valid UTF-8.
+    (tmp_path / "sample.pdf").write_bytes(b"%PDF-1.7\n\xe2(\xcf\xd3\nendobj\n")
+    (tmp_path / "sample.docx").write_bytes(b"PK\x03\x04\x00\x00\xe2(\x00")
+    (tmp_path / "notes.md").write_text("caf\u00e9 notes\n", encoding="utf-8")
+    _git(tmp_path, "add", ".")
+
+    files = ["notes.md", "sample.docx", "sample.pdf"]
+    diff = wf.get_scoped_staged_diff(tmp_path, files)
+    assert "+caf\u00e9 notes" in diff
+    assert "Binary files /dev/null and b/sample.docx differ" in diff
+    assert "+\ufffd(" in diff and "+endobj" in diff
+
+    truncated = wf.get_scoped_staged_diff(tmp_path, files, max_chars=40)
+    assert "Diff truncated" in truncated
+    assert all(name in truncated for name in files)
+
+
 def test_run_pre_review_checks_fail_fast(tmp_path: Path) -> None:
     results = wf.run_pre_review_checks(
         tmp_path,

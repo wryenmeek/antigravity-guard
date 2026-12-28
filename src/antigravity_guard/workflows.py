@@ -340,10 +340,15 @@ def _apply_skill_rule(
 
 
 def get_scoped_staged_diff(repo_path: Path, files: list[str], *, max_chars: int = 24000, timeout_sec: int = 20) -> str:
-    """Return inline staged diff for `files`, falling back to `--stat` if over `max_chars`."""
+    """Return inline staged diff for `files`, falling back to `--stat` if over `max_chars`.
+
+    Git can treat a PDF or a legacy-encoded file as text, so bytes that do not decode become U+FFFD.
+    """
     if not files:
         return ""
-    diff_text = _git.run_git_stdout(repo_path, "diff", "--cached", "--", *files, timeout=timeout_sec) or ""
+    diff_text = (
+        _git.run_git_stdout(repo_path, "diff", "--cached", "--", *files, timeout=timeout_sec, errors="replace") or ""
+    )
     if len(diff_text) <= max_chars:
         return diff_text
     stat_text = _git.run_git_stdout(repo_path, "diff", "--cached", "--stat", "--", *files, timeout=timeout_sec) or ""
