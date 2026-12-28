@@ -1,6 +1,6 @@
 ---
 name: antigravity-guard
-description: Antigravity Guard CLI and Bundled Workflows. Use when recording or verifying commit/skill receipts, auditing issue completion or readiness, posting or verifying PR token spend telemetry, syncing the plugin, or running multi-PR triage, staged pre-commit multi-skill review, batch issue readiness audits, or ready-for-agent issue implementation.
+description: Antigravity Guard CLI and Bundled Workflows. Use when recording or verifying commit/skill receipts, auditing issue completion or readiness, posting or verifying PR token spend telemetry, diagnosing local prompt-cache busts, syncing the plugin, or running multi-PR triage, staged pre-commit multi-skill review, batch issue readiness audits, or ready-for-agent issue implementation.
 ---
 
 # Antigravity Guard & Provenance Gate
@@ -18,6 +18,12 @@ antigravity-guard post --pr <PR_NUMBER> [--repo owner/repo] [--timeout 60]
 ```bash
 antigravity-guard verify --pr <PR_NUMBER> [--post-status] [--pending-when-missing-report] [--ignore-unresolved-comments] [--verify-issue-audits] [--verify-skill-receipts [--trusted-base-ref REF]] [--repo owner/repo] [--timeout 60]
 ```
+
+#### Diagnose Local Prompt-Cache Busts
+```bash
+antigravity-guard cache-audit [--days 14] [--session UUID] [--json]
+```
+Attributes busts in recent local sessions to model switches and `SYSTEM_MESSAGE` wakeups. Read-only; it changes no Telemetry Receipt. If `system_messages_unmatched` or `turns_without_timestamp` is high, treat the wakeup counters as a lower bound.
 
 ### 3. Verify Local Skill Receipts, Issue Completion Ledgers & Triage Readiness
 ```bash

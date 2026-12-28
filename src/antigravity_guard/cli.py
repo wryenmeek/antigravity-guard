@@ -39,12 +39,15 @@ from antigravity_guard.skill_audit import audit_skills, format_audit_report, ini
 from antigravity_guard.skill_discovery import discover_skills, format_discovery_report
 from antigravity_guard.skill_receipts import verify_skills
 from antigravity_guard.telemetry import (
+    DEFAULT_CACHE_AUDIT_DAYS,
     DEFAULT_TIMEOUT_SEC,
     RECEIPT_END,
     RECEIPT_START,
+    audit_cache,
     calc_usd_cost,
     commit_message_text,
     extract_session_ids_from_text,
+    format_cache_audit,
     generate_and_post_telemetry,
     get_session_telemetry,
     is_missing_report,
@@ -131,6 +134,27 @@ def _add_pr_commands(subparsers: argparse._SubParsersAction[argparse.ArgumentPar
         help="With --verify-skill-receipts, also enforce REF's Enforcement Gates that this change weakens or removes",
     )
     p_ver.add_argument("--timeout", type=int, default=DEFAULT_TIMEOUT_SEC, help="Subprocess timeout in seconds")
+
+
+def _positive_int(raw: str) -> int:
+    value = int(raw)
+    if value < 1:
+        raise argparse.ArgumentTypeError("must be 1 or more")
+    return value
+
+
+def _add_cache_audit_command(subparsers: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
+    p_cache = subparsers.add_parser(
+        "cache-audit", help="Attribute local prompt-cache busts to model switches and SYSTEM_MESSAGE wakeups"
+    )
+    p_cache.add_argument(
+        "--days",
+        type=_positive_int,
+        default=DEFAULT_CACHE_AUDIT_DAYS,
+        help="Audit sessions written in the last DAYS days (default: 14; ignored with --session)",
+    )
+    p_cache.add_argument("--session", type=str, default=None, metavar="UUID", help="Audit only this session")
+    p_cache.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON output")
 
 
 def _add_gate_commands(subparsers: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
@@ -233,6 +257,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Antigravity Guard CLI")
     subparsers = parser.add_subparsers(dest="command", required=True)
     _add_pr_commands(subparsers)
+    _add_cache_audit_command(subparsers)
     _add_gate_commands(subparsers)
     _add_maintenance_commands(subparsers)
     return parser
@@ -335,6 +360,14 @@ def _run_verify(args: argparse.Namespace) -> int:
     stream = sys.stdout if passed else sys.stderr
     stream.write(full_msg + "\n")
     return 0 if passed else 1
+
+
+def _run_cache_audit(args: argparse.Namespace) -> int:
+    import json
+
+    report = audit_cache(args.days, args.session)
+    print(json.dumps(report, indent=2) if args.as_json else format_cache_audit(report))
+    return 0
 
 
 def _run_verify_skills(args: argparse.Namespace) -> int:
@@ -496,6 +529,7 @@ def main() -> None:
         "prune": lambda: (prune_merged_branches_and_worktrees(args.cwd, quiet=args.quiet), 0)[1],
         "post": lambda: 0 if generate_and_post_telemetry(args.pr, args.repo, timeout=args.timeout) else 1,
         "verify": lambda: _run_verify(args),
+        "cache-audit": lambda: _run_cache_audit(args),
         "verify-skills": lambda: _run_verify_skills(args),
         "verify-issue": lambda: _run_verify_issue(args),
         "lint-issue": lambda: _run_lint_issue(args),

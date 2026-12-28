@@ -628,23 +628,29 @@ def _estimate_claude_sessions(external_sessions: list[dict[str, str]]) -> Claude
     return ClaudeSpend(found, source)
 
 
+def _find_transcript(cid: str, brain_dirs: tuple[str, ...] | None = None) -> Path | None:
+    """Locates a session's `transcript.jsonl` for a validated session ID (`ANTIGRAVITY_BRAIN_DIR` overrides roots)."""
+    if not _UUID_SAFE_RE.match(cid):
+        return None
+    env_dir = os.getenv("ANTIGRAVITY_BRAIN_DIR", "").strip()
+    for root in brain_dirs or ((env_dir,) if env_dir else _DEFAULT_BRAIN_DIRS):
+        transcript = Path(os.path.expanduser(root)) / cid / ".system_generated" / "logs" / "transcript.jsonl"
+        if transcript.is_file():
+            return transcript
+    return None
+
+
 def _discover_child_sessions(
     direct_session_ids: set[str],
     brain_dirs: tuple[str, ...] | None = None,
 ) -> list[str]:
     """Discovers `invoke_subagent` and `run_workflow` child UUIDs from parent session transcripts."""
-    env_dir = os.getenv("ANTIGRAVITY_BRAIN_DIR", "").strip()
-    roots = brain_dirs or ((env_dir,) if env_dir else _DEFAULT_BRAIN_DIRS)
     direct_lower = {cid.lower() for cid in direct_session_ids}
     discovered: set[str] = set()
     for cid in sorted(direct_lower):
-        if not _UUID_SAFE_RE.match(cid):
-            continue
-        for root in roots:
-            transcript = Path(os.path.expanduser(root)) / cid / ".system_generated" / "logs" / "transcript.jsonl"
-            if transcript.is_file():
-                discovered.update(skill_receipts._extract_child_subagent_ids(transcript))
-                break
+        transcript = _find_transcript(cid, brain_dirs)
+        if transcript is not None:
+            discovered.update(skill_receipts._extract_child_subagent_ids(transcript))
     return sorted(discovered - direct_lower)
 
 
@@ -702,3 +708,231 @@ def generate_and_post_telemetry(
         return False
     print(f"Successfully posted verified telemetry report with receipt to PR #{pr_num} ({res.stdout.strip()})")
     return True
+
+
+# --- cache-audit: local diagnostics only, never part of the PR Telemetry Receipt (ADR-0002) ---
+
+CACHE_AUDIT_SCHEMA_VERSION = 1
+DEFAULT_CACHE_AUDIT_DAYS = 14
+_PREFIX_ONLY_MAX_CACHED = 35_000
+_WARM_PRIOR_MIN_PROMPT = 50_000
+_SHORT_GAP_SEC = 60
+_SHORT_GAP_CACHED_RATIO = 0.5
+# A protobuf `Timestamp`: field 1 = epoch seconds (a 5-byte varint for any current date), optional field 2 = nanos.
+_PROTO_TIMESTAMP_RE = re.compile(rb"\x08[\x80-\xff]{4}[\x00-\x7f](?:\x10[\x80-\xff]{0,4}[\x00-\x7f])?", re.DOTALL)
+_MIN_TURN_EPOCH = datetime(2020, 1, 1, tzinfo=UTC).timestamp()
+_MAX_TURN_EPOCH = datetime(2100, 1, 1, tzinfo=UTC).timestamp()
+_CACHE_BUST_COUNTERS = (
+    "model_switch_uncached_tokens",
+    "model_switch_full_misses",
+    "model_switch_partial_misses",
+    "system_message_prefix_busts",
+    "system_message_short_gap_misses",
+)
+_CACHE_AUDIT_COUNTERS = (
+    "turns",
+    "turns_without_timestamp",
+    "system_messages",
+    "system_messages_unmatched",
+    *_CACHE_BUST_COUNTERS,
+)
+
+
+class _Turn(NamedTuple):
+    """One model request with recorded prompt usage."""
+
+    uncached: int
+    cached: int
+    model: str | None
+    started_at: float | None
+
+    @property
+    def prompt(self) -> int:
+        return self.uncached + self.cached
+
+
+def _proto_timestamp(value: Any) -> float | None:
+    """Epoch seconds when `value` is exactly one plausible protobuf `Timestamp` message, else None."""
+    if not isinstance(value, bytes) or not _PROTO_TIMESTAMP_RE.fullmatch(value):
+        return None
+    fields = parse_varints(value)
+    seconds, nanos = fields[1], fields.get(2, 0)
+    if not (_MIN_TURN_EPOCH <= seconds < _MAX_TURN_EPOCH and nanos < 1_000_000_000):
+        return None
+    return seconds + nanos / 1_000_000_000
+
+
+def _row_started_at(blob: bytes) -> float | None:
+    """Finds a turn's start time: the earliest `Timestamp` in the request metadata, up to one message deep.
+
+    The runtime publishes no field number for it, so the message shape identifies it. Repeated fields hold prompt
+    history, whose timestamps belong to earlier turns, and are skipped.
+    """
+    request = parse_varints(blob).get(1)
+    if not isinstance(request, bytes):
+        return None
+    values = [v for v in parse_varints(request).values() if isinstance(v, bytes)]
+    nested = [inner for v in values for inner in parse_varints(v).values()]
+    return min((ts for v in (*values, *nested) if (ts := _proto_timestamp(v)) is not None), default=None)
+
+
+def _load_turns(db_path: Path) -> list[_Turn] | None:
+    """Reads a session's turns in order, leaving out rows that are corrupt or record no prompt usage."""
+    rows = _fetch_metadata_rows(db_path)
+    if rows is None:
+        return None
+    turns: list[_Turn] = []
+    for _idx, data in rows:
+        if not isinstance(data, bytes):
+            continue
+        with contextlib.suppress(TypeError, ValueError):
+            uncached, cached, _thoughts, _candidates, model = _decode_row_metrics(data)
+            if uncached + cached > 0:
+                turns.append(_Turn(uncached, cached, model, _row_started_at(data)))
+    return turns
+
+
+def _transcript_epoch(entry: dict[str, Any]) -> float | None:
+    """Epoch seconds of a transcript entry; a missing, malformed, or zone-less time is unusable."""
+    with contextlib.suppress(TypeError, ValueError):
+        parsed = datetime.fromisoformat(entry.get("created_at") or entry.get("timestamp") or "")
+        return parsed.timestamp() if parsed.tzinfo else None
+    return None
+
+
+def _system_message_times(transcript: Path) -> list[float | None]:
+    """The time of each `SYSTEM_MESSAGE` transcript entry, or None where the entry has no usable time."""
+    times: list[float | None] = []
+    with contextlib.suppress(OSError), transcript.open(encoding="utf-8", errors="ignore") as fh:
+        for line in fh:
+            if "SYSTEM_MESSAGE" not in line:
+                continue
+            with contextlib.suppress(json.JSONDecodeError):
+                entry = json.loads(line)
+                if isinstance(entry, dict) and entry.get("type") == "SYSTEM_MESSAGE":
+                    times.append(_transcript_epoch(entry))
+    return times
+
+
+def _woken_turn(turns: list[_Turn], event_time: float | None) -> int | None:
+    """Index of the first turn that starts at or after the event, or None when that turn cannot be identified."""
+    if event_time is None:
+        return None
+    for i, turn in enumerate(turns):
+        if turn.started_at is not None and turn.started_at >= event_time:
+            # An undated turn just before this one could be the one the event woke.
+            return None if i > 0 and turns[i - 1].started_at is None else i
+    return None
+
+
+def _wakeup_bust(prev: _Turn, turn: _Turn) -> str | None:
+    """Classifies a woken turn into at most one counter; the prefix-only class wins when both apply."""
+    if turn.cached <= _PREFIX_ONLY_MAX_CACHED and prev.prompt >= _WARM_PRIOR_MIN_PROMPT:
+        return "system_message_prefix_busts"
+    if prev.started_at is None or turn.started_at is None:
+        return None
+    if 0 <= turn.started_at - prev.started_at < _SHORT_GAP_SEC and turn.cached < _SHORT_GAP_CACHED_RATIO * prev.prompt:
+        return "system_message_short_gap_misses"
+    return None
+
+
+def _count_model_switches(turns: list[_Turn], counts: dict[str, int]) -> None:
+    for prev, turn in zip(turns, turns[1:], strict=False):
+        if not (prev.model and turn.model) or prev.model == turn.model:
+            continue
+        counts["model_switch_uncached_tokens"] += turn.uncached
+        counts["model_switch_partial_misses" if turn.cached else "model_switch_full_misses"] += 1
+
+
+def _count_wakeups(turns: list[_Turn], event_times: list[float | None], counts: dict[str, int]) -> None:
+    matches = [_woken_turn(turns, t) for t in event_times]
+    counts["system_messages"] = len(matches)
+    counts["system_messages_unmatched"] = matches.count(None)
+    # A set: several messages that wake the same turn are one wakeup.
+    for i in {m for m in matches if m}:
+        if bust := _wakeup_bust(turns[i - 1], turns[i]):
+            counts[bust] += 1
+
+
+def _audit_session_cache(cid: str) -> dict[str, Any] | None:
+    """Per-session cache-bust counters, or None when the session has no readable conversation database."""
+    db_path = _find_conversation_db(cid)
+    turns = _load_turns(db_path) if db_path else None
+    if turns is None:
+        return None
+    counts = dict.fromkeys(_CACHE_AUDIT_COUNTERS, 0)
+    counts["turns"] = len(turns)
+    counts["turns_without_timestamp"] = sum(t.started_at is None for t in turns)
+    _count_model_switches(turns, counts)
+    transcript = _find_transcript(cid)
+    _count_wakeups(turns, _system_message_times(transcript) if transcript else [], counts)
+    return {"session_id": cid, "transcript_found": transcript is not None, **counts}
+
+
+def _last_written(db_path: Path) -> float:
+    """Newest modification time of a conversation database and its write-ahead log (0.0 if unreadable)."""
+    times = [0.0]
+    for path in (db_path, db_path.with_name(db_path.name + "-wal")):
+        with contextlib.suppress(OSError):
+            times.append(path.stat().st_mtime)
+    return max(times)
+
+
+def _recent_session_ids(days: int) -> list[str]:
+    """Sorted IDs of the sessions whose conversation database was written in the last `days` days."""
+    found = {p.stem for d in _DEFAULT_CONV_DIRS for p in Path(os.path.expanduser(d)).glob("*.db")}
+    cutoff = datetime.now(UTC).timestamp() - days * 86_400
+    dbs = {cid: _find_conversation_db(cid) for cid in sorted(found)}
+    return [cid for cid, db in dbs.items() if db and _last_written(db) >= cutoff]
+
+
+def audit_cache(days: int = DEFAULT_CACHE_AUDIT_DAYS, session_id: str | None = None) -> dict[str, Any]:
+    """Attributes prompt-cache busts to model switches and `SYSTEM_MESSAGE` wakeups across local sessions.
+
+    A named session is audited whatever its age; otherwise `days` selects sessions by last database write.
+    """
+    cids = _recent_session_ids(days) if session_id is None else [session_id.strip()]
+    sessions = [s for cid in cids if (s := _audit_session_cache(cid)) is not None]
+    return {
+        "schema_version": CACHE_AUDIT_SCHEMA_VERSION,
+        "days": days if session_id is None else None,
+        "session": session_id,
+        "totals": {"sessions": len(sessions), **{k: sum(s[k] for s in sessions) for k in _CACHE_AUDIT_COUNTERS}},
+        "sessions": sessions,
+    }
+
+
+def format_cache_audit(report: dict[str, Any]) -> str:
+    """Renders the `cache-audit` terminal summary; sessions without a bust are left out of the table."""
+    scope = f"last {report['days']} days" if report["session"] is None else f"session {report['session']}"
+    if not report["sessions"]:
+        return f"Cache audit ({scope}): no matching local sessions."
+    t = report["totals"]
+    lines = [
+        f"Cache audit ({scope}): {t['sessions']} session(s), {t['turns']:,} turns",
+        f"Model switches: {t['model_switch_uncached_tokens']:,} uncached tokens"
+        f" ({t['model_switch_full_misses']} full misses, {t['model_switch_partial_misses']} partial misses)",
+        f"SYSTEM_MESSAGE wakeups: {t['system_message_prefix_busts']} prefix-only busts,"
+        f" {t['system_message_short_gap_misses']} short-gap misses"
+        f" ({t['system_messages']} messages, {t['system_messages_unmatched']} not matched to a turn)",
+    ]
+    busted = [s for s in report["sessions"] if any(s[c] for c in _CACHE_BUST_COUNTERS)]
+    if busted:
+        lines += [
+            "",
+            f"{'Session':<36} {'Turns':>6} {'Switch uncached':>15} {'Full':>5} {'Partial':>7} {'Prefix':>6} {'Gap':>4}",
+        ]
+    for s in busted:
+        uncached, full, partial, prefix, gap = (s[c] for c in _CACHE_BUST_COUNTERS)
+        lines.append(
+            f"{s['session_id']:<36} {s['turns']:>6} {uncached:>15,} {full:>5} {partial:>7} {prefix:>6} {gap:>4}"
+        )
+    missing = sum(not s["transcript_found"] for s in report["sessions"])
+    if missing:
+        lines += ["", f"Note: {missing} session(s) have no local transcript, so their wakeups are not counted."]
+    if t["turns_without_timestamp"]:
+        lines += [
+            "",
+            f"Note: {t['turns_without_timestamp']:,} turn(s) have no timestamp; wakeups near them stay unmatched.",
+        ]
+    return "\n".join(lines)

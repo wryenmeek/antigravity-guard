@@ -6,6 +6,7 @@ import contextlib
 import os
 import sqlite3
 import subprocess
+from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -39,6 +40,52 @@ def encode_varint_field(field_num: int, value: int) -> bytes:
     return encode_varint(tag) + encode_varint(value)
 
 
+@dataclass(frozen=True)
+class FixtureTurn:
+    """One synthetic `gen_metadata` turn; `started_at` is epoch seconds, or None for a turn without a timestamp."""
+
+    uncached: int = 1000
+    cached: int = 4000
+    thoughts: int = 200
+    candidates: int = 300
+    model: str | None = "gemini-3.8-flash-tiered"
+    started_at: float | None = None
+
+
+def encode_timestamp(epoch: float) -> bytes:
+    """Encodes a protobuf `Timestamp` message (`seconds` = 1, `nanos` = 2)."""
+    seconds = int(epoch)
+    nanos = round((epoch - seconds) * 1_000_000) * 1000
+    return encode_varint_field(1, seconds) + (encode_varint_field(2, nanos) if nanos else b"")
+
+
+def encode_turn(turn: FixtureTurn) -> bytes:
+    """Encodes one `gen_metadata` protobuf row."""
+    f4_bytes = (
+        encode_varint_field(2, turn.uncached)
+        + encode_varint_field(5, turn.cached)
+        + encode_varint_field(9, turn.thoughts)
+        + encode_varint_field(10, turn.candidates)
+    )
+    f1_bytes = encode_length_delimited(4, f4_bytes)
+    if turn.started_at is not None:
+        f1_bytes += encode_length_delimited(9, encode_length_delimited(4, encode_timestamp(turn.started_at)))
+    if turn.model is not None:
+        f1_bytes += encode_length_delimited(19, turn.model.encode("utf-8"))
+    return encode_length_delimited(1, f1_bytes)
+
+
+def create_turns_db(db_path: Path, rows: Sequence[FixtureTurn | bytes]) -> Path:
+    """Creates a real Antigravity SQLite conversation database with one row per turn (raw bytes stored as is)."""
+    db_path.parent.mkdir(parents=True, exist_ok=True)
+    blobs = [encode_turn(row) if isinstance(row, FixtureTurn) else row for row in rows]
+    with contextlib.closing(sqlite3.connect(db_path)) as conn:
+        conn.execute("CREATE TABLE IF NOT EXISTS gen_metadata (idx INTEGER, data BLOB)")
+        conn.executemany("INSERT INTO gen_metadata (idx, data) VALUES (?, ?)", enumerate(blobs))
+        conn.commit()
+    return db_path
+
+
 def create_telemetry_db(
     db_path: Path,
     *,
@@ -48,22 +95,8 @@ def create_telemetry_db(
     candidates: int = 300,
     model: str = "gemini-3.8-flash-tiered",
 ) -> Path:
-    """Creates a real Antigravity SQLite conversation database with encoded protobuf rows."""
-    db_path.parent.mkdir(parents=True, exist_ok=True)
-    f4_bytes = (
-        encode_varint_field(2, uncached)
-        + encode_varint_field(5, cached)
-        + encode_varint_field(9, thoughts)
-        + encode_varint_field(10, candidates)
-    )
-    f1_bytes = encode_length_delimited(4, f4_bytes) + encode_length_delimited(19, model.encode("utf-8"))
-    top_bytes = encode_length_delimited(1, f1_bytes)
-
-    with contextlib.closing(sqlite3.connect(db_path)) as conn:
-        conn.execute("CREATE TABLE IF NOT EXISTS gen_metadata (idx INTEGER, data BLOB)")
-        conn.execute("INSERT INTO gen_metadata (idx, data) VALUES (?, ?)", (0, top_bytes))
-        conn.commit()
-    return db_path
+    """Creates a one-turn Antigravity SQLite conversation database."""
+    return create_turns_db(db_path, [FixtureTurn(uncached, cached, thoughts, candidates, model)])
 
 
 @dataclass(frozen=True)
