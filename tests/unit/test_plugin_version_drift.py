@@ -11,6 +11,7 @@ from pathlib import Path
 import pytest
 
 from antigravity_guard import __version__, cli, plugin_sync
+from tests.conftest import clean_git_env
 
 SRC_DIR = Path(__file__).resolve().parents[2] / "src"
 
@@ -160,7 +161,7 @@ def test_sync_plugin_real_install_is_silent(
 
 
 def _hook(hook: str, home: Path, payload: dict[str, object]) -> subprocess.CompletedProcess[str]:
-    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+    env = clean_git_env()
     env.update(
         HOME=str(home),
         USERPROFILE=str(home),

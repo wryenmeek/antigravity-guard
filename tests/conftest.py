@@ -6,6 +6,7 @@ import contextlib
 import os
 import sqlite3
 import subprocess
+from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -76,9 +77,25 @@ class GitWorktreeFixture:
     branch_name: str
 
 
-def _clean_git_env() -> dict[str, str]:
-    """Strips outer git hook env vars (e.g. GIT_DIR) so temp git repos stay isolated."""
+def clean_git_env() -> dict[str, str]:
+    """A copy of `os.environ` without any `GIT_*` variable, for a git subprocess that acts on a temporary repository."""
     return {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+
+
+_clean_git_env = clean_git_env  # name used by existing tests
+
+
+@pytest.fixture(autouse=True)
+def _isolate_git_env() -> Iterator[None]:
+    """Remove inherited `GIT_*` variables (a git hook exports GIT_DIR, GIT_INDEX_FILE, ...) before every test.
+
+    A test that needs such a variable sets it itself. The private MonkeyPatch keeps `monkeypatch.undo()` in a test
+    from bringing the inherited values back.
+    """
+    with pytest.MonkeyPatch.context() as patcher:
+        for name in [name for name in os.environ if name.startswith("GIT_")]:
+            patcher.delenv(name)
+        yield
 
 
 def _git(cwd: Path, *args: str) -> str:
@@ -88,7 +105,7 @@ def _git(cwd: Path, *args: str) -> str:
         text=True,
         check=True,
         timeout=15,
-        env=_clean_git_env(),
+        env=clean_git_env(),
     )
     return res.stdout.strip()
 
@@ -96,7 +113,7 @@ def _git(cwd: Path, *args: str) -> str:
 @pytest.fixture
 def git_worktree_env(tmp_path: Path) -> GitWorktreeFixture:
     """Creates a real bare remote, local main checkout, merged feature branch, and linked worktree."""
-    git_env = _clean_git_env()
+    git_env = clean_git_env()
     origin_dir = tmp_path / "origin.git"
     subprocess.run(
         ["git", "init", "--bare", "--initial-branch=main", str(origin_dir)],
