@@ -222,13 +222,18 @@ def extract_external_sessions_from_text(text: str) -> list[tuple[str, str]]:
     return result
 
 
+def commit_message_text(commit: dict[str, Any]) -> str:
+    """Full message (headline and body) of a commit object from `gh pr view --json commits`."""
+    return f"{commit.get('messageHeadline', '')}\n{commit.get('messageBody', '')}"
+
+
 def _collect_pr_sessions(commits: list[dict[str, Any]]) -> tuple[list[tuple[str, str]], set[str]]:
     """Collects (short_sha, session_id) pairs and the unique session ID set from PR commits."""
     committed_sessions: list[tuple[str, str]] = []
     all_cids: set[str] = set()
     for commit in commits:
         sha = str(commit.get("oid", ""))[:8]
-        msg = f"{commit.get('messageHeadline', '')}\n{commit.get('messageBody', '')}"
+        msg = commit_message_text(commit)
         for cid in extract_session_ids_from_text(msg):
             committed_sessions.append((sha, cid))
             all_cids.add(cid)
@@ -241,7 +246,7 @@ def _collect_external_sessions(commits: list[dict[str, Any]]) -> list[dict[str, 
     seen: set[tuple[str, str]] = set()
     for commit in commits:
         sha = str(commit.get("oid", ""))[:8]
-        msg = f"{commit.get('messageHeadline', '')}\n{commit.get('messageBody', '')}"
+        msg = commit_message_text(commit)
         for sid, tool in extract_external_sessions_from_text(msg):
             key = (sha, sid)
             if key not in seen:

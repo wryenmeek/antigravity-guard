@@ -49,6 +49,11 @@
         "default": false,
         "description": "When true, remediate blocking findings and re-verify on the same warm reviewer agents with only the updated diff."
       },
+      "issue": {
+        "type": "integer",
+        "minimum": 1,
+        "description": "Originating issue number; its body and comments are given to every reviewer as untrusted context."
+      },
       "dry_run": {
         "type": "boolean",
         "default": false,

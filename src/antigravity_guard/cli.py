@@ -43,6 +43,7 @@ from antigravity_guard.telemetry import (
     RECEIPT_END,
     RECEIPT_START,
     calc_usd_cost,
+    commit_message_text,
     extract_session_ids_from_text,
     generate_and_post_telemetry,
     get_session_telemetry,
@@ -148,7 +149,12 @@ def _add_gate_commands(subparsers: argparse._SubParsersAction[argparse.ArgumentP
     p_issue.add_argument("--cwd", type=Path, default=None, help="Target repository directory")
     p_issue.add_argument("--issue", type=int, default=None, help="Specific issue number to verify")
     p_issue.add_argument("--mode", choices=("commit", "strict"), default="commit", help="Enforcement mode")
-    p_issue.add_argument("--commit-msg", type=str, default="", help="Commit message or Closes #N text")
+    p_issue.add_argument(
+        "--commit-msg",
+        type=str,
+        default="",
+        help="Commit message or any text carrying Closes #N (passed as closing_text)",
+    )
     p_issue.add_argument("--transcript-path", type=Path, default=None, help="Parent Antigravity transcriptPath JSONL")
     p_issue.add_argument(
         "--no-verify-transcripts", action="store_true", help="Skip local ~/.gemini transcript checks (CI)"
@@ -278,25 +284,18 @@ def _hold_pending(
 
 
 def _verify_pr_issue_audits(args: argparse.Namespace) -> tuple[bool, str]:
-    pr_text_parts: list[str] = []
+    """Runs the issue-audit gate against `Closes|Fixes|Resolves #<N>` in the PR body and commit messages.
+
+    Fails closed when either cannot be read, since unknown closing keywords must not pass as none.
+    """
     try:
-        pr_body = get_pr_body(args.pr, args.repo, timeout=args.timeout)
-        if pr_body:
-            pr_text_parts.append(pr_body)
-        pr_commits, _ = get_all_pr_commits_and_head(args.pr, args.repo, timeout=args.timeout)
-        for c in pr_commits:
-            headline = str(c.get("messageHeadline") or "")
-            cbody = str(c.get("messageBody") or "")
-            raw_msg = str(c.get("message") or "")
-            pr_text_parts.append("\n".join(p for p in (headline, cbody, raw_msg) if p))
-    except Exception as exc:
+        body = get_pr_body(args.pr, args.repo, timeout=args.timeout)
+        commits, _ = get_all_pr_commits_and_head(args.pr, args.repo, timeout=args.timeout)
+    except (RuntimeError, OSError, ValueError) as exc:
         return False, f"Could not inspect PR #{args.pr} body/commits for issue audit enforcement: {exc}"
-    return verify_issue_audits(
-        Path.cwd(),
-        mode="strict",
-        commit_msg="\n\n".join(pr_text_parts),
-        verify_transcripts=False,
-    )
+    messages = [commit_message_text(c) for c in commits]
+    closing_text = "\n".join([body, *messages])
+    return verify_issue_audits(Path.cwd(), mode="strict", verify_transcripts=False, closing_text=closing_text)
 
 
 def _run_verify(args: argparse.Namespace) -> int:
@@ -352,7 +351,7 @@ def _run_verify_issue(args: argparse.Namespace) -> int:
         args.cwd,
         issue_num=args.issue,
         mode=args.mode,
-        commit_msg=args.commit_msg,
+        closing_text=args.commit_msg,
         transcript_path=args.transcript_path,
         verify_transcripts=not args.no_verify_transcripts,
     )

@@ -25,7 +25,7 @@ from antigravity_guard.skill_receipts import (
 
 _UUID4_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$")
 _CLAUDE_AGENT_ID_RE = re.compile(r"^[0-9a-f]{17}$")
-_CLOSE_ISSUE_RE = re.compile(r"(?i)\b(?:closes|fixes|resolves)\s+#(\d+)\b")
+_CLOSE_ISSUE_RE = re.compile(r"(?i)\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?)\s+#(\d+)\b")
 _BOOTSTRAP_PREFIXES = ("tests/", ".infigraph/", "docs/", "references/")
 _BOOTSTRAP_FILES = frozenset(
     {".github/required-skills.json", ".github/labeler.yml", "AGENTS.md", "README.md", "SKILL.md", "CONTRIBUTING.md"}
@@ -221,7 +221,7 @@ def _verify_acceptance_criterion(ac: dict[str, Any], repo_root: Path) -> list[st
 
     rel_artifact = str(ac.get("artifact") or "").strip()
     if not rel_artifact:
-        return []
+        return [f"AC {ac_id} is IMPLEMENTED but names no artifact to verify"]
     artifact = (repo_root.resolve() / rel_artifact).resolve()
     if not artifact.is_relative_to(repo_root.resolve()) or not artifact.is_file():
         return [f"AC {ac_id} references missing artifact: {rel_artifact}"]
@@ -349,19 +349,27 @@ def _read_ledger_phase(ledger: Path) -> str:
     return "UNKNOWN"
 
 
-def _select_target_ledgers(repo_root: Path, issue_num: int | None, closed_ids: list[int]) -> list[Path]:
+def _select_target_ledgers(
+    repo_root: Path, issue_num: int | None, closed_ids: list[int], *, mode: str = "commit"
+) -> list[Path]:
+    """Picks ledgers to verify. Closing keywords add targets; in strict mode they never narrow the full scan."""
     reviews_dir = repo_root / ".infigraph" / "reviews"
     if issue_num is not None:
         return [reviews_dir / f"issue_{issue_num}_audit.json"]
-    if closed_ids:
-        return [reviews_dir / f"issue_{num}_audit.json" for num in closed_ids]
-    if not reviews_dir.is_dir():
-        return []
-    return [
-        ledger
-        for ledger in sorted(reviews_dir.glob("issue_*_audit.json"))
-        if _read_ledger_phase(ledger) != "VERIFIED_COMPLETE" or _is_ledger_dirty_or_branch_changed(repo_root, ledger)
-    ]
+    closed = [reviews_dir / f"issue_{num}_audit.json" for num in closed_ids]
+    if closed and mode != "strict":
+        return closed
+    active = (
+        [
+            ledger
+            for ledger in sorted(reviews_dir.glob("issue_*_audit.json"))
+            if _read_ledger_phase(ledger) != "VERIFIED_COMPLETE"
+            or _is_ledger_dirty_or_branch_changed(repo_root, ledger)
+        ]
+        if reviews_dir.is_dir()
+        else []
+    )
+    return list(dict.fromkeys([*active, *closed]))
 
 
 def verify_issue_audits(
@@ -369,14 +377,19 @@ def verify_issue_audits(
     *,
     issue_num: int | None = None,
     mode: str = "commit",
-    commit_msg: str = "",
+    closing_text: str = "",
     transcript_path: str | Path | None = None,
     verify_transcripts: bool = True,
     extra_staged_paths: list[str] | None = None,
 ) -> tuple[bool, str]:
-    """Enforces `.infigraph/reviews/issue_<N>_audit.json` completeness per 3-rule activation."""
+    """Enforces `.infigraph/reviews/issue_<N>_audit.json` completeness per 3-rule activation.
+
+    `closing_text` is any text that may carry GitHub closing keywords (a commit message, a PR body, or both).
+    Its `Closes|Fixes|Resolves #<N>` references add target ledgers, and in `commit` mode it also carries the
+    `Gate-3-Red: true` bootstrap marker. In `strict` mode it never narrows the full active-ledger scan.
+    """
     repo_root = _resolve_repo_root(cwd)
-    closed_ids = extract_closed_issue_numbers(commit_msg)
+    closed_ids = extract_closed_issue_numbers(closing_text)
     existing_ledgers = sorted((repo_root / ".infigraph" / "reviews").glob("issue_*_audit.json"))
 
     if mode != "strict" and issue_num is None and not existing_ledgers and not closed_ids:
@@ -388,11 +401,11 @@ def verify_issue_audits(
         if git_staged is None:
             return False, "Could not list staged files (git failed); refusing to treat unknown state as passing."
         staged = sorted(set(git_staged) | set(extra_staged_paths or []))
-    if mode == "commit" and not closed_ids and ("Gate-3-Red: true" in commit_msg or is_bootstrap_only_paths(staged)):
+    if mode == "commit" and not closed_ids and ("Gate-3-Red: true" in closing_text or is_bootstrap_only_paths(staged)):
         return True, "Bootstrap / Gate-3-Red commit allowed without closing issue audits."
 
     allow_seeded = mode == "commit" and not closed_ids and issue_num is None
-    targets = _select_target_ledgers(repo_root, issue_num, closed_ids)
+    targets = _select_target_ledgers(repo_root, issue_num, closed_ids, mode=mode)
     if not targets:
         if existing_ledgers and issue_num is None and not closed_ids:
             return True, "All active issue audit ledgers verified (clean historical ledgers skipped)."
