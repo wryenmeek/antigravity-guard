@@ -99,6 +99,7 @@ def test_early_check_agrees_with_the_real_hook(decide: Commit, tmp_path: Path, s
         "git add -A && git commit -m 'bad subject' && git push origin feat/x",
         "bash -c 'git commit -m \"bad subject\"'",
         'git commit -m "$(cat <<\'EOF\'\nbad subject\n\nIt\'s a body with "quotes".\nEOF\n)"',
+        "git commit -m \"$(cat <<-'EOF'\n\tbad subject\n\tEOF\n)\"",
     ],
 )
 def test_invalid_subject_is_denied_in_every_spelling(decide: Commit, cmd: str) -> None:
@@ -113,6 +114,7 @@ def test_invalid_subject_is_denied_in_every_spelling(decide: Commit, cmd: str) -
         "git commit -m 'feat: x' -m 'bad subject'",
         "git commit -m 'feat: x\n\nbody'",
         "git commit -m \"$(cat <<'EOF'\nfeat: x\n\nbody\nEOF\n)\"",
+        "git commit -m \"$(cat <<-'EOF'\n\tfeat: x\n\n\tbody\n\tEOF\n)\"",
         "git commit -m \"feat: it's\" # don't",
         # The subject is not known before the shell or git runs, so the git hook decides.
         'git commit -m "$SUBJECT"',

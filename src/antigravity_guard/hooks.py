@@ -50,7 +50,7 @@ _COMMIT_VALUE_FLAGS = (
 )
 _COMMIT_FLAGS = _COMMIT_VALUE_FLAGS | _COMMIT_OTHER_SUBJECT_FLAGS | _COMMIT_ATTACHED_VALUE_FLAGS
 # `-m "$(cat <<'EOF'` with a quoted delimiter: the shell passes the next lines on unchanged.
-_QUOTED_HEREDOC_RE = re.compile(r"\s*\$\(\s*cat\s+<<-?\s*(['\"])\w+\1[ \t]*\n")
+_QUOTED_HEREDOC_RE = re.compile(r"\s*\$\(\s*cat\s+(<<-?)\s*(['\"])\w+\2[ \t]*\n")
 _ENV_ASSIGN_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*=")
 # Shell reserved words that can prefix a command in the same segment (`{ cd x; ...; }`, `if cd x`, `then cd x`, `! cmd`).
 _RESERVED_PREFIXES = frozenset({"{", "!", "if", "elif", "while", "until", "then", "do", "else", "time"})
@@ -421,6 +421,8 @@ def _subject_of_messages(messages: list[str], cmd_line: str) -> str | None:
     # The lexer does not know `$(...)`: a `"` inside the here-document can end the value too early.
     if heredoc and subject not in (line.rstrip() for line in cmd_line.split("\n")):
         return None
+    if heredoc and heredoc.group(1) == "<<-":
+        subject = subject.lstrip("\t")
     # The shell expands `$` and backticks (`_split_command_prefix` strips the outer ones). A leading quote means that the
     # command could not be split.
     expanded = "$" in subject or "`" in subject or f"`{subject}" in cmd_line
