@@ -182,6 +182,7 @@ def test_a_config_call_that_switches_the_hooks_off_is_denied(repo: Path, command
         "git config set --local core.hooksPath .githooks/",
         "git config core.hooksPath .husky/_",
         "cd sub && git config core.hooksPath .githooks",
+        "git -C sub config core.hooksPath .githooks",
         "git config core.hooksPath",
         "git config --get core.hooksPath",
         "git config --get core.hooksPath /dev/null",
@@ -234,6 +235,11 @@ def test_a_later_commit_needs_a_directory_that_can_be_resolved(repo: Path) -> No
     res = _pre_tool(repo, "git commit -m 'fix: x' && git -C $OTHER commit -m 'fix: y'")
     assert res["decision"] == "deny"
     assert "trusted repository directory" in res["reason"]
+
+
+def test_the_directory_option_of_a_later_commit_applies_once(repo: Path) -> None:
+    (repo / "docs").mkdir()
+    assert _pre_tool(repo, "git commit -m 'fix: x' && git -C docs commit -m 'fix: y'")["decision"] == "allow"
 
 
 def test_a_later_commit_that_closes_an_issue_needs_a_ledger_there(repo: Path) -> None:

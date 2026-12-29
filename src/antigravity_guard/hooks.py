@@ -362,7 +362,7 @@ def _hooks_path_config_denial(segments: list[list[str]], raw_cwd: str | None) ->
         value = _new_hooks_path(sub[1]) if sub and sub[0] == "config" else None
         if value is None:
             continue
-        dirs = _merge_dirs(segments, seg, raw_cwd) if raw_cwd else None
+        dirs = _start_dirs(segments, seg, raw_cwd)
         target = _git_dash_c_dir(seg, dirs[-1]) if dirs else None
         trusted = resolve_trusted_cwd(target) if target else None
         if trusted is None or not _is_tracked_hooks_dir(value, trusted):
@@ -713,7 +713,7 @@ def _check_later_commits(
     """Runs the commit gates for every commit after the first, in each directory that it can run in."""
     commits = [(seg, sub[1]) for seg in segments if (sub := _git_subcommand(seg)) and sub[0] == "commit"]
     for seg, args in commits[1:]:
-        dirs = _merge_dirs(segments, seg, raw_cwd) if raw_cwd else None
+        dirs = _start_dirs(segments, seg, raw_cwd)
         targets = [_git_dash_c_dir(seg, cur) for cur in dirs or []]
         trusted = {t for target in targets if target and (t := resolve_trusted_cwd(target))}
         if not trusted or None in targets:
@@ -908,6 +908,14 @@ def _merge_dirs(segments: list[list[str]], merge_seg: list[str], base: str) -> l
         if len(dirs) > _MAX_MERGE_DIRS:
             return None
     return dirs
+
+
+def _start_dirs(segments: list[list[str]], target_seg: list[str], base: str | None) -> list[str] | None:
+    """Returns the directories that `target_seg` can start in, before its own `git -C` options apply."""
+    if base is None:
+        return None
+    before = segments[: next(idx for idx, seg in enumerate(segments) if seg is target_seg)]
+    return _merge_dirs(before, [], base)
 
 
 def _merge_dir_slug(dirs: list[str]) -> str | None:
