@@ -163,45 +163,37 @@ def fetch_open_prs(
     timeout_sec: int = 30,
 ) -> dict[str, Any]:
     """Fetch open PRs for one repository via `gh pr list`."""
+    cmd = ["gh", "pr", "list", "--repo", repo_slug, "--state", "open", "--limit", str(limit), "--json", _PR_LIST_FIELDS]
     try:
-        proc = github.run_gh(
-            [
-                "pr",
-                "list",
-                "--repo",
-                repo_slug,
-                "--state",
-                "open",
-                "--limit",
-                str(limit),
-                "--json",
-                _PR_LIST_FIELDS,
-            ],
-            timeout=timeout_sec,
-        )
-    except (subprocess.TimeoutExpired, OSError) as exc:
+        raw_prs = github.run_gh_json(cmd, timeout=timeout_sec)
+    except RuntimeError as exc:
         return {"repo": repo_slug, "ok": False, "error": str(exc)[:300], "prs": []}
-    if proc.returncode != 0:
-        return {"repo": repo_slug, "ok": False, "error": (proc.stderr or proc.stdout).strip()[:300], "prs": []}
-    try:
-        raw_prs = json.loads(proc.stdout or "[]")
-    except json.JSONDecodeError as exc:
-        return {"repo": repo_slug, "ok": False, "error": f"invalid JSON: {exc}"[:300], "prs": []}
-    return {"repo": repo_slug, "ok": True, "error": None, "prs": [_normalize_pr(repo_slug, p) for p in raw_prs]}
+    if not isinstance(raw_prs, list):
+        return {
+            "repo": repo_slug,
+            "ok": False,
+            "error": f"gh pr list returned unexpected payload for {repo_slug}",
+            "prs": [],
+        }
+    return {
+        "repo": repo_slug,
+        "ok": True,
+        "error": None,
+        "prs": [_normalize_pr(repo_slug, p) for p in raw_prs if isinstance(p, dict)],
+    }
 
 
 def fetch_pr_details(repo_slug: str, pr_number: int, *, timeout_sec: int = 20) -> dict[str, Any]:
     """Pre-fetch compact PR file list, review states, and recent comments in Python."""
     empty: dict[str, Any] = {"files": [], "reviews": [], "recent_comments": []}
     try:
-        proc = github.run_gh(
-            ["pr", "view", str(pr_number), "--repo", repo_slug, "--json", _PR_DETAIL_FIELDS],
+        raw = github.run_gh_json(
+            ["gh", "pr", "view", str(pr_number), "--repo", repo_slug, "--json", _PR_DETAIL_FIELDS],
             timeout=timeout_sec,
         )
-        if proc.returncode != 0 or not proc.stdout.strip():
-            return empty
-        raw = json.loads(proc.stdout)
-    except (subprocess.TimeoutExpired, OSError, json.JSONDecodeError):
+    except RuntimeError:
+        return empty
+    if not isinstance(raw, dict):
         return empty
     files = [
         f"{f.get('path', '?')} (+{f.get('additions', 0)}/-{f.get('deletions', 0)})"
@@ -395,15 +387,15 @@ def run_pre_review_checks(
 
 def _view_single_issue(repo_slug: str, issue_num: int, timeout_sec: int) -> dict[str, Any] | None:
     try:
-        proc = github.run_gh(
-            ["issue", "view", str(issue_num), "--repo", repo_slug, "--json", _ISSUE_FIELDS],
+        raw = github.run_gh_json(
+            ["gh", "issue", "view", str(issue_num), "--repo", repo_slug, "--json", _ISSUE_FIELDS],
             timeout=timeout_sec,
         )
-        if proc.returncode == 0 and proc.stdout.strip():
-            return dict(json.loads(proc.stdout))
-    except (subprocess.TimeoutExpired, OSError, json.JSONDecodeError):
+    except RuntimeError:
         return None
-    return None
+    if not isinstance(raw, dict):
+        return None
+    return dict(raw)
 
 
 def fetch_candidate_issues(
@@ -437,10 +429,13 @@ def fetch_candidate_issues(
     ]
     if label:
         cmd.extend(["--label", label])
-    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout_sec, check=False)
-    if proc.returncode != 0:
-        raise RuntimeError(f"gh issue list failed for {repo_slug}: {proc.stderr.strip()}")
-    return list(json.loads(proc.stdout or "[]"))
+    try:
+        raw = github.run_gh_json(cmd, timeout=timeout_sec)
+    except RuntimeError as exc:
+        raise RuntimeError(f"gh issue list failed for {repo_slug}: {exc}") from exc
+    if not isinstance(raw, list):
+        raise RuntimeError(f"gh issue list returned unexpected payload for {repo_slug}")
+    return [item for item in raw if isinstance(item, dict)]
 
 
 def issue_context_block(repo_path: Path, issue_num: int, *, instruction: str = "", timeout_sec: int = 30) -> str:
@@ -638,15 +633,11 @@ def fetch_open_blockers(repo_slug: str, issue_num: int, *, timeout_sec: int = 15
     issue is never mistaken for an unblocked one.
     """
     try:
-        proc = github.run_gh(
-            ["api", f"repos/{repo_slug}/issues/{issue_num}/dependencies/blocked_by"],
+        items = github.run_gh_json(
+            ["gh", "api", f"repos/{repo_slug}/issues/{issue_num}/dependencies/blocked_by"],
             timeout=timeout_sec,
         )
-        if proc.returncode != 0 or not proc.stdout.strip():
-            detail = (proc.stderr or proc.stdout).strip()[:200]
-            raise RuntimeError(f"blocked_by lookup failed for {repo_slug}#{issue_num}: {detail or 'empty response'}")
-        items = json.loads(proc.stdout)
-    except (subprocess.TimeoutExpired, OSError, json.JSONDecodeError) as exc:
+    except RuntimeError as exc:
         raise RuntimeError(f"blocked_by lookup failed for {repo_slug}#{issue_num}: {str(exc)[:200]}") from exc
     if not isinstance(items, list):
         raise RuntimeError(f"blocked_by lookup returned unexpected payload for {repo_slug}#{issue_num}")

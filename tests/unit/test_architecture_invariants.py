@@ -282,6 +282,7 @@ def test_untrusted_wording_counts_nested_function_inside_owner_as_owner(tmp_path
 
 
 def test_subprocess_json_clean_on_repo() -> None:
+    assert ar.SUBPROCESS_JSON_BUDGET == {}  # burned down in #210; do not add a site back
     assert ar.find_subprocess_json_violations(ar.SRC_ROOT, ar.PLUGIN_WORKFLOWS) == []
 
 
