@@ -470,6 +470,10 @@ def test_reference_only_section_requires_no_skill_criteria(tmp_path: Path, headi
         "```md\n### Reference-only paths\n```\n- `src/app/handler.py`",
         "````md\n```\n### Reference-only paths\n```\n- `src/app/handler.py`\n````",
         "### Reference-only paths\n```\nx\n## Plan\n- `src/app/handler.py`",
+        "### Reference-only paths\n- `docs/a.md`\n\n ## Plan\nEdit `src/app/handler.py`.",
+        "<!--\n### Reference-only paths\nList context files.\n-->\nEdit `src/app/handler.py`.",
+        "<!--\n### Reference-only paths\n- `src/app/handler.py`\n-->",
+        "<!-- never closed\n### Reference-only paths\n- `src/app/handler.py`",
     ],
 )
 def test_undeclared_or_ambiguous_source_paths_still_require_skills(tmp_path: Path, body: str) -> None:
@@ -516,6 +520,18 @@ def test_existing_test_that_is_only_run_requires_no_skill_criteria(tmp_path: Pat
         "Add a regression case, then run `pytest tests/test_release.py`.",
         "- [ ] Extend the unit tests.\n- [ ] `pytest tests/test_release.py` passes.",
         "**Negative test:** a bad tag fails.\n`pytest tests/test_release.py` passes.",
+        *(
+            f"- [ ] {line}\n- [ ] `pytest tests/test_release.py` passes."
+            for line in (
+                "Rewrite the tag tests.",
+                "Replace the flaky test.",
+                "Introduce a test for a bad tag.",
+                "This needs a test for a bad tag.",
+                "Add coverage for a bad tag.",
+                "Add a case to `test_tag`.",
+                "Move the tag tests.",
+            )
+        ),
         "`pytest --snapshot-update tests/test_release.py` passes.",
         "`pytest -q > tests/test_release.py`",
         "`pytest -q; rm tests/test_release.py`",

@@ -28,17 +28,19 @@ _PATH_TOKEN_RE = re.compile(
 # excluded here, so an undeclared or ambiguous path still enforces its required skills.
 _REFERENCE_ONLY_HEADING_RE = re.compile(r"^#{2,6}\s+reference[- ]only\s+paths\s*:?\s*$", re.IGNORECASE)
 # A heading, a horizontal rule (or heading underline), or a checklist item.
-_SECTION_END_RE = re.compile(r"^(?:#{1,6}\s|\s*(?:[-*+]|\d+[.)])\s+\[[ xX]\]|\s*[-=*_]{3,}\s*$)")
+_SECTION_END_RE = re.compile(r"^(?:\s*#{1,6}\s|\s*(?:[-*+]|\d+[.)])\s+\[[ xX]\]|\s*[-=*_]{3,}\s*$)")
+_HTML_COMMENT_RE = re.compile(r"<!--.*?(?:-->|\Z)", re.DOTALL)
 _FENCE_RE = re.compile(r"^\s*(`{3,}|~{3,})(.*)$")
 _CODE_SPAN_RE = re.compile(r"(?<!`)`([^`\n]+)`(?!`)")
 _PYTEST_COMMAND_RE = re.compile(r"^(?:(?:uv|poetry)\s+run\s+(?:-\S+\s+)*)?(?:python3?\s+-m\s+)?pytest\s[^|&;<>$()]*$")
 _WRITING_OPTION_RE = re.compile(r"\s-\S*(?:update|regen|overwrite|fix|create|writ)", re.IGNORECASE)
 _EDIT_WORD_RE = re.compile(
-    r"\b(?:(?:add|writ|creat|extend|expand|updat|modif|chang|edit|refactor|fix|remov|delet|renam|implement)\w*"
+    r"\b(?:(?:add|writ|rewrit|creat|extend|expand|updat|modif|chang|edit|adjust|refactor|fix|remov|delet|renam|replac"
+    r"|introduc|implement|migrat|mov|need|includ)\w*"
     r"|covers?|new|positive|negative|regression)\b",
     re.IGNORECASE,
 )
-_TEST_WORD_RE = re.compile(r"\b(?:py)?test(?:s|ed|ing)?\b", re.IGNORECASE)
+_TEST_WORD_RE = re.compile(r"\b(?:(?:py)?test\w*|coverage)\b", re.IGNORECASE)
 _VERSION_RE = re.compile(r"^v?\d+(?:\.\d+)+$")
 _BLAST_RADIUS_RE = re.compile(
     r"\b(?:blast[\s\-_]?radius|infigraph|file-deps|ripple\s+effects?|impact)\b", re.IGNORECASE
@@ -93,11 +95,18 @@ def _extract_referenced_paths(text: str) -> list[str]:
     return paths
 
 
+def _drop_hidden_reference_only_headings(comment: re.Match[str]) -> str:
+    """Returns an HTML comment without the reference-only headings in it; every path in the comment stays."""
+    return "\n".join(line for line in comment.group(0).splitlines() if not _REFERENCE_ONLY_HEADING_RE.match(line))
+
+
 def _drop_reference_only_sections(body: str) -> str:
     """Removes each `### Reference-only paths` section, up to the next heading, horizontal rule, or checklist item.
 
-    A heading inside a code fence never opens a section, so a quoted example of the convention hides nothing.
+    A heading inside a code fence or an HTML comment never opens a section, so a quoted example of the convention or an
+    issue-template hint hides nothing.
     """
+    body = _HTML_COMMENT_RE.sub(_drop_hidden_reference_only_headings, body)
     kept: list[str] = []
     fence = ""
     in_section = False
