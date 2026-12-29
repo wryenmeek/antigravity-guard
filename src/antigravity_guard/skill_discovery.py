@@ -24,8 +24,9 @@ _DIRECT_CALL_RE = re.compile(
 
 # A clause that says when not to use a skill, up to the end of the sentence, bracket, or a following "but".
 _NEGATIVE_CLAUSE_RE = re.compile(
-    r"\b(?:not\s+(?:for|when|intended|meant)|(?:do\s+not|don['\u2019]t|never)\s+use|instead\s+of|rather\s+than|avoid)\b"
-    r".*?(?=\bbut\b|[.;](?:\s|$)|[)\n\u2014]|$)",
+    r"\b(?:not\s+(?:for|when|to\s+use|intended|meant|suitable|designed)"
+    r"|(?:do\s+not|don['\u2019]t|never)\s+(?:use|trigger)|instead\s+of|rather\s+than|avoid)\b"
+    r".*?(?=\bbut\b|(?<!\be\.g)(?<!\bi\.e)[.;](?:\s|$)|[)\n\u2014]|$)",
     re.IGNORECASE,
 )
 _WRITE_VERBS = r"(?:writ|creat|draft|author|produc|generat|synthesi|publish|turn)\w*"
