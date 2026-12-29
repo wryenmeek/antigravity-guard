@@ -93,6 +93,10 @@ def parse_selector(text: str) -> Selector:
     return Selector(text, model=model, effort=effort or None)
 
 
+# The file name of a completed Issue Audit Ledger, and whether that audit passed at once.
+_Outcome = tuple[str, bool]
+
+
 @dataclass(frozen=True)
 class Run:
     """One use of a skill (a whole session) or of an agent (one child session)."""
@@ -103,7 +107,7 @@ class Run:
     effort: str
     usage: Row
     retries: int | None
-    outcomes: tuple[bool, ...]
+    outcomes: tuple[_Outcome, ...]
     epoch: float | None
     routes: list[Row]
 
@@ -120,7 +124,7 @@ class _Activations:
 class _Evidence:
     """Session-keyed records that runs are joined against."""
 
-    ledgers: dict[str, list[bool]]
+    ledgers: dict[str, list[_Outcome]]
     routes: dict[str, list[Row]] | None
     _usage: dict[str, Row | None] = field(default_factory=dict)
     _children: dict[str, list[str]] = field(default_factory=dict)
@@ -153,7 +157,7 @@ class _Evidence:
             effort=_only(r["effort"] for r in routes if isinstance(r.get("effort"), str) and r["effort"]),
             usage=usage,
             retries=retries,
-            outcomes=tuple(ok for cid in audited for ok in self.ledgers.get(cid, [])),
+            outcomes=tuple(o for cid in audited for o in self.ledgers.get(cid, [])),
             epoch=epoch,
             routes=routes,
         )
@@ -171,17 +175,21 @@ def _only(values: Iterable[str]) -> str:
 
 
 def _load_activations(repo_root: Path, skill: str | None) -> dict[tuple[str, str], _Activations]:
-    """Groups receipts by `(session, subject)`; the copy in the plugin data directory is not a second receipt."""
+    """Groups receipts by `(session, subject)`; the copy in the plugin data directory is not a second receipt.
+
+    Spellings of a skill that differ only in case or separators are one subject, shown as first recorded.
+    """
     wanted = _normalize_skill_name(skill) if skill is not None else None
     seen: set[tuple[str, ...]] = set()
     grouped: dict[tuple[str, str], _Activations] = {}
+    spelling: dict[str, str] = {}
     for row in load_skill_receipts(repo_root):
         sid, subject = str(row.get("sessionId") or "").strip().lower(), str(row.get("skill") or "").strip()
         key = (sid, subject, str(row.get("tool")), str(row.get("epoch")), str(row.get("timestamp")))
         if not sid or not subject or key in seen or wanted not in (None, _normalize_skill_name(subject)):
             continue
         seen.add(key)
-        entry = grouped.setdefault((sid, subject), _Activations())
+        entry = grouped.setdefault((sid, spelling.setdefault(_normalize_skill_name(subject), subject)), _Activations())
         epoch = _parse_row_epoch(row)
         entry.epochs.append(epoch if epoch is not None else _parse_iso_epoch(str(row.get("timestamp") or "")))
         entry.is_claude = entry.is_claude or row.get("tool") in _CLAUDE_RECEIPT_TOOLS
@@ -200,13 +208,13 @@ def _first_pass(ledger: Row) -> bool | None:
     )
 
 
-def _load_ledgers(repo_root: Path, problems: list[str]) -> dict[str, list[bool]]:
+def _load_ledgers(repo_root: Path, problems: list[str]) -> dict[str, list[_Outcome]]:
     """Maps each auditor session to the first-pass results of its completed Issue Audit Ledgers."""
     paths: dict[str, Path] = {}
     for root in _receipt_repo_roots(repo_root):
         for path in (root / ".infigraph" / "reviews").glob("issue_*_audit.json"):
             paths.setdefault(path.name, path)
-    ledgers: dict[str, list[bool]] = {}
+    ledgers: dict[str, list[_Outcome]] = {}
     for name, path in sorted(paths.items()):
         try:
             data = json.loads(path.read_text(encoding="utf-8"))
@@ -216,7 +224,7 @@ def _load_ledgers(repo_root: Path, problems: list[str]) -> dict[str, list[bool]]
             continue
         auditor = str(data.get("subagent_conversation_id") or "").strip().lower()
         if auditor and passed is not None:
-            ledgers.setdefault(auditor, []).append(passed)
+            ledgers.setdefault(auditor, []).append((name, passed))
     return ledgers
 
 
@@ -317,7 +325,8 @@ def _mean(values: list[int]) -> float | None:
 
 def _summarize(runs: list[Run]) -> Row:
     """Unrounded metrics over a non-empty group of runs."""
-    outcomes = [ok for r in runs for ok in r.outcomes]
+    # A parent and the auditor that it launched can both be runs of this group; their shared ledger counts once.
+    outcomes = dict(outcome for r in runs for outcome in r.outcomes).values()
     cached = sum(r.usage["cached_prompt"] for r in runs)
     prompt = cached + sum(r.usage["uncached_prompt"] for r in runs)
     return {
@@ -392,7 +401,10 @@ def _is_step_down(baseline: Row, cell: Row, min_quality: float) -> bool:
 
 
 def _recommend(cells: list[Row], min_quality: float) -> list[Row]:
-    """For each subject, the cheapest tier that keeps enough of the best tier's first-pass rate."""
+    """For each subject, the cheapest tier that keeps enough of the best tier's first-pass rate.
+
+    When even the best tier never passed, there is no quality to keep, so nothing is recommended.
+    """
     recommendations: list[Row] = []
     for subject in dict.fromkeys(c["subject"] for c in cells):
         tiers = [c for c in cells if c["subject"] == subject and _rankable(c)]
@@ -401,7 +413,7 @@ def _recommend(cells: list[Row], min_quality: float) -> list[Row]:
         # When tiers tie on quality, start from the most expensive one, because that is the one to step down from.
         baseline = max(tiers, key=lambda c: (c["first_pass_rate"], c["mean_billed_tokens"], c["model"], c["effort"]))
         cheaper = [c for c in tiers if _is_step_down(baseline, c, min_quality)]
-        if cheaper:
+        if cheaper and baseline["first_pass_rate"] > 0:
             best = min(
                 cheaper, key=lambda c: (c["mean_billed_tokens"], c["mean_retries"] or 0, c["model"], c["effort"])
             )
@@ -563,7 +575,7 @@ def _comparison_line(entry: Row) -> str:
         side = "baseline" if entry["baseline"] else "candidate"
         return f"  {entry['subject']}: only in {side}"
     changes = ", ".join(
-        f"{metric} {_number(entry['baseline'][metric], 'g')} -> {_number(entry['candidate'][metric], 'g')}"
+        f"{metric} {_number(entry['baseline'][metric], ',.10g')} -> {_number(entry['candidate'][metric], ',.10g')}"
         for metric in _HIGHER_IS_BETTER
     )
     verdict = f"REGRESSED ({', '.join(entry['regressions'])})" if entry["regressions"] else "ok"

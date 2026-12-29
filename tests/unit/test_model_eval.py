@@ -49,6 +49,16 @@ def test_outcome_reaches_the_session_that_launched_the_auditor(world: EvalWorld)
     assert (cell["runs"], cell["outcomes"], cell["first_pass_rate"]) == (2, 2, 0.5)
 
 
+def test_one_audit_counts_once_for_a_parent_and_its_auditor(world: EvalWorld) -> None:
+    """Both sessions are runs of the same tier, but they share one ledger (#102)."""
+    world.run("parent", SKILL, BIG, clean=None)
+    world.run("auditor", SKILL, BIG, clean=None)
+    world.launched("parent", "auditor")
+    world.ledger("auditor", clean=False)
+    cell = _only_cell(evaluate_models(world.repo))
+    assert (cell["runs"], cell["outcomes"], cell["first_pass_rate"]) == (2, 1, 0.0)
+
+
 @pytest.mark.parametrize("content", ["{bad", "[]", '{"findings": []}', '{"acceptance_criteria": ["x"]}'])
 def test_invalid_ledger_is_named_as_a_problem(world: EvalWorld, content: str) -> None:
     world.run("a", SKILL, BIG)
@@ -116,6 +126,14 @@ def test_skill_filter_accepts_either_separator(world: EvalWorld) -> None:
     assert evaluate_models(world.repo, skill="nope")["problems"] == ["No matching Skill Receipts found"]
 
 
+def test_spellings_of_one_skill_share_a_run(world: EvalWorld) -> None:
+    """A second receipt under the other separator is a retry of the same skill, not another skill."""
+    world.run("a", SKILL, BIG)
+    world.receipt("a", "ce_code_review", epoch=1.0)
+    cell = _only_cell(evaluate_models(world.repo))
+    assert (cell["subject"], cell["runs"], cell["mean_retries"]) == (SKILL, 1, 1)
+
+
 # --- models, effort and ranking ----------------------------------------------------------------------------------
 
 
@@ -148,6 +166,22 @@ def test_quality_tolerance_boundary(world: EvalWorld, passed: int, min_quality: 
     _tier(world, "big", BIG, 20, 20, uncached=9_000)
     _tier(world, "small", SMALL, passed, 20, uncached=1_000)
     assert len(evaluate_models(world.repo, min_quality=min_quality)["recommendations"]) == expected
+
+
+def test_tier_is_not_recommended_when_the_baseline_never_passed(world: EvalWorld) -> None:
+    """Any tier keeps 95% of a first-pass rate of zero, so a tier that always fails could win on price."""
+    world.run("big", SKILL, BIG, uncached=9_000, clean=False)
+    world.run("small", SKILL, SMALL, uncached=1_000, clean=False)
+    assert evaluate_models(world.repo)["recommendations"] == []
+
+
+def test_better_quality_and_lower_cost_are_both_pareto_optimal(world: EvalWorld) -> None:
+    """A tier is dominated only when another one is at least as good on every metric."""
+    _tier(world, "big", BIG, 2, 2, uncached=9_000)
+    _tier(world, "small", SMALL, 1, 2, uncached=1_000)
+    _tier(world, "worst", "gemini-4-helium", 1, 2, uncached=9_000)
+    ranks = {c["model"]: c["pareto_optimal"] for c in evaluate_models(world.repo)["cells"]}
+    assert ranks == {BIG: True, SMALL: True, "gemini-4-helium": False}
 
 
 def test_cheaper_tier_with_more_turns_is_not_recommended(world: EvalWorld) -> None:
@@ -258,6 +292,13 @@ def test_text_report_shows_unknown_values_and_recommendation(world: EvalWorld, c
     )
     assert f"tdd | {BIG}:unknown | runs 1 | first-pass unknown of 0" in out
     assert f"{SKILL}: ok: first_pass_rate 1 -> 1" in out
+
+
+def test_text_comparison_prints_large_numbers_in_full(world: EvalWorld) -> None:
+    world.run("a", SKILL, BIG, uncached=1_234_567)
+    world.run("b", SKILL, SMALL, uncached=1_234_999)
+    text = format_model_report(evaluate_models(world.repo, compare=(parse_selector(BIG), parse_selector(SMALL))))
+    assert "mean_billed_tokens 1,234,567 -> 1,234,999" in text
 
 
 def test_text_report_without_runs(world: EvalWorld) -> None:
