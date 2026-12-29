@@ -311,7 +311,7 @@ def _load_ledger(name: str, text: str, *, allow_seeded: bool) -> tuple[dict[str,
 
 
 def _validate_committed_ledger(ledger_path: Path, repo_root: Path, pr_head: str | None) -> list[str]:
-    """Validates a ledger that is not in the checkout but may be in `pr_head`, the head commit of a pull request.
+    """Validates a ledger from `pr_head`, the head commit of a pull request.
 
     The checkout does not hold the pull request's files, so the checks that read files or transcripts are left out.
     """
@@ -328,6 +328,15 @@ def _validate_committed_ledger(ledger_path: Path, repo_root: Path, pr_head: str 
     ]
 
 
+def _pr_changed_ledgers(repo_root: Path, pr_head: str, rel: str = ".infigraph/reviews") -> set[str] | None:
+    """Returns ledger paths changed between the default merge-base and `pr_head`, or `None` if git cannot run."""
+    base = _find_default_merge_base(repo_root) or "HEAD"
+    diff = _git.run_git(repo_root, "diff", "--name-only", f"{base}...{pr_head}", "--", rel, timeout=5)
+    if diff is None:
+        return None
+    return set(diff.stdout.splitlines()) if diff.returncode == 0 else set()
+
+
 def validate_audit_ledger(
     ledger_path: Path,
     repo_root: Path,
@@ -340,7 +349,14 @@ def validate_audit_ledger(
     """Validates one `.infigraph/reviews/issue_<N>_audit.json` ledger file, or its copy in commit `pr_head`."""
     if not ledger_path.is_file():
         return _validate_committed_ledger(ledger_path, repo_root, pr_head)
-    data, errors = _load_ledger(ledger_path.name, ledger_path.read_text(encoding="utf-8"), allow_seeded=allow_seeded)
+    local_text = ledger_path.read_text(encoding="utf-8")
+    if pr_head is not None:
+        rel = ledger_path.relative_to(repo_root).as_posix()
+        if _pr_changed_ledgers(repo_root, pr_head, rel):
+            committed_text = _git.run_git_stdout(repo_root, "show", f"{pr_head}:{rel}")
+            if committed_text is not None and committed_text != local_text:
+                return _validate_committed_ledger(ledger_path, repo_root, pr_head)
+    data, errors = _load_ledger(ledger_path.name, local_text, allow_seeded=allow_seeded)
     if data is None:
         return errors
 
@@ -397,26 +413,25 @@ def _is_active_ledger(repo_root: Path, ledger: Path) -> bool:
 
 def _ledgers_of_pr(
     repo_root: Path, ledgers: list[Path], pr_head: str, closing_text: str, *, closes_issues: bool
-) -> list[Path]:
-    """Keeps the local ledgers that can belong to the pull request with head commit `pr_head`.
+) -> tuple[list[Path], list[Path]]:
+    """Returns `(local_candidates, pr_changed)` for the pull request with head commit `pr_head`.
 
-    Those are the ledgers that its commits change. Open ledgers also stay when one of them can be the unfinished audit
-    of this pull request: each one if it closes no issue, else those whose issue number is in `closing_text`. A
-    `pr_head` that is not in the local object store changes no ledger here; a git call that cannot run keeps every
-    ledger.
+    `pr_changed` are the ledgers that the PR's commits add or modify (even if absent or clean/`VERIFIED_COMPLETE` on
+    local disk). `local_candidates` are local open ledgers that can be the unfinished audit of this pull request: each
+    one if it closes no issue, else those whose issue number is in `closing_text`. A `pr_head` that is not in the
+    local object store changes no ledger here; a git call that cannot run keeps every local ledger.
     """
-    base = _find_default_merge_base(repo_root) or "HEAD"
-    diff = _git.run_git(repo_root, "diff", "--name-only", f"{base}...{pr_head}", "--", ".infigraph/reviews", timeout=5)
-    if diff is None:
-        return ledgers
-    changed = set(diff.stdout.splitlines()) if diff.returncode == 0 else set()
+    changed = _pr_changed_ledgers(repo_root, pr_head)
+    if changed is None:
+        return ledgers, []
+    pr_changed = [repo_root / rel for rel in sorted(changed) if re.fullmatch(r"issue_\d+_audit\.json", Path(rel).name)]
     named = {f"issue_{num}_audit.json" for num in re.findall(r"\d+", closing_text)}
-    return [
+    local_candidates = [
         ledger
         for ledger in ledgers
-        if ledger.relative_to(repo_root).as_posix() in changed
-        or ((not closes_issues or ledger.name in named) and _read_ledger_phase(ledger) != "VERIFIED_COMPLETE")
+        if (not closes_issues or ledger.name in named) and _read_ledger_phase(ledger) != "VERIFIED_COMPLETE"
     ]
+    return local_candidates, pr_changed
 
 
 def _select_target_ledgers(
@@ -436,10 +451,11 @@ def _select_target_ledgers(
     if closed and mode != "strict":
         return closed
     ledgers = sorted(reviews_dir.glob("issue_*_audit.json"))
+    pr_changed: list[Path] = []
     if pr_head is not None:
-        ledgers = _ledgers_of_pr(repo_root, ledgers, pr_head, closing_text, closes_issues=bool(closed))
+        ledgers, pr_changed = _ledgers_of_pr(repo_root, ledgers, pr_head, closing_text, closes_issues=bool(closed))
     active = [ledger for ledger in ledgers if _is_active_ledger(repo_root, ledger)]
-    return list(dict.fromkeys([*active, *closed]))
+    return list(dict.fromkeys([*active, *pr_changed, *closed]))
 
 
 @overload

@@ -54,7 +54,7 @@ When an agent merges a pull request, the `PreToolUse` merge guard checks only th
 
 - The guard reads closing keywords from the PR body, its commit messages, and the merge commit message in the merge call. It denies the merge when it cannot read the PR.
 - The ledger of each closed issue must pass. If the checkout does not hold that ledger, the guard reads it from the PR's head commit and checks everything that does not need the PR's files or the reviewer's transcript. `verify --verify-issue-audits` in CI checks the artifact hashes and symbols. A ledger in neither place denies the merge.
-- An active ledger that the PR's commits change must pass too.
+- A ledger added or changed by the PR's commits must pass too (validated from the PR's head commit when it differs from or is absent in the checkout).
 - If the PR closes no issue, open ledgers (`SEEDED_OPEN` or unreadable) still deny the merge, because one of them can be this PR's unfinished audit. If it closes an issue, only the open ledgers of issues that its text names do.
 - `git merge`, and a PR of a different repository than the checkout, still need every active ledger to pass.
 

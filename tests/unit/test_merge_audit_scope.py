@@ -194,6 +194,26 @@ def test_ledger_that_the_pr_changes_is_checked_without_a_closing_keyword(merge: 
     assert merge(head=_git(repo, "rev-parse", "main")) == {"decision": "allow"}
 
 
+def test_pr_head_modifying_clean_local_ledger_to_seeded_open_denies(merge: Merge, repo: Path) -> None:
+    """When main has a clean VERIFIED_COMPLETE ledger and pr_head changes it to SEEDED_OPEN, validate pr_head."""
+    _git(repo, "add", "-f", str(repo / LEDGER_DIR / "issue_26_audit.json"))
+    _git(repo, "commit", "-m", "test: clean verified ledger 26")
+    _git(repo, "checkout", "-q", "-b", "feat/pr-99")
+    head = _commit_ledger(repo, 26, _ledger("SEEDED_OPEN"))
+    _git(repo, "checkout", "-q", "main")
+    decision = merge(head=head)
+    assert decision["decision"] == "deny"
+    assert "SEEDED_OPEN" in decision["reason"]
+
+
+def test_ledgers_of_pr_fails_closed_when_git_diff_returns_none(merge: Merge) -> None:
+    """If git diff cannot run (returns None), the merge guard keeps all local ledgers."""
+    with patch("antigravity_guard.issue_audit._pr_changed_ledgers", return_value=None):
+        decision = merge(head=UNKNOWN_SHA)
+    assert decision["decision"] == "deny"
+    assert "stale artifact_sha256" in decision["reason"]
+
+
 def test_unknown_pr_head_keeps_the_full_scan(merge: Merge) -> None:
     assert "stale artifact_sha256" in merge(head=None)["reason"]
 
