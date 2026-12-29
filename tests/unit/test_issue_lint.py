@@ -616,6 +616,7 @@ def _write_import_style(repo: Path, style: str) -> None:
         "infigraph impact: zero direct callers.",
         "**0** callers per `find-refs`.",
         "No callers (file_deps).",
+        "`impact` shows no other in-repo callers.",
     ],
 )
 def test_zero_caller_claim_needs_search_code_where_imports_are_hidden(tmp_path: Path, style: str, claim: str) -> None:
@@ -639,6 +640,10 @@ def test_zero_caller_claim_needs_search_code_where_imports_are_hidden(tmp_path: 
         ('{"type": "module"}', "`infigraph file-deps`: 0 callers."),
         ("none", "`infigraph file-deps`: 0 callers."),
         ("{}", "`infigraph file-deps`: 10 callers."),
+        ("{}", "No impact on callers."),
+        ("{}", "No impact. The change has 0 callers in the docs."),
+        ("{}", "`infigraph impact`: 0 of 12 callers need changes."),
+        ("{}", "`infigraph file-deps`: 12 callers. No changes to callers needed."),
         ("{}", "`infigraph file-deps`: 3 callers."),
     ],
 )
@@ -739,6 +744,7 @@ def test_lint_never_writes_without_the_flag(tmp_path: Path) -> None:
         "[#9](https://github.com/other/repo/issues/9)",
         "<!-- for example #9 -->",
         "<!-- never closed #9",
+        "```\n#9\n```",
         "repo#9",
     ],
 )
@@ -749,6 +755,47 @@ def test_sync_blockers_skips_references_outside_this_repository(tmp_path: Path, 
     assert not ok
     assert fake.writes == []
     assert "`--sync-blockers` skipped #" in msg
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        "<!--\n## Blocked by\n- #9 (example)\n-->\n## Blocked by\n- #7\n",
+        "```md\n## Blocked by\n- #9\n```\n## Blocked by\n- #7\n",
+        "- ~~~md\n  ## Blocked by\n  - #9\n  ~~~\n## Blocked by\n- #7\n",
+        "````md\n```\n## Blocked by\n- #9\n```\n````\n## Blocked by\n- #7\n",
+        "Use `<!--` to start a comment.\n## Blocked by\n- #7\n",
+        "```md\n<!--\n```\n## Blocked by\n- #7\n",
+        "## Blocked by\n<!--\n## Notes\n-->\n- #7\n",
+    ],
+)
+def test_sync_blockers_reads_only_the_section_that_a_reader_sees(tmp_path: Path, body: str) -> None:
+    """A `## Blocked by` heading in an HTML comment or a fenced block is an example, not the section (#116)."""
+    fake = _FakeGitHub({5: body})
+    ok, msg = _lint_with(fake, tmp_path)
+    assert ok, msg
+    assert fake.writes == [(5, 7)]
+
+
+def test_commented_example_section_lists_no_blockers(tmp_path: Path) -> None:
+    fake = _FakeGitHub({5: "<!--\n## Blocked by\n- #9 (example)\n-->\n## Blocked by\nNone\n"})
+    ok, msg = _lint_with(fake, tmp_path)
+    assert ok, msg
+    assert fake.writes == []
+
+
+def test_sync_blockers_writes_to_the_repository_of_the_path(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """`GITHUB_REPOSITORY` does not redirect the reads and writes away from the origin of `--cwd` (#116)."""
+    fake = _FakeGitHub({5: "## Blocked by\n- #7\n"})
+    _write_required_skills(tmp_path)
+    subprocess.run(["git", "init", "-q", str(tmp_path)], check=True)
+    origin = ["remote", "add", "origin", "https://github.com/o/r.git"]
+    subprocess.run(["git", "-C", str(tmp_path), *origin], check=True)
+    monkeypatch.setenv("GITHUB_REPOSITORY", "other/repo")
+    with patch.object(github, "run_gh", side_effect=lambda args, **kw: fake.run(["gh", *args], **kw)):
+        ok, msg = issue_lint.lint_issue(tmp_path, issue_num=5, sync_blockers=True)
+    assert ok, msg
+    assert fake.writes == [(5, 7)]
 
 
 @pytest.mark.parametrize(

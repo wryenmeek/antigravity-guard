@@ -57,8 +57,15 @@ _BLOCKED_BY_SECTION_RE = re.compile(
     r"(?im)^#{2,3}\s+blocked\s+by\b.*?(?=^#{1,3}\s+|\Z)",
     re.DOTALL,
 )
+# Text that a reader of the rendered issue does not take as its content: a fenced block or an HTML comment. An inline
+# code span matches first, as `span`, so that a quoted `<!--` does not start a comment.
+_HIDDEN_MARKDOWN_RE = re.compile(
+    r"^[ \t]*(?:[-*+][ \t]+)?(?P<fence>`{3,}(?=[^`\n]*$)|~{3,})[^\n]*$.*?(?:^[ \t]*(?P=fence)[`~]*[ \t]*$|\Z)"
+    r"|(?P<span>(?<!`)(?P<ticks>`+)(?!`)[^\n]*?(?<!`)(?P=ticks)(?!`))"
+    r"|<!--.*?-->|^[ \t]*(?:[-*+][ \t]+)?<!--(?!.*?-->).*\Z",
+    re.DOTALL | re.MULTILINE,
+)
 _ISSUE_REF_RE = re.compile(r"(?:#|/issues/)(\d+)\b")
-_HTML_COMMENT_RE = re.compile(r"<!--.*?(?:-->|\Z)", re.DOTALL)
 # `#12`, `owner/repo#12` or `.../owner/repo/issues/12`; group 1 is the repository when the reference names one.
 _QUALIFIED_ISSUE_REF_RE = re.compile(r"(?:(?<![\w.-])([\w.-]{1,39}/[\w.-]{1,100})(?:#|/issues/)|(?<![\w./&-])#)(\d+)\b")
 _SKILL_CRITERIA_SEC_RE = re.compile(
@@ -71,8 +78,15 @@ _AC_SEC_RE = re.compile(
 )
 _AC_CHECKLIST_RE = re.compile(r"(?m)^\s*-\s+\[\s*\]")
 _SKILL_TOKEN_RE = re.compile(r"`([a-zA-Z0-9][a-zA-Z0-9_-]{1,63})`")
-_ZERO_CALLERS_RE = re.compile(r"(?<![\w.])(?:0|zero|no)[`*]*\s+(?:\w+\s+){0,2}callers?\b", re.IGNORECASE)
-_IMPORT_GRAPH_TOOL_RE = re.compile(r"\b(?:file[-_]deps|find[-_]refs|impact)\b", re.IGNORECASE)
+# Up to two adjectives may stand before "callers". A preposition there ("0 of 12 callers", "no impact on callers") gives
+# the sentence another meaning.
+_ZERO_CALLERS_RE = re.compile(
+    r"(?<![\w.])(?:0|zero|no)[`*]*\s+(?:(?!(?:of|on|to|for|from|in|with|by|at)\s)[\w-]+\s+){0,2}callers?\b",
+    re.IGNORECASE,
+)
+_IMPORT_GRAPH_TOOL_RE = re.compile(
+    r"\b(?:file[-_]deps|find[-_]refs|infigraph[`*\s_-]+impact)\b|`impact\b", re.IGNORECASE
+)
 _SEARCH_CODE_RE = re.compile(r"\bsearch[-_]code\b", re.IGNORECASE)
 _HITL_INDICATOR_RE = re.compile(
     r"\b(?:manual\s+(?:human\s+)?curation|human\s+(?:curation|approval|upload|testing\s+only)"
@@ -178,12 +192,22 @@ def _matching_required_skills(repo_root: Path, paths: list[str]) -> list[str]:
     return sorted(matched)
 
 
+def _blocked_by_section(body: str) -> tuple[str, str]:
+    """Returns the `## Blocked by` section as `(raw, visible)`; `visible` has blanks for fenced blocks and comments.
+
+    A heading inside a fenced block or an HTML comment neither starts nor ends the section.
+    """
+    visible = _HIDDEN_MARKDOWN_RE.sub(
+        lambda m: m.group(0) if m["span"] else re.sub(r"[^\n]", " ", m.group(0)),
+        body,
+    )
+    match = _BLOCKED_BY_SECTION_RE.search(visible)
+    return (body[match.start() : match.end()], match.group(0)) if match else ("", "")
+
+
 def _extract_markdown_blocked_by(body: str) -> set[int]:
-    """Extracts issue numbers referenced under a `## Blocked by` heading."""
-    match = _BLOCKED_BY_SECTION_RE.search(body)
-    if not match:
-        return set()
-    return {int(n) for n in _ISSUE_REF_RE.findall(match.group(0))}
+    """Extracts issue numbers referenced under a `## Blocked by` heading, also the ones in a comment or fenced block."""
+    return {int(n) for n in _ISSUE_REF_RE.findall(_blocked_by_section(body)[0])}
 
 
 def _known_skills(repo_root: Path) -> frozenset[str]:
@@ -364,10 +388,10 @@ def _check_blocked_by_consistency(
 def _same_repo_blockers(body: str, repo_slug: str) -> set[int]:
     """Issue numbers under `## Blocked by` that certainly name an issue in `repo_slug`.
 
-    Leaves out references in HTML comments, and any number that is also used with another repository's name.
+    Leaves out references in HTML comments and fenced blocks, and any number that is also used with another
+    repository's name.
     """
-    match = _BLOCKED_BY_SECTION_RE.search(body)
-    refs = _QUALIFIED_ISSUE_REF_RE.findall(_HTML_COMMENT_RE.sub("", match.group(0))) if match else []
+    refs = _QUALIFIED_ISSUE_REF_RE.findall(_blocked_by_section(body)[1])
     foreign = {num for slug, num in refs if slug and slug.lower() != repo_slug.lower()}
     return {int(num) for _, num in refs if num not in foreign}
 
@@ -525,11 +549,15 @@ def parse_issue_spec(spec: str) -> list[int]:
 
 
 def _resolve_repo_slug(repo: str | None, repo_root: Path) -> str | None:
+    """Returns `repo`, else the repository of `repo_root`; `GITHUB_REPOSITORY` counts only when the path has none."""
     if repo:
         return repo
     try:
-        owner, name = get_repo_owner_and_name(cwd=str(repo_root))
-        return f"{owner}/{name}" if owner and name else None
+        for use_env in (False, True):
+            owner, name = get_repo_owner_and_name(cwd=str(repo_root), use_env=use_env)
+            if owner and name:
+                return f"{owner}/{name}"
+        return None
     except Exception:
         return None
 
