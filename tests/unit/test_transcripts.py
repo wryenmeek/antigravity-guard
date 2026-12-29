@@ -64,7 +64,10 @@ def repo(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
 
 
 def _write_transcript(path: Path, *entries: dict[str, object]) -> Path:
-    path.write_text("".join(json.dumps(entry) + "\n" for entry in entries), encoding="utf-8")
+    path.write_text(
+        "".join(json.dumps(entry, ensure_ascii=False) + "\n" for entry in entries),
+        encoding="utf-8",
+    )
     return path
 
 
@@ -138,12 +141,34 @@ def test_child_subagent_ids_skips_malformed_lines(tmp_path: Path) -> None:
     assert _transcripts.child_subagent_ids(log) == set()
 
 
+@pytest.mark.parametrize(
+    "tool_calls",
+    [None, f"invoke_subagent {CHILD}", {"name": "invoke_subagent", "result": {"id": CHILD}}],
+)
+def test_child_subagent_ids_handles_null_or_non_list_tool_calls(tmp_path: Path, tool_calls: object) -> None:
+    log = _write_transcript(
+        tmp_path / "parent.jsonl",
+        {"type": "PLANNER_RESPONSE", "tool_calls": tool_calls, "note": f"invoke_subagent {CHILD}"},
+    )
+    assert _transcripts.child_subagent_ids(log) == set()
+
+
 def test_claude_parent_reported_agent_streams_and_handles_oserror(tmp_path: Path) -> None:
     assert _transcripts.claude_parent_reported_agent(tmp_path, AGENT_ID) is False  # directory -> OSError
     assert _transcripts.claude_parent_reported_agent(tmp_path / "missing.jsonl", AGENT_ID) is False
 
-    parent = _write_transcript(tmp_path / "parent.jsonl", {"toolUseResult": {"agentId": AGENT_ID.upper()}})
+    parent = _write_transcript(
+        tmp_path / "parent.jsonl",
+        {"toolUseResult": {"agentId": AGENT_ID.upper()}, "note": "a\u2028b"},
+    )
     assert _transcripts.claude_parent_reported_agent(parent, AGENT_ID) is True
+    assert _transcripts.claude_parent_reported_agent(parent, f"  {AGENT_ID.upper()}  ") is True
+    assert _transcripts.claude_parent_reported_agent(parent, "") is False
+    assert _transcripts.claude_parent_reported_agent(parent, "   ") is False
+
+    empty_id_parent = _write_transcript(tmp_path / "empty_id.jsonl", {"toolUseResult": {"agentId": ""}})
+    assert _transcripts.claude_parent_reported_agent(empty_id_parent, "") is False
+    assert _transcripts.claude_parent_reported_agent(empty_id_parent, "   ") is False
 
 
 @pytest.mark.parametrize(

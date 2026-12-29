@@ -51,9 +51,11 @@ def _iter_entries(path: Path, wanted: Callable[[str], bool]) -> Iterator[dict[st
 def _entry_child_ids(entry: dict[str, Any]) -> set[str]:
     """Extracts lowercase UUIDv4 subagent and workflow child IDs from a non-error parent transcript entry."""
     found: set[str] = set()
-    for tc in entry.get("tool_calls", []):
-        if isinstance(tc, dict) and tc.get("name") == "invoke_subagent":
-            found |= _find_uuid4s(json.dumps(tc))
+    tool_calls = entry.get("tool_calls")
+    if isinstance(tool_calls, list):
+        for tc in tool_calls:
+            if isinstance(tc, dict) and tc.get("name") == "invoke_subagent":
+                found |= _find_uuid4s(json.dumps(tc))
     content = str(entry.get("content", ""))
     tool_name = entry.get("tool") or entry.get("name")
     if tool_name == "invoke_subagent" and "[ANTIGRAVITY ISSUE" not in content:
@@ -115,6 +117,9 @@ def _is_claude_tool_error(entry: dict[str, Any]) -> bool:
 
 def claude_parent_reported_agent(parent_log: Path, agent_id: str) -> bool:
     """True when a non-error tool-result line in the parent Claude transcript carries `toolUseResult.agentId`."""
+    agent_id = agent_id.strip().lower()
+    if not agent_id:
+        return False
     for entry in _iter_entries(parent_log, lambda line: agent_id in line.lower()):
         result = entry.get("toolUseResult")
         if (
