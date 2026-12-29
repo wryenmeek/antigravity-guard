@@ -43,7 +43,7 @@ Three facts control the design of a merge:
 2. **Percentages cannot be merged.** Two sessions with cache hit rates of 90% and 10% gave a real total of 17.3%, not 50%. Store token counts and compute the rate from the sum.
 3. **Rounding needs one rule.** `Billed Tokens` rounds per session. A second implementation that adds the tokens first and rounds once differed by up to 7 tokens in 5000 random receipts of 1 to 40 sessions. That is small, but the two numbers would not match on the page.
 
-One more finding: when a child database cannot be read, `generate_and_post_telemetry` leaves the child out without a message. A missing parent stops the post.
+One more finding: `generate_and_post_telemetry` leaves out a child whose database is missing, with no message. When that database is corrupt, only standard error has a warning. The posted report shows neither case. A missing parent stops the post.
 
 ## Alternatives
 
@@ -108,6 +108,7 @@ class SessionEntry:
     @property
     def full(self) -> Spend: ...                 # own + children
 
+def calc_usd_cost(uncached: int, cached: int, output: int) -> float: ...  # moves here; telemetry re-exports it
 def merge_entries(stored: Iterable[SessionEntry], local: Iterable[SessionEntry]) -> tuple[SessionEntry, ...]: ...
 def render_pr_receipt(pr: int, repo: str, entries, external, claude_spend, *, verified_at: str) -> str: ...
 def render_issue_receipt(issue: IssueRef, entries, *, verified_at: str) -> str: ...
@@ -144,7 +145,7 @@ This shows that one implementation can serve all three rules. It does not test `
 Each step is one PR and leaves the tests green.
 
 1. Add `receipts.py` with `Spend`. Make `get_session_telemetry`, `_aggregate_session_totals`, and the row functions use it. `get_session_telemetry` keeps its `dict` result, because it is a public name. Add a test that compares the Markdown with a stored report.
-2. Move the table and the PR renderer to `receipts.py`. Keep `RECEIPT_START`, `RECEIPT_END`, and the other public names in `telemetry` and `cli`.
+2. Move the table, the PR renderer, and `calc_usd_cost` to `receipts.py`. The report prints the cost, so if that function stays in `telemetry.py`, the two modules import each other. Keep `RECEIPT_START`, `RECEIPT_END`, and the other public names in `telemetry` and `cli`.
 3. Add an AST ratchet (ADR-0009): the 25% rule and the cache hit formula may only be in `receipts.py`. This keeps the rule true after the spike.
 4. Land #56 (`CommentStore`), after #55.
 5. Build #59 on `SessionEntry`, `merge_entries`, and `render_issue_receipt`.
@@ -152,7 +153,7 @@ Each step is one PR and leaves the tests green.
 
 This path keeps ADR-0002 (local spend, receipt in a comment) and follows the scope of ADR-0007 (proposed).
 
-Steps 1 to 3 have no user-visible change. They touch the same functions as #55, so start after it.
+Steps 1 to 3 have no user-visible change. They touch the same file as #55, but not the same functions, so they do not have to wait for it.
 
 ## What would make this recommendation wrong
 
