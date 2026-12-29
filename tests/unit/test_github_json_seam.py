@@ -106,6 +106,26 @@ def test_view_reader_rejects_a_payload_that_is_not_an_object() -> None:
         github.get_pr_body(3, "o/r")
 
 
+@pytest.mark.parametrize("payload", ["null", "{}"])
+def test_workflow_list_readers_reject_wrong_shape_json(payload: str) -> None:
+    with _run(_done(payload)):
+        res = workflows.fetch_open_prs("o/r")
+    assert res["repo"] == "o/r"
+    assert res["ok"] is False
+    assert res["error"]
+    assert res["prs"] == []
+
+    with _run(_done(payload)), pytest.raises(RuntimeError, match="unexpected payload"):
+        workflows.fetch_candidate_issues("o/r")
+
+
+@pytest.mark.parametrize("payload", ["null", "[]"])
+def test_workflow_object_readers_reject_wrong_shape_json(payload: str) -> None:
+    with _run(_done(payload)):
+        assert workflows.fetch_pr_details("o/r", 1) == {"files": [], "reviews": [], "recent_comments": []}
+        assert workflows.fetch_candidate_issues("o/r", issues=[1]) == []
+
+
 def test_json_reads_strip_git_hook_env(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("GIT_DIR", "/tmp/poison")
     with patch.object(github.subprocess, "run", return_value=_done(json.dumps({"body": "x"}))) as run:
