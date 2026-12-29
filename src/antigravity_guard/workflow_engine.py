@@ -756,6 +756,7 @@ _ISSUE_IMPLEMENT_ARGUMENTS = frozenset(
         "draft",
         "post_telemetry",
         "cleanup_worktree",
+        "bootstrap_env",
         "dry_run",
     }
 )
@@ -767,6 +768,46 @@ ISSUE_IMPLEMENT_SCHEMA: dict[str, Any] = {
         "files_changed": {"type": "array", "items": {"type": "string"}},
         "tests_run": {"type": "array", "items": {"type": "string"}},
         "notes": {"type": "string"},
+    },
+}
+
+
+AC_AUDIT_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "required": ["verdict", "acceptance_criteria", "findings", "issue_complete", "remaining_work"],
+    "properties": {
+        "verdict": {"type": "string", "enum": ["pass", "changes_requested", "error"]},
+        "issue_complete": {"type": "boolean"},
+        "remaining_work": {"type": "array", "items": {"type": "string"}},
+        "acceptance_criteria": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "required": ["id", "description", "status", "artifact", "symbols"],
+                "properties": {
+                    "id": {"type": "string"},
+                    "description": {"type": "string"},
+                    "status": {"type": "string", "enum": ["IMPLEMENTED", "PARTIAL", "MISSING"]},
+                    "artifact": {"type": "string"},
+                    "symbols": {"type": "array", "items": {"type": "string"}},
+                },
+            },
+        },
+        "findings": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "required": ["id", "severity", "file", "issue", "suggested_fix"],
+                "properties": {
+                    "id": {"type": "string"},
+                    "severity": {"type": "string", "enum": ["high", "medium", "low"]},
+                    "file": {"type": "string"},
+                    "line": {"type": ["integer", "null"]},
+                    "issue": {"type": "string"},
+                    "suggested_fix": {"type": "string"},
+                },
+            },
+        },
     },
 }
 
@@ -853,6 +894,7 @@ def normalize_issue_implement_arguments(value: Any) -> dict[str, Any]:
         "draft": _boolean(raw.get("draft", False), "draft"),
         "post_telemetry": _boolean(raw.get("post_telemetry", True), "post_telemetry"),
         "cleanup_worktree": _boolean(raw.get("cleanup_worktree", True), "cleanup_worktree"),
+        "bootstrap_env": _boolean(raw.get("bootstrap_env", True), "bootstrap_env"),
         "dry_run": _boolean(raw.get("dry_run", False), "dry_run"),
     }
 

@@ -15,6 +15,9 @@ import shlex
 import shutil
 import subprocess
 import tempfile
+import time
+import tomllib
+from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime
 from pathlib import Path
@@ -53,6 +56,11 @@ def parse_github_slug(remote_url: str | None) -> str | None:
     if not owner or not repo:
         return None
     return f"{owner}/{repo}"
+
+
+def detect_origin_slug(repo_path: Path) -> str | None:
+    """Read `owner/repo` from the local `origin` URL, with no network call."""
+    return parse_github_slug(_git.run_git_stdout(repo_path, "config", "--get", "remote.origin.url"))
 
 
 def detect_repo_slug(repo_path: Path, timeout_sec: int = 15) -> str | None:
@@ -136,6 +144,21 @@ def summarize_check_rollup(checks: list[dict[str, Any]] | None) -> tuple[str, li
     return "unknown", []
 
 
+def _failed_check_items(checks: list[dict[str, Any]] | None) -> list[dict[str, Any]]:
+    return [item for item in checks or [] if _classify_check_item(item)[0] == "failed"]
+
+
+def fetch_not_started_checks(repo_slug: str, pr_number: int, *, timeout_sec: int = 15) -> list[github.NotStartedCheck]:
+    """Find a PR's failed checks that ran no step. Best effort: returns `[]` when GitHub cannot be read."""
+    cmd = ["gh", "pr", "view", str(pr_number), "--repo", repo_slug, "--json", "statusCheckRollup"]
+    try:
+        data = github.run_gh_json(cmd, timeout=timeout_sec)
+    except RuntimeError:
+        return []
+    checks = data.get("statusCheckRollup") if isinstance(data, dict) else None
+    return github.find_not_started_checks(repo_slug, _failed_check_items(checks), timeout=timeout_sec)
+
+
 def _normalize_pr(repo_slug: str, pr: dict[str, Any]) -> dict[str, Any]:
     author = pr.get("author") or {}
     ci_status, failed_checks = summarize_check_rollup(pr.get("statusCheckRollup"))
@@ -153,6 +176,8 @@ def _normalize_pr(repo_slug: str, pr: dict[str, Any]) -> dict[str, Any]:
         "merge_state": pr.get("mergeStateStatus") or "UNKNOWN",
         "ci_status": ci_status,
         "failed_checks": failed_checks,
+        "failed_check_items": _failed_check_items(pr.get("statusCheckRollup")),
+        "not_started_checks": [],
     }
 
 
@@ -217,6 +242,14 @@ def fetch_pr_details(repo_slug: str, pr_number: int, *, timeout_sec: int = 20) -
     return {"files": files, "reviews": reviews, "recent_comments": comments}
 
 
+def _fetch_details_and_check_reasons(pr: dict[str, Any]) -> dict[str, Any]:
+    not_started = github.find_not_started_checks(pr["repo"], pr["failed_check_items"])
+    return {
+        **fetch_pr_details(pr["repo"], int(pr["number"])),
+        "not_started_checks": [check.summary for check in not_started],
+    }
+
+
 def fetch_open_prs_parallel(
     repo_slugs: list[str],
     *,
@@ -249,7 +282,7 @@ def fetch_open_prs_parallel(
         if detail_targets:
             detail_workers = max(1, min(max_workers, len(detail_targets)))
             with ThreadPoolExecutor(max_workers=detail_workers) as pool:
-                details = list(pool.map(lambda p: fetch_pr_details(p["repo"], int(p["number"])), detail_targets))
+                details = list(pool.map(_fetch_details_and_check_reasons, detail_targets))
             for pr, det in zip(detail_targets, details, strict=True):
                 pr.update(det)
 
@@ -340,10 +373,15 @@ def _apply_skill_rule(
 
 
 def get_scoped_staged_diff(repo_path: Path, files: list[str], *, max_chars: int = 24000, timeout_sec: int = 20) -> str:
-    """Return inline staged diff for `files`, falling back to `--stat` if over `max_chars`."""
+    """Return inline staged diff for `files`, falling back to `--stat` if over `max_chars`.
+
+    Git can treat a PDF or a legacy-encoded file as text, so bytes that do not decode become U+FFFD.
+    """
     if not files:
         return ""
-    diff_text = _git.run_git_stdout(repo_path, "diff", "--cached", "--", *files, timeout=timeout_sec) or ""
+    diff_text = (
+        _git.run_git_stdout(repo_path, "diff", "--cached", "--", *files, timeout=timeout_sec, errors="replace") or ""
+    )
     if len(diff_text) <= max_chars:
         return diff_text
     stat_text = _git.run_git_stdout(repo_path, "diff", "--cached", "--stat", "--", *files, timeout=timeout_sec) or ""
@@ -351,6 +389,16 @@ def get_scoped_staged_diff(repo_path: Path, files: list[str], *, max_chars: int 
         f"[Diff truncated: {len(diff_text):,} chars > {max_chars:,} limit. "
         f"Inspect selectively with targeted reads.]\n{stat_text}"
     )
+
+
+def _worktree_env(repo_path: Path) -> dict[str, str]:
+    """Return the environment for repository commands, with `<repo>/.venv` active when it exists."""
+    env = dict(os.environ)
+    bin_dir = repo_path / ".venv" / "bin"
+    if bin_dir.is_dir():
+        env["VIRTUAL_ENV"] = str(bin_dir.parent)
+        env["PATH"] = os.pathsep.join(filter(None, (str(bin_dir), env.get("PATH"))))
+    return env
 
 
 def _run_single_precheck(repo_path: Path, cmd: str, timeout_sec: int) -> dict[str, Any] | None:
@@ -368,6 +416,7 @@ def _run_single_precheck(repo_path: Path, cmd: str, timeout_sec: int) -> dict[st
             text=True,
             timeout=timeout_sec,
             check=False,
+            env=_worktree_env(repo_path),
         )
     except (subprocess.TimeoutExpired, OSError) as exc:
         return {"command": cmd, "ok": False, "exit_code": 124, "output_tail": str(exc)[-1200:]}
@@ -375,13 +424,61 @@ def _run_single_precheck(repo_path: Path, cmd: str, timeout_sec: int) -> dict[st
     return {"command": cmd, "ok": proc.returncode == 0, "exit_code": proc.returncode, "output_tail": tail}
 
 
+def _configures_ruff(repo_path: Path) -> bool:
+    if any((repo_path / name).is_file() for name in ("ruff.toml", ".ruff.toml")):
+        return True
+    try:
+        pyproject = tomllib.loads((repo_path / "pyproject.toml").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False
+    tool = pyproject.get("tool")
+    return isinstance(tool, dict) and "ruff" in tool
+
+
+def _locks_ruff(repo_path: Path) -> bool:
+    try:
+        return 'name = "ruff"' in (repo_path / "uv.lock").read_text(encoding="utf-8")
+    except (OSError, UnicodeError):
+        return False
+
+
+def detect_format_check(repo_path: Path, *, timeout_sec: int = 120) -> str | None:
+    """Return the `ruff format --check .` command for a repository that configures ruff and keeps its files formatted.
+
+    Call it on the untouched worktree. The command must pass there: in a repository that does not use the formatter,
+    it would fail on files the change does not touch. The ruff in `.venv` or pinned in `uv.lock` comes before `PATH`.
+    """
+    if not _configures_ruff(repo_path):
+        return None
+    in_venv = (repo_path / ".venv" / "bin" / "ruff").is_file()
+    if not in_venv and _locks_ruff(repo_path) and shutil.which("uv"):
+        cmd = "uv run --locked ruff format --check ."
+    elif in_venv or shutil.which("ruff"):
+        cmd = "ruff format --check ."
+    else:
+        return None
+    baseline = _run_single_precheck(repo_path, cmd, timeout_sec)
+    return cmd if baseline is not None and baseline["ok"] else None
+
+
+def _has_staged_python(repo_path: Path) -> bool:
+    return any(f.endswith((".py", ".pyi")) for f in skill_receipts._git_files(repo_path, staged_only=True) or ())
+
+
 def run_pre_review_checks(
     repo_path: Path,
     commands: list[str],
     *,
+    format_check: str | None = None,
     timeout_sec: int = 120,
 ) -> list[dict[str, Any]]:
-    """Run deterministic pre-review commands (no `shell=True`), failing fast on first error."""
+    """Run deterministic pre-review commands (no `shell=True`), failing fast on first error.
+
+    Commands run with `<repo>/.venv/bin` first on `PATH` when it exists.
+    `format_check` (from `detect_format_check`) runs first, and only when a Python file is staged.
+    """
+    if format_check and _has_staged_python(repo_path):
+        commands = [format_check, *commands]
     results: list[dict[str, Any]] = []
     for cmd in commands:
         item = _run_single_precheck(repo_path, cmd, timeout_sec)
@@ -553,7 +650,8 @@ def format_pr_triage_markdown(
                 f"error | — | — | retry | {item.get('error', 'failed')} |"
             )
             continue
-        blockers = "; ".join(item.get("blockers") or []) or "none"
+        reasons = [str(b) for b in (item.get("not_started_checks") or [])]
+        blockers = "; ".join([*reasons, *(item.get("blockers") or [])]).replace("|", "\\|") or "none"
         lines.append(
             f"| `{item['repo']}` | #{item['number']} | {item.get('priority', 'medium')} | "
             f"{item.get('ci_status', '?')} | {item.get('review_status', '?')} | "
@@ -589,7 +687,7 @@ def format_skill_review_markdown(
         findings = item.get("findings") or []
         cid = str(item.get("conversation_id") or "—")[:8]
         lines.append(
-            f"| `{item['skill']}` | {item.get('enforcement', 'gate')} | "
+            f"| `{item.get('skill', '?')}` | {item.get('enforcement', 'gate')} | "
             f"{item.get('model', 'inherit')} | {item.get('verdict', 'unknown')} | "
             f"{len(findings)} | `{cid}` |"
         )
@@ -598,7 +696,7 @@ def format_skill_review_markdown(
         if not findings:
             continue
         lines.append("")
-        lines.append(f"**Findings from `{item['skill']}`:**")
+        lines.append(f"**Findings from `{item.get('skill', '?')}`:**")
         for finding in findings:
             loc = finding.get("file", "?")
             if finding.get("line"):
@@ -758,6 +856,33 @@ def format_issue_comments(comments: list[dict[str, Any]], *, max_chars: int = IS
     return joined
 
 
+def _is_reopened(repo_slug: str, issue_num: int, timeout_sec: int) -> bool:
+    try:
+        data = github.run_gh_json(["gh", "api", f"repos/{repo_slug}/issues/{int(issue_num)}"], timeout=timeout_sec)
+    except RuntimeError:
+        return False
+    return isinstance(data, dict) and data.get("state_reason") == "reopened"
+
+
+def find_landed_work(
+    repo_path: Path, repo_slug: str, issue_num: int, base_branch: str, *, timeout_sec: int = 30
+) -> tuple[str | None, list[str]]:
+    """Look on the base branch for work that already landed for an open issue, before a worktree or agent exists.
+
+    Returns `(closing_commit, mentions)`. `closing_commit` closes the issue on `origin/<base>`; it is `None` for an
+    issue that was reopened after that. `mentions` lists other recent commits that name the issue.
+    """
+    _run_git_cmd(repo_path, "fetch", "origin", base_branch, timeout_sec=timeout_sec)
+    ref = f"origin/{base_branch}"
+    closing = issue_audit.find_closing_commits(repo_path, [int(issue_num)], ref, timeout=timeout_sec).get(issue_num)
+    if closing and _is_reopened(repo_slug, issue_num, timeout_sec):
+        closing = None
+    grep = f"--grep=#{int(issue_num)}([^0-9]|$)"
+    log_args = ("log", "--extended-regexp", grep, "-n", "5", "--format=%h %s", ref, "--")
+    mentions = _git.run_git_stdout(repo_path, *log_args, timeout=timeout_sec, errors="replace")
+    return closing, mentions.splitlines() if mentions else []
+
+
 def make_issue_branch_name(issue: dict[str, Any], *, prefix: str | None = None) -> str:
     """Build a deterministic git branch name from issue number, labels, and title."""
     num = int(issue["number"])
@@ -800,6 +925,30 @@ def _run_git_cmd(repo_path: Path, *git_args: str, timeout_sec: int = 30) -> subp
     return proc
 
 
+_CONFIG_LOCK_ERROR = "could not lock config file"
+_WORKTREE_LOCK_RETRY_DELAYS = (0.2, 0.4, 0.8, 1.6)
+
+
+def _add_issue_worktree(repo_path: Path, wt_path: Path, branch_name: str, start_point: str, timeout_sec: int) -> None:
+    """Run `git worktree add`, waiting for another process that holds `.git/config.lock`.
+
+    Git creates the branch before it fails on the lock, so each try looks again if the branch exists.
+    """
+    for delay in (*_WORKTREE_LOCK_RETRY_DELAYS, None):
+        branch_ref = f"refs/heads/{branch_name}"
+        if _run_git_cmd(repo_path, "rev-parse", "--verify", branch_ref, timeout_sec=10).returncode == 0:
+            add_args: tuple[str, ...] = (str(wt_path), branch_name)
+        else:
+            add_args = ("-b", branch_name, str(wt_path), start_point)
+        proc = _run_git_cmd(repo_path, "worktree", "add", *add_args, timeout_sec=timeout_sec)
+        if proc.returncode == 0:
+            return
+        detail = (proc.stderr or proc.stdout).strip()
+        if delay is None or _CONFIG_LOCK_ERROR not in detail:
+            raise RuntimeError(f"git worktree add failed: {detail}")
+        time.sleep(delay)
+
+
 def prepare_issue_worktree(
     repo_path: Path,
     issue_num: int,
@@ -830,24 +979,66 @@ def prepare_issue_worktree(
     branch_exists = (
         _run_git_cmd(repo_path, "rev-parse", "--verify", f"refs/heads/{branch_name}", timeout_sec=10).returncode == 0
     )
-    if branch_exists:
-        add_args: tuple[str, ...] = ("worktree", "add", str(wt_path), branch_name)
-    else:
+    start_point = resolved_base
+    if not branch_exists:
         _run_git_cmd(repo_path, "fetch", "origin", resolved_base, timeout_sec=timeout_sec)
         origin_ref = f"origin/{resolved_base}"
         has_origin = _run_git_cmd(repo_path, "rev-parse", "--verify", origin_ref, timeout_sec=10).returncode == 0
         start_point = origin_ref if has_origin else resolved_base
-        add_args = ("worktree", "add", "-b", branch_name, str(wt_path), start_point)
-
-    proc = _run_git_cmd(repo_path, *add_args, timeout_sec=timeout_sec)
-    if proc.returncode != 0:
-        raise RuntimeError(f"git worktree add failed: {(proc.stderr or proc.stdout).strip()}")
+    _add_issue_worktree(repo_path, wt_path, branch_name, start_point, timeout_sec)
     return {
         "worktree_path": str(wt_path),
         "branch": branch_name,
         "base_branch": resolved_base,
         "created": True,
     }
+
+
+_ENVIRONMENT_FILE = Path(".agents") / "environment.json"
+
+
+def _read_install_command(worktree_path: Path) -> str | None:
+    env_file = worktree_path / _ENVIRONMENT_FILE
+    if not env_file.is_file():
+        return None
+    try:
+        config = json.loads(env_file.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise RuntimeError(f"Could not read {env_file}: {exc}") from exc
+    install = config.get("install") if isinstance(config, dict) else config
+    if install is not None and not isinstance(install, str):
+        raise RuntimeError(f"`install` in {env_file} must be a string")
+    return (install or "").strip() or None
+
+
+def bootstrap_issue_worktree(worktree_path: Path, *, timeout_sec: int = 600) -> str | None:
+    """Run the `install` command from the worktree's `.agents/environment.json` and return it.
+
+    Returns `None` when there is no command to run, and raises `RuntimeError` when the command fails. The command is
+    a shell line that belongs to the target repository, so it runs in a shell, exactly as written in the file.
+    """
+    install = _read_install_command(worktree_path)
+    if install is None:
+        return None
+    failure = f"Worktree setup command `{install}` from {_ENVIRONMENT_FILE} failed in {worktree_path}"
+    try:
+        proc = subprocess.run(
+            [shutil.which("bash") or "sh", "-c", install],
+            cwd=str(worktree_path),
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            errors="replace",
+            timeout=timeout_sec,
+            check=False,
+            env=_worktree_env(worktree_path),
+        )
+    except (subprocess.TimeoutExpired, OSError) as exc:
+        raise RuntimeError(f"{failure}: {exc}") from exc
+    if proc.returncode != 0:
+        tail = (proc.stdout + "\n" + proc.stderr).strip()[-1200:]
+        raise RuntimeError(f"{failure} (exit {proc.returncode}):\n{tail}")
+    return install
 
 
 def cleanup_issue_worktree(
@@ -927,6 +1118,67 @@ def write_issue_audit_ledger(
     return ledger_path
 
 
+_NEXT_HEADING_RE = re.compile(r"(?m)^#{1,6}\s")
+_CLOSING_REF_RE = re.compile(
+    r"\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?)\s*:?\s+(?=(?:[\w.-]+/[\w.-]+)?#\d|GH-\d|https?://\S+/issues/\d)",
+    re.IGNORECASE,
+)
+_REMAINING_WORK_MAX_ITEMS = 12
+_REMAINING_WORK_UNKNOWN = "The acceptance-criteria audit did not state whether the issue is complete."
+
+
+def _count_open_criteria(issue_body: str) -> int:
+    """Count unchecked items directly under `## Acceptance Criteria`, without its `###` subsections."""
+    section = issue_lint._AC_SEC_RE.search(issue_body or "")
+    if section is None:
+        return 0
+    return len(issue_lint._AC_CHECKLIST_RE.findall(_NEXT_HEADING_RE.split(section.group(1), maxsplit=1)[0]))
+
+
+def issue_remaining_work(issue_body: str, ac_result: dict[str, Any]) -> list[str]:
+    """List what an AC audit leaves open; an empty list means the audit shows the issue is complete.
+
+    Fails closed: missing or ambiguous audit data is reported as remaining work, so the PR does not close the issue.
+    """
+    listed = ac_result.get("remaining_work")
+    is_stated = isinstance(listed, list) and ac_result.get("issue_complete") is True
+    remaining = [str(item).strip() for item in listed if str(item).strip()] if isinstance(listed, list) else []
+    criteria = [ac for ac in (ac_result.get("acceptance_criteria") or []) if isinstance(ac, dict)]
+    for ac in criteria:
+        status = str(ac.get("status") or "").upper()
+        if status != "IMPLEMENTED":
+            remaining.append(f"{ac.get('id', 'AC')}: {ac.get('description', '')} ({status or 'no status'})")
+    expected = _count_open_criteria(issue_body)
+    if not criteria:
+        remaining.append("The audit lists no acceptance criteria.")
+    elif len(criteria) < expected:
+        remaining.append(f"The audit covers {len(criteria)} of the {expected} acceptance criteria in the issue.")
+    if not remaining and not (is_stated and ac_result.get("verdict") == "pass"):
+        remaining.append(_REMAINING_WORK_UNKNOWN)
+    return remaining
+
+
+def _issue_reference(num: int, remaining_work: list[str] | None) -> str:
+    """`Closes #N` only for an empty `remaining_work`; unknown (`None`) counts as not complete."""
+    return f"Closes #{num}" if remaining_work == [] else f"Part of #{num}"
+
+
+def _disarm_closing_keywords(text: str, remaining_work: list[str] | None) -> str:
+    """Stop issue titles and agent bullets such as `Fixes #12` from closing an issue in a partial PR."""
+    return text if remaining_work == [] else _CLOSING_REF_RE.sub(r"\g<0>issue ", text)
+
+
+def _remaining_work_lines(remaining_work: list[str] | None) -> list[str]:
+    items = [_REMAINING_WORK_UNKNOWN] if remaining_work is None else remaining_work
+    if not items:
+        return []
+    lines = ["", "**Remaining work** (this PR does not close the issue):"]
+    lines.extend(f"- {' '.join(item.split())[:200]}" for item in items[:_REMAINING_WORK_MAX_ITEMS])
+    if len(items) > _REMAINING_WORK_MAX_ITEMS:
+        lines.append(f"- ... and {len(items) - _REMAINING_WORK_MAX_ITEMS} more")
+    return lines
+
+
 def _build_commit_message(
     *,
     issue: dict[str, Any],
@@ -935,6 +1187,7 @@ def _build_commit_message(
     validated_skills: list[str],
     summary_bullets: list[str],
     skill_sessions: dict[str, str] | None = None,
+    remaining_work: list[str] | None = None,
 ) -> str:
     num = int(issue["number"])
     prefix = "fix" if branch.startswith("fix/") else "feat"
@@ -947,7 +1200,7 @@ def _build_commit_message(
             lines.append(f"- {cleaned}")
     if summary_bullets:
         lines.append("")
-    lines.append(f"Closes #{num}")
+    lines.append(_issue_reference(num, remaining_work))
     lines.append("")
     lines.append(f"Antigravity-Session-ID: {session_id}")
     iso_ts = datetime.now(UTC).isoformat().replace("+00:00", "Z")
@@ -955,7 +1208,7 @@ def _build_commit_message(
     for skill in sorted(set(validated_skills)):
         sid = str(sessions_map.get(skill) or session_id or "unknown").strip() or "unknown"
         lines.append(f"validated-by: {skill} at {iso_ts} (sessionId {sid}, resultType run_workflow)")
-    return "\n".join(lines) + "\n"
+    return _disarm_closing_keywords("\n".join(lines) + "\n", remaining_work)
 
 
 def _build_pr_body(
@@ -964,6 +1217,7 @@ def _build_pr_body(
     summary_bullets: list[str],
     validated_skills: list[str],
     ledger_rel: str | None,
+    remaining_work: list[str] | None = None,
 ) -> str:
     num = int(issue["number"])
     lines = ["## Summary", ""]
@@ -971,12 +1225,12 @@ def _build_pr_body(
         cleaned = str(bullet).strip().lstrip("-").strip()
         if cleaned:
             lines.append(f"- {cleaned}")
-    lines.extend(["", f"Closes #{num}"])
+    lines.extend(["", _issue_reference(num, remaining_work), *_remaining_work_lines(remaining_work)])
     if validated_skills:
         lines.extend(["", f"**Validated skills:** {', '.join(f'`{s}`' for s in sorted(set(validated_skills)))}"])
     if ledger_rel:
         lines.append(f"**Issue audit ledger:** `{ledger_rel}`")
-    return "\n".join(lines) + "\n"
+    return _disarm_closing_keywords("\n".join(lines) + "\n", remaining_work)
 
 
 def _post_pr_telemetry_best_effort(repo_slug: str, pr_number: int, timeout_sec: int = 30) -> bool:
@@ -1052,6 +1306,38 @@ def _validate_ship_inputs(branch: str, base_branch: str, session_id: str) -> Non
         raise RuntimeError(f"Invalid session_id for Antigravity-Session-ID trailer: {session_id!r}")
 
 
+def _stage_audit_ledger(worktree_path: Path, ledger_rel: str) -> str | None:
+    """Stage the ledger unless git ignores it; return its path when it goes into the commit."""
+    is_ignored = _run_git_cmd(worktree_path, "check-ignore", "-q", "--", ledger_rel, timeout_sec=10).returncode == 0
+    is_tracked = (
+        is_ignored
+        and _run_git_cmd(worktree_path, "ls-files", "--error-unmatch", "--", ledger_rel, timeout_sec=10).returncode == 0
+    )
+    if is_ignored and not is_tracked:
+        return None
+    add_proc = _run_git_cmd(worktree_path, "add", "--", ledger_rel, timeout_sec=15)
+    if add_proc.returncode != 0:
+        raise RuntimeError(f"git add {ledger_rel} failed: {(add_proc.stderr or add_proc.stdout).strip()}")
+    return ledger_rel
+
+
+def _commit_staged(worktree_path: Path, commit_msg: str, timeout_sec: int) -> str:
+    commit_proc = _run_git_cmd(worktree_path, "commit", "-m", commit_msg, timeout_sec=timeout_sec)
+    if commit_proc.returncode != 0:
+        raise RuntimeError(f"git commit failed: {(commit_proc.stderr or commit_proc.stdout).strip()}")
+    return (_git.run_git_stdout(worktree_path, "rev-parse", "HEAD", timeout=10) or "").strip()
+
+
+def _push_branch(worktree_path: Path, branch: str, timeout_sec: int) -> None:
+    push_proc = _run_git_cmd(worktree_path, "push", "-u", "origin", branch, timeout_sec=timeout_sec)
+    if push_proc.returncode != 0:
+        raise RuntimeError(f"git push failed: {(push_proc.stderr or push_proc.stdout).strip()}")
+
+
+def _run_step_directly(_step: str, action: Callable[[], Any]) -> Any:
+    return action()
+
+
 def commit_push_and_open_pr(
     worktree_path: Path,
     *,
@@ -1064,26 +1350,20 @@ def commit_push_and_open_pr(
     summary_bullets: list[str],
     skill_sessions: dict[str, str] | None = None,
     ledger_rel: str | None = None,
+    remaining_work: list[str] | None = None,
     draft: bool = False,
     post_telemetry: bool = True,
     timeout_sec: int = 60,
+    run_step: Callable[[str, Callable[[], Any]], Any] = _run_step_directly,
 ) -> dict[str, Any]:
-    """Commit staged changes, push branch, open GitHub PR, and optionally post PR telemetry."""
-    _validate_ship_inputs(branch, base_branch, session_id)
-    committed_ledger_rel: str | None = None
-    if ledger_rel:
-        is_ignored = _run_git_cmd(worktree_path, "check-ignore", "-q", "--", ledger_rel, timeout_sec=10).returncode == 0
-        is_tracked = (
-            is_ignored
-            and _run_git_cmd(worktree_path, "ls-files", "--error-unmatch", "--", ledger_rel, timeout_sec=10).returncode
-            == 0
-        )
-        if not is_ignored or is_tracked:
-            add_proc = _run_git_cmd(worktree_path, "add", "--", ledger_rel, timeout_sec=15)
-            if add_proc.returncode != 0:
-                raise RuntimeError(f"git add {ledger_rel} failed: {(add_proc.stderr or add_proc.stdout).strip()}")
-            committed_ledger_rel = ledger_rel
+    """Commit staged changes, push branch, open GitHub PR, and optionally post PR telemetry.
 
+    `remaining_work` comes from `issue_remaining_work`. Only an empty list writes `Closes #<N>`; a non-empty list,
+    or `None` (completeness unknown), writes `Part of #<N>` in the commit message and the PR body.
+    `run_step(name, action)` runs each external change (`commit`, `push`, `pr`), so a caller can record it.
+    """
+    _validate_ship_inputs(branch, base_branch, session_id)
+    committed_ledger_rel = _stage_audit_ledger(worktree_path, ledger_rel) if ledger_rel else None
     commit_msg = _build_commit_message(
         issue=issue,
         branch=branch,
@@ -1091,32 +1371,32 @@ def commit_push_and_open_pr(
         validated_skills=validated_skills,
         summary_bullets=summary_bullets,
         skill_sessions=skill_sessions,
+        remaining_work=remaining_work,
     )
-    commit_proc = _run_git_cmd(worktree_path, "commit", "-m", commit_msg, timeout_sec=timeout_sec)
-    if commit_proc.returncode != 0:
-        raise RuntimeError(f"git commit failed: {(commit_proc.stderr or commit_proc.stdout).strip()}")
-    commit_sha = (_git.run_git_stdout(worktree_path, "rev-parse", "HEAD", timeout=10) or "").strip()
-
-    push_proc = _run_git_cmd(worktree_path, "push", "-u", "origin", branch, timeout_sec=timeout_sec)
-    if push_proc.returncode != 0:
-        raise RuntimeError(f"git push failed: {(push_proc.stderr or push_proc.stdout).strip()}")
+    commit_sha = run_step("commit", lambda: _commit_staged(worktree_path, commit_msg, timeout_sec))
+    run_step("push", lambda: _push_branch(worktree_path, branch, timeout_sec))
 
     pr_title = f"{'fix' if branch.startswith('fix/') else 'feat'}: {issue.get('title', '')}".strip()[:120]
+    pr_title = _disarm_closing_keywords(pr_title, remaining_work)
     pr_body = _build_pr_body(
         issue=issue,
         summary_bullets=summary_bullets,
         validated_skills=validated_skills,
         ledger_rel=committed_ledger_rel,
+        remaining_work=remaining_work,
     )
-    pr_number, pr_url = _create_github_pr(
-        worktree_path,
-        repo_slug=repo_slug,
-        branch=branch,
-        base_branch=base_branch,
-        pr_title=pr_title,
-        pr_body=pr_body,
-        draft=draft,
-        timeout_sec=timeout_sec,
+    pr_number, pr_url = run_step(
+        "pr",
+        lambda: _create_github_pr(
+            worktree_path,
+            repo_slug=repo_slug,
+            branch=branch,
+            base_branch=base_branch,
+            pr_title=pr_title,
+            pr_body=pr_body,
+            draft=draft,
+            timeout_sec=timeout_sec,
+        ),
     )
     telemetry_posted = (
         _post_pr_telemetry_best_effort(repo_slug, pr_number) if (post_telemetry and pr_number is not None) else False
@@ -1144,6 +1424,9 @@ def format_issue_implement_markdown(result: dict[str, Any]) -> str:
         lines.append(f"- **Commit:** `{str(result['commit_sha'])[:12]}`")
     if result.get("ledger_path"):
         lines.append(f"- **Audit Ledger:** `{result['ledger_path']}`")
+    if result.get("remaining_work"):
+        lines.append(f"- **Issue left open:** the PR says `Part of #{result.get('issue_number', '?')}`")
+        lines.extend(f"  - {item}" for item in result["remaining_work"])
     if result.get("worktree_path") and not result.get("worktree_cleaned", True):
         lines.append(f"- **Worktree (retained):** `{result['worktree_path']}`")
     if result.get("error"):

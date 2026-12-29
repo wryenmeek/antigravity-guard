@@ -174,6 +174,79 @@ def test_mutation_phases_require_verified_outcome_and_are_never_reissued(repo):
         session.issue_request(run, {"step": "commit"})
 
 
+def test_record_work_is_one_state_change_and_a_rejected_result_changes_nothing(repo):
+    session = WorkflowSession(repo, harness="antigravity", mode="run_workflow")
+    run = session.start("pr-triage", {"repos": ["org/repo"]}).run_id
+    session.advance(run)
+    before = session.load(run)
+    with pytest.raises(WorkflowProtocolError, match="different pull request"):
+        session.record_work(run, PR, {**TRIAGE, "number": 8}, agent_id=str(uuid.uuid4()))
+    with pytest.raises(WorkflowProtocolError, match="Antigravity UUID"):
+        session.record_work(run, PR, TRIAGE, agent_id="agent-1")
+    assert session.record_work(run, PR, TRIAGE, agent_id="") is False
+    assert session.load(run) == before
+
+    agent_id = str(uuid.uuid4())
+    assert session.record_work(run, PR, TRIAGE, agent_id=agent_id) is True
+    result = session.load(run).results[0]
+    assert (result.protocol_version, result.sequence, result.agent_id) == (1, 0, agent_id)
+    assert result.capabilities == ("agent.research",)
+    session.issue_request(run, PR)
+    with pytest.raises(WorkflowProtocolError, match="open request"):
+        session.record_work(run, PR, TRIAGE, agent_id=agent_id)
+
+
+def test_run_mutation_runs_each_step_once_and_in_order(repo):
+    session = WorkflowSession(repo, harness="antigravity", mode="run_workflow")
+    run = session.start("issue-implement", {}).run_id
+    agent_id = str(uuid.uuid4())
+    done: list[str] = []
+    with pytest.raises(WorkflowProtocolError, match="not in mutation phase 'commit'"):
+        session.run_mutation(run, "commit", lambda: done.append("early"), agent_id=agent_id)
+    for _ in ("implement", "review", "audit", "commit"):
+        session.advance(run)
+    with pytest.raises(WorkflowProtocolError, match="use run_mutation"):
+        session.record_work(run, {}, {}, agent_id=agent_id)
+    assert session.run_mutation(run, "commit", lambda: "sha", agent_id=agent_id) == "sha"
+
+    def failing_push():
+        done.append("push")
+        raise RuntimeError("network lost")
+
+    with pytest.raises(RuntimeError, match="network lost"):
+        session.run_mutation(run, "push", failing_push, agent_id=agent_id)
+    assert session.next_action(run)["pending"][0]["verify_prior_outcome"] is True
+    with pytest.raises(WorkflowProtocolError, match="verify its outcome"):
+        session.run_mutation(run, "push", failing_push, agent_id=agent_id)
+    assert done == ["push"]
+
+
+def test_record_reviews_never_turns_a_rejected_review_into_a_pass(repo):
+    session = WorkflowSession(repo, harness="antigravity", mode="run_workflow")
+    run = session.start("pre-commit-review", {}).run_id
+    session.advance(run)
+    finding = {"severity": "high", "file": "a.py", "issue": "bug", "suggested_fix": ""}
+    review = {"skill": "tdd", "enforcement": "gate", "conversation_id": str(uuid.uuid4())}
+    blocking, unknown, numeric_findings, passed = session.record_reviews(
+        run,
+        [
+            {**review, "verdict": "changes_requested", "findings": [finding]},
+            {**review, "verdict": "pass", "findings": "none"},
+            {**review, "verdict": "pass", "findings": 123},
+            {**review, "verdict": "pass", "findings": []},
+        ],
+    )
+    assert blocking["verdict"] == "changes_requested" and blocking["findings"][0] == finding
+    assert "suggested_fix" in blocking["findings"][1]["issue"]
+    assert unknown["verdict"] == "error" and "findings must be an array" in unknown["findings"][-1]["issue"]
+    assert (
+        numeric_findings["verdict"] == "error"
+        and "findings must be an array" in numeric_findings["findings"][-1]["issue"]
+    )
+    assert passed["verdict"] == "pass"
+    assert [r.payload["verdict"] for r in session.load(run).results] == ["pass"]
+
+
 def test_cli_matrix_start_and_error_exit(repo, capsys):
     args = build_parser().parse_args(["workflow", "matrix"])
     assert run_workflow_command(args) == 0

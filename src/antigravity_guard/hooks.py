@@ -15,7 +15,12 @@ from pathlib import Path
 from typing import Any
 
 from antigravity_guard.git_worktree import resolve_git_context, resolve_trusted_cwd
-from antigravity_guard.issue_audit import handle_stop_hook, verify_issue_audits
+from antigravity_guard.issue_audit import (
+    extract_closed_issue_numbers,
+    find_closing_commits,
+    handle_stop_hook,
+    verify_issue_audits,
+)
 from antigravity_guard.skill_receipts import (
     CLAUDE_SHELL_TOOLS,
     SESSION_ID_SAFE_RE,
@@ -27,6 +32,7 @@ from antigravity_guard.skill_receipts import (
     payload_is_claude,
     verify_skills,
 )
+from antigravity_guard.workflows import detect_default_branch, detect_origin_slug
 
 _NO_VERIFY_RE = re.compile(r"(?:^|\s)(?:--no-verify|-n)(?:\s|$)")
 _DASH_F_RE = re.compile(r"(?:^|\s)-F\s+(?:\"([^\"]+)\"|'([^']+)'|([^\s]+))")
@@ -636,13 +642,82 @@ def _handle_push_hook(cmd_line: str, raw_cwd: str | None) -> dict[str, Any] | No
     }
 
 
-def _iter_gh_merge_tokens(raw_tokens: list[str]) -> Iterator[tuple[str, str, bool]]:
+# Every short value flag of `gh pr create` is listed, so a cluster such as `-dt<title>` splits like in `gh`.
+_GH_CREATE_VALUE_FLAGS = _GH_ARG_FLAGS | {"--base", "--body", "--body-file", *(f"-{c}" for c in "aBbFHlmprTt")}
+
+
+def _gh_create_options(args: list[str]) -> dict[str, str]:
+    """Returns the last value of each value flag of a `gh pr create` call, keyed by the flag as written."""
+    return {name: value for name, value, _ in _iter_gh_tokens(args, _GH_CREATE_VALUE_FLAGS) if name}
+
+
+def _read_pr_body(options: dict[str, str], run_dir: str) -> str:
+    """Returns the PR body text from `--body` and `--body-file`; stdin and unreadable files give no text."""
+    texts = [options.get("--body", ""), options.get("-b", "")]
+    for flag in ("--body-file", "-F"):
+        raw = options.get(flag)
+        if not raw or raw == "-":
+            continue
+        path = Path(run_dir, os.path.expanduser(raw))
+        with contextlib.suppress(OSError):
+            texts.append(path.read_text(encoding="utf-8", errors="ignore") if path.is_file() else "")
+    return "\n".join(texts)
+
+
+def _duplicate_pr_denial(create_args: list[str], run_dir: str) -> dict[str, Any] | None:
+    """Denies a PR that closes an issue which a commit on the PR's base branch already closes.
+
+    Reads only the local `origin/<base>` ref (ADR-0005: no network calls). It saves work and protects nothing, so
+    every case that it cannot read is allowed.
+    """
+    options = _gh_create_options(create_args)
+    issues = extract_closed_issue_numbers(_read_pr_body(options, run_dir))
+    if not issues:
+        return None
+    repo = options.get("--repo") or options.get("-R")
+    if repo and repo.lower() != (detect_origin_slug(Path(run_dir)) or "").lower():
+        return None
+    base = options.get("--base") or options.get("-B") or detect_default_branch(Path(run_dir), timeout_sec=5)
+    landed = find_closing_commits(run_dir, issues, f"origin/{base}")
+    if not landed:
+        return None
+    commits = "\n".join(f"- #{num}: {commit}" for num, commit in landed.items())
+    return {
+        "decision": "deny",
+        "reason": (
+            f"[ANTIGRAVITY DUPLICATE PR GUARD BLOCKED]\n"
+            f"`origin/{base}` already has a commit that closes the issue this pull request closes:\n{commits}\n\n"
+            f"Action Required: read that commit and stop if it already does this work. If work remains or the issue "
+            f"was reopened, write `Refs #<N>` or `Part of #<N>` in the PR body instead of a closing keyword."
+        ),
+    }
+
+
+def _handle_pr_create_hook(segments: list[list[str]], raw_cwd: str | None) -> dict[str, Any] | None:
+    """Applies the duplicate-PR check to every `gh pr create` segment."""
+    for seg in segments:
+        gh = _gh_subcommand(seg)
+        if gh is None or gh[0] != "pr" or gh[1] not in {"create", "new"}:
+            continue
+        dirs = _merge_dirs(segments, seg, raw_cwd or "")
+        run_dir = resolve_trusted_cwd(dirs[-1]) if dirs else None
+        denial = _duplicate_pr_denial(gh[2], run_dir) if run_dir else None
+        if denial is not None:
+            return denial
+    return None
+
+
+def _push_or_pr_create_denial(cmd_line: str, raw_cwd: str | None, segments: list[list[str]]) -> dict[str, Any] | None:
+    denial = _handle_push_hook(cmd_line, raw_cwd) if _has_push_segment(segments) else None
+    return denial or _handle_pr_create_hook(segments, raw_cwd)
+
+
+def _iter_gh_tokens(raw_tokens: list[str], value_flags: frozenset[str]) -> Iterator[tuple[str, str, bool]]:
     """Yields `(flag_name, value, after_hash)` for each flag or positional token using `_split_flag` and `--`.
 
     For positional tokens (including any token after `--`), `flag_name` is `""` and `value` is the token itself.
     For value-taking flags, `value` is the attached or following token (or `""` if missing).
     """
-    value_flags = _GH_ARG_FLAGS | _GH_MERGE_VALUE_FLAGS
     after_hash = False
     after_double_dash = False
     tokens = iter(raw_tokens)
@@ -660,6 +735,10 @@ def _iter_gh_merge_tokens(raw_tokens: list[str]) -> Iterator[tuple[str, str, boo
                     yield name, value, after_hash
                 continue
         yield "", tok, after_hash
+
+
+def _iter_gh_merge_tokens(raw_tokens: list[str]) -> Iterator[tuple[str, str, bool]]:
+    return _iter_gh_tokens(raw_tokens, _GH_ARG_FLAGS | _GH_MERGE_VALUE_FLAGS)
 
 
 def _gh_merge_repo_flag(merge_seg: list[str]) -> tuple[str | None, bool]:
@@ -1027,10 +1106,9 @@ def _evaluate_pre_tool_payload(payload: dict[str, Any]) -> dict[str, Any]:
             return decision
         # A trailer rewrite must not short-circuit the push/merge gates for the rest of a chained command.
         rewrite = decision
-    if _has_push_segment(segments):
-        decision = _handle_push_hook(cmd_line, raw_cwd)
-        if decision is not None:
-            return decision
+    decision = _push_or_pr_create_denial(cmd_line, raw_cwd, segments)
+    if decision is not None:
+        return decision
     # Every merge in a chained command must pass its gates, not only the first.
     for merge_seg in _find_merge_segments(segments):
         decision = _handle_merge_hook(cmd_line, raw_cwd, payload, merge_seg, segments)

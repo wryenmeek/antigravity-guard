@@ -52,6 +52,7 @@ from antigravity_guard.telemetry import (
     verify_pr_telemetry,
 )
 from antigravity_guard.workflow_cli import add_workflow_parser, run_workflow_command
+from antigravity_guard.workflows import fetch_not_started_checks
 
 __all__ = [
     "DEFAULT_TIMEOUT_SEC",
@@ -93,6 +94,9 @@ def _add_pr_commands(subparsers: argparse._SubParsersAction[argparse.ArgumentPar
     p_post = subparsers.add_parser("post", help="Calculate and post PR token telemetry report with receipt")
     p_post.add_argument("--pr", type=int, required=True, help="GitHub Pull Request number")
     p_post.add_argument("--repo", type=str, default=None, help="Optional owner/repo")
+    p_post.add_argument(
+        "--force", action="store_true", help="Post a new report even when the latest one covers the head commit"
+    )
     p_post.add_argument("--timeout", type=int, default=DEFAULT_TIMEOUT_SEC, help="Subprocess timeout in seconds")
 
     p_ver = subparsers.add_parser("verify", help="Verify PR telemetry receipt coverage and optional CI audit gates")
@@ -300,6 +304,17 @@ def _verify_pr_issue_audits(args: argparse.Namespace) -> tuple[bool, str]:
     return verify_issue_audits(Path.cwd(), mode="strict", verify_transcripts=False, closing_text=closing_text)
 
 
+def _not_started_check_notes(args: argparse.Namespace) -> list[str]:
+    """Explains failed checks that ran no step. Information only: it never changes the verify result."""
+    owner, name = get_repo_owner_and_name(args.repo, timeout=args.timeout)
+    if not owner or not name:
+        return []
+    return [
+        f"Note: CI check {check.summary} ({check.url})"
+        for check in fetch_not_started_checks(f"{owner}/{name}", args.pr)
+    ]
+
+
 def _run_verify(args: argparse.Namespace) -> int:
     if args.trusted_base_ref is not None and not args.verify_skill_receipts:
         sys.stderr.write("--trusted-base-ref requires --verify-skill-receipts.\n")
@@ -325,7 +340,7 @@ def _run_verify(args: argparse.Namespace) -> int:
         gates_ok = gates_ok and ok_iss
 
     passed = telemetry_ok and gates_ok
-    full_msg = "\n".join([msg, *extra_msgs])
+    full_msg = "\n".join([msg, *extra_msgs, *_not_started_check_notes(args)])
     # A PR whose report is simply not posted yet waits (pending) rather than fails, so a new PR
     # does not start red. Nothing here reports success without a covering report: an invalid or
     # incomplete report, unresolved threads, or a failed audit gate still fail.
@@ -494,7 +509,9 @@ def main() -> None:
     handlers: dict[str, Callable[[], int]] = {
         "version": lambda: (print(f"antigravity-guard v{__version__}"), 0)[1],
         "prune": lambda: (prune_merged_branches_and_worktrees(args.cwd, quiet=args.quiet), 0)[1],
-        "post": lambda: 0 if generate_and_post_telemetry(args.pr, args.repo, timeout=args.timeout) else 1,
+        "post": lambda: (
+            0 if generate_and_post_telemetry(args.pr, args.repo, timeout=args.timeout, force=args.force) else 1
+        ),
         "verify": lambda: _run_verify(args),
         "verify-skills": lambda: _run_verify_skills(args),
         "verify-issue": lambda: _run_verify_issue(args),

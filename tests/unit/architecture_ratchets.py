@@ -11,6 +11,7 @@ Ratchets, by name:
 - `untrusted-wording`: the untrusted-data framing lives only in `workflows._untrusted_note`.
 - `subprocess-json`: `json.loads` of subprocess output routes through `github.run_gh_json` (remaining sites budgeted).
 - `workflow-args`: Bundled Workflow `args` keys are declared in `workflow.json`.
+- `workflow-schemas`: JSON object schemas for agent results live in `workflow_engine`, not in workflow scripts.
 - `issue-comment-blocks`: workflow scripts embed issue comments through the shared `wf.*_block` helpers.
 - `private-helper-test-calls`: direct test calls to `antigravity_guard` private helpers.
 
@@ -367,7 +368,7 @@ def find_subprocess_json_violations(*roots: Path, budget: Mapping[str, int] | No
     )
 
 
-# --- workflow-args and issue-comment-blocks ----------------------------------------------------------------------
+# --- workflow-args, workflow-schemas and issue-comment-blocks ----------------------------------------------------------------------
 
 
 def find_workflow_arg_violations(workflows_dir: Path) -> list[str]:
@@ -400,6 +401,19 @@ def find_workflow_arg_violations(workflows_dir: Path) -> list[str]:
                 )
             elif key.value not in declared:
                 found.append(violation(rel, node, f"args key `{key.value}` missing from workflow.json"))
+    return found
+
+
+def find_workflow_schema_violations(workflows_dir: Path) -> list[str]:
+    """`workflow-schemas`: a workflow script must not define an object schema (a dict with `type` and `properties`)."""
+    found: list[str] = []
+    for path, rel in iter_python(workflows_dir):
+        for node in ast.walk(parse(path)):
+            keys = {k.value for k in node.keys if isinstance(k, ast.Constant)} if isinstance(node, ast.Dict) else set()
+            if {"type", "properties"} <= keys:
+                found.append(
+                    violation(rel, node, "agent result schema in a workflow script; import it from `workflow_engine`")
+                )
     return found
 
 

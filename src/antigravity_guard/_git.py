@@ -28,13 +28,20 @@ def canonical_path(path: str | Path) -> str:
     return os.path.realpath(raw) if os.path.exists(raw) else os.path.abspath(raw)
 
 
-def run_git(repo_dir: str | Path, *args: str, timeout: int = 10) -> subprocess.CompletedProcess[str] | None:
-    """Execute a fixed-binary git subcommand inside `repo_dir` with sanitized hook env."""
+def run_git(
+    repo_dir: str | Path, *args: str, timeout: int = 10, errors: str | None = None
+) -> subprocess.CompletedProcess[str] | None:
+    """Execute a fixed-binary git subcommand inside `repo_dir` with sanitized hook env.
+
+    `errors` is the decode error handler. The default is strict; pass `"replace"` for output that can hold
+    file content in any encoding, such as a diff.
+    """
     try:
         return subprocess.run(
             ["git", "-C", str(repo_dir), *args],
             capture_output=True,
             text=True,
+            errors=errors,
             timeout=timeout,
             check=False,
             env=clean_env(),
@@ -43,9 +50,9 @@ def run_git(repo_dir: str | Path, *args: str, timeout: int = 10) -> subprocess.C
         return None
 
 
-def run_git_stdout(repo_dir: str | Path, *args: str, timeout: int = 5) -> str | None:
+def run_git_stdout(repo_dir: str | Path, *args: str, timeout: int = 5, errors: str | None = None) -> str | None:
     """Execute a git subcommand inside `repo_dir` and return stdout on exit code 0."""
-    res = run_git(repo_dir, *args, timeout=timeout)
+    res = run_git(repo_dir, *args, timeout=timeout, errors=errors)
     return res.stdout if res is not None and res.returncode == 0 else None
 
 

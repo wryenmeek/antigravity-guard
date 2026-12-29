@@ -12,6 +12,12 @@ from pathlib import Path
 import pytest
 
 
+@pytest.fixture(autouse=True)
+def _no_check_run_lookup_in_verify(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Keep in-process `verify` tests off the network; a test of the check notes sets its own reply."""
+    monkeypatch.setattr("antigravity_guard.cli.fetch_not_started_checks", lambda *_args, **_kwargs: [])
+
+
 def encode_varint(value: int) -> bytes:
     """Encodes a non-negative integer into protobuf base-128 varint bytes."""
     buf = bytearray()

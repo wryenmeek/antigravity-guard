@@ -3,8 +3,11 @@
 from __future__ import annotations
 
 import json
+import os
 import subprocess
+import sys
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 from unittest.mock import patch
 
@@ -13,6 +16,7 @@ import pytest
 from antigravity_guard import _git as git_mod
 from antigravity_guard import skill_receipts
 from antigravity_guard import workflows as wf
+from tests.unit.workflow_harness import make_repo
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 
@@ -254,6 +258,25 @@ def test_get_scoped_staged_diff_inline_and_truncated(tmp_path: Path) -> None:
         out = wf.get_scoped_staged_diff(tmp_path, ["a.py"], max_chars=50)
     assert "Diff truncated" in out
     assert "a.py | 500" in out
+
+
+def test_get_scoped_staged_diff_survives_undecodable_files(tmp_path: Path) -> None:
+    _git(tmp_path, "init", "-q")
+    # No NUL byte, so git diffs it as text; 0xe2 followed by an ASCII byte is not valid UTF-8.
+    (tmp_path / "sample.pdf").write_bytes(b"%PDF-1.7\n\xe2(\xcf\xd3\nendobj\n")
+    (tmp_path / "sample.docx").write_bytes(b"PK\x03\x04\x00\x00\xe2(\x00")
+    (tmp_path / "notes.md").write_text("caf\u00e9 notes\n", encoding="utf-8")
+    _git(tmp_path, "add", ".")
+
+    files = ["notes.md", "sample.docx", "sample.pdf"]
+    diff = wf.get_scoped_staged_diff(tmp_path, files)
+    assert "+caf\u00e9 notes" in diff
+    assert "Binary files /dev/null and b/sample.docx differ" in diff
+    assert "+\ufffd(" in diff and "+endobj" in diff
+
+    truncated = wf.get_scoped_staged_diff(tmp_path, files, max_chars=40)
+    assert "Diff truncated" in truncated
+    assert all(name in truncated for name in files)
 
 
 def test_run_pre_review_checks_fail_fast(tmp_path: Path) -> None:
@@ -523,6 +546,139 @@ def test_worktree_lifecycle_and_default_branch(tmp_path: Path) -> None:
     assert not wt_path.exists()
 
 
+def test_prepare_issue_worktree_retries_when_config_lock_is_held(tmp_path: Path) -> None:
+    repo = make_repo(tmp_path)
+    (repo / ".git" / "config.lock").touch()  # another git process writes .git/config
+    delays: list[float] = []
+    with patch.object(wf, "time", SimpleNamespace(sleep=delays.append)):
+        # The first try creates the branch and then fails; the next one must not ask for the branch again.
+        wt = wf.prepare_issue_worktree(repo, 99, "feat/issue-99-demo")
+    assert len(delays) == 1
+    assert (Path(wt["worktree_path"]) / "app.py").is_file()
+    assert wt["branch"] == "feat/issue-99-demo"
+
+
+def test_prepare_issue_worktree_reports_a_lock_that_stays_held(tmp_path: Path) -> None:
+    def locked(_repo: object, *args: str, **_kwargs: object) -> subprocess.CompletedProcess[str]:
+        if args[:2] == ("worktree", "add"):
+            return _completed(stderr="error: could not lock config file .git/config: File exists", returncode=255)
+        return _completed(returncode=1)
+
+    delays: list[float] = []
+    with (
+        patch.object(wf, "time", SimpleNamespace(sleep=delays.append)),
+        patch("antigravity_guard._git.run_git", side_effect=locked),
+        pytest.raises(RuntimeError, match="could not lock config file"),
+    ):
+        wf.prepare_issue_worktree(tmp_path, 99, "feat/issue-99-demo", base_branch="main")
+    assert len(delays) == 4 and delays == sorted(delays)
+
+
+def test_prepare_issue_worktree_does_not_retry_other_errors(tmp_path: Path) -> None:
+    repo = make_repo(tmp_path)
+    delays: list[float] = []
+    with (
+        patch.object(wf, "time", SimpleNamespace(sleep=delays.append)),
+        pytest.raises(RuntimeError, match="git worktree add failed"),
+    ):
+        wf.prepare_issue_worktree(repo, 99, "main")  # already checked out in the primary checkout
+    assert delays == []
+
+
+@pytest.fixture
+def dev_tools_on_path(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Find the dev dependency `ruff`, also when pytest runs without an activated environment."""
+    monkeypatch.setenv("PATH", str(Path(sys.executable).parent), prepend=os.pathsep)
+
+
+def _repo_with_ruff(tmp_path: Path, config: str = "[tool.ruff]\nline-length = 100\n") -> Path:
+    _git(tmp_path, "init", "-q")
+    (tmp_path / "pyproject.toml").write_text(config, encoding="utf-8")
+    return tmp_path
+
+
+@pytest.mark.usefixtures("dev_tools_on_path")
+def test_format_check_runs_first_and_only_for_python_changes(tmp_path: Path) -> None:
+    repo = _repo_with_ruff(tmp_path)
+    check = wf.detect_format_check(repo)
+    assert check == "ruff format --check ."
+
+    (repo / "notes.md").write_text("x\n", encoding="utf-8")
+    _git(repo, "add", "notes.md")
+    assert [r["command"] for r in wf.run_pre_review_checks(repo, ["true"], format_check=check)] == ["true"]
+
+    (repo / "bad.py").write_text("x = {  'a':1 }\n", encoding="utf-8")
+    _git(repo, "add", "bad.py")
+    failed = wf.run_pre_review_checks(repo, ["true"], format_check=check)
+    assert [(r["command"], r["ok"]) for r in failed] == [(check, False)]
+    assert "bad.py" in failed[0]["output_tail"]
+
+    (repo / "bad.py").write_text('x = {"a": 1}\n', encoding="utf-8")
+    results = wf.run_pre_review_checks(repo, ["true"], format_check=check)
+    assert [(r["command"], r["ok"]) for r in results] == [(check, True), ("true", True)]
+
+
+def test_detect_format_check_prefers_the_locked_ruff(tmp_path: Path) -> None:
+    repo = _repo_with_ruff(tmp_path, "")
+    (repo / "ruff.toml").write_text("", encoding="utf-8")
+    (repo / "uv.lock").write_text('[[package]]\nname = "ruff"\n', encoding="utf-8")
+    with (
+        patch("shutil.which", side_effect=lambda exe: f"/bin/{exe}"),
+        patch("subprocess.run", return_value=_completed()),
+    ):
+        assert wf.detect_format_check(repo) == "uv run --locked ruff format --check ."
+
+
+@pytest.mark.parametrize("config", ["[project]\nname = 'x'\n", "not toml [", "tool = 3\n"])
+def test_detect_format_check_needs_a_ruff_configuration(tmp_path: Path, config: str) -> None:
+    assert wf.detect_format_check(_repo_with_ruff(tmp_path, config)) is None
+
+
+@pytest.mark.usefixtures("dev_tools_on_path")
+def test_detect_format_check_skips_a_repository_without_the_tool_or_with_unformatted_files(tmp_path: Path) -> None:
+    repo = _repo_with_ruff(tmp_path)
+    with patch("shutil.which", return_value=None):
+        assert wf.detect_format_check(repo) is None
+    (repo / "legacy.py").write_text("x = {  'a':1 }\n", encoding="utf-8")
+    assert wf.detect_format_check(repo) is None
+
+
+@pytest.mark.parametrize("content", [None, "{}", '{"install": ""}', '{"install": null, "start": "x"}'])
+def test_bootstrap_issue_worktree_without_install_command_is_a_no_op(tmp_path: Path, content: str | None) -> None:
+    if content is not None:
+        (tmp_path / ".agents").mkdir()
+        (tmp_path / ".agents" / "environment.json").write_text(content, encoding="utf-8")
+    with patch("subprocess.run") as run:
+        assert wf.bootstrap_issue_worktree(tmp_path) is None
+    run.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("content", "message"),
+    [
+        ("{not json", "Could not read"),
+        ("[]", "must be a string"),
+        ('{"install": ["uv", "sync"]}', "must be a string"),
+        ('{"install": "sleep 5"}', "timed out after 1 seconds"),
+    ],
+)
+def test_bootstrap_issue_worktree_reports_failures(tmp_path: Path, content: str, message: str) -> None:
+    (tmp_path / ".agents").mkdir()
+    (tmp_path / ".agents" / "environment.json").write_text(content, encoding="utf-8")
+    with pytest.raises(RuntimeError, match=message):
+        wf.bootstrap_issue_worktree(tmp_path, timeout_sec=1)
+
+
+def test_format_check_uses_the_ruff_from_the_worktree_venv(tmp_path: Path) -> None:
+    repo = _repo_with_ruff(tmp_path)
+    ruff = repo / ".venv" / "bin" / "ruff"
+    ruff.parent.mkdir(parents=True)
+    ruff.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    ruff.chmod(0o755)
+    (repo / "uv.lock").write_text('[[package]]\nname = "ruff"\n', encoding="utf-8")
+    assert wf.detect_format_check(repo) == "ruff format --check ."
+
+
 def test_fetch_open_blockers_fails_closed_on_errors() -> None:
     for result in (_completed(returncode=1, stderr="rate limited"), _completed(stdout=""), _completed(stdout="{}")):
         with patch("subprocess.run", return_value=result), pytest.raises(RuntimeError, match="blocked_by"):
@@ -648,6 +804,7 @@ def test_commit_push_and_open_pr_and_formatter(tmp_path: Path) -> None:
             summary_bullets=["Added workflow"],
             skill_sessions={"ce-code-review": reviewer_sid},
             ledger_rel=".infigraph/reviews/issue_42_audit.json",
+            remaining_work=[],
             draft=True,
             post_telemetry=True,
         )
@@ -676,6 +833,7 @@ def test_commit_push_and_open_pr_and_formatter(tmp_path: Path) -> None:
     assert "--draft" in pr_cmd
     pr_body = pr_cmd[pr_cmd.index("--body") + 1]
     assert "**Issue audit ledger:** `.infigraph/reviews/issue_42_audit.json`" in pr_body
+    assert "Closes #42" in pr_body
 
     md = wf.format_issue_implement_markdown(
         {
@@ -693,6 +851,44 @@ def test_commit_push_and_open_pr_and_formatter(tmp_path: Path) -> None:
     assert "Issue Implementation Report (#42)" in md
     assert "https://github.com/o/r/pull/321" in md
     assert "`abcdef123456`" in md
+
+
+@pytest.mark.parametrize(
+    ("remaining_work", "expected", "last_item"),
+    [
+        (None, 1, "did not state whether the issue is complete."),
+        ([f"slice {n}\nsecond line" for n in range(15)], 13, "... and 3 more"),
+    ],
+)
+def test_commit_push_and_open_pr_partial_or_unknown_work_is_part_of(
+    tmp_path: Path, remaining_work: list[str] | None, expected: int, last_item: str
+) -> None:
+    sent: list[str] = []
+
+    def fake_run(cmd: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
+        sent.extend(cmd[cmd.index(flag) + 1] for flag in ("-m", "--body") if flag in cmd)
+        return _completed(stdout="https://github.com/o/r/pull/1\n")
+
+    with patch("subprocess.run", side_effect=fake_run):
+        wf.commit_push_and_open_pr(
+            tmp_path,
+            repo_slug="o/r",
+            issue={"number": 42, "title": "t"},
+            branch="feat/issue-42-t",
+            base_branch="main",
+            session_id="aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee",
+            validated_skills=[],
+            summary_bullets=["Fixes: o/r#42", "Resolves https://github.com/o/r/issues/42"],
+            remaining_work=remaining_work,
+            post_telemetry=False,
+        )
+    commit_msg, pr_body = sent
+    for text in (commit_msg, pr_body):
+        assert "\nPart of #42\n" in text
+        assert "- Fixes: issue o/r#42\n- Resolves issue https://github.com/o/r/issues/42\n" in text
+    note = pr_body.split("(this PR does not close the issue):\n", 1)[1].strip().splitlines()
+    assert len(note) == expected
+    assert note[-1].endswith(last_item)
 
 
 def test_commit_push_and_open_pr_skips_gitignored_ledger_in_real_repo(tmp_path: Path) -> None:
