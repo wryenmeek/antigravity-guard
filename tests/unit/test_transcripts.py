@@ -138,12 +138,37 @@ def test_child_subagent_ids_skips_malformed_lines(tmp_path: Path) -> None:
     assert _transcripts.child_subagent_ids(log) == set()
 
 
+def test_child_subagent_ids_handles_null_or_non_list_tool_calls(tmp_path: Path) -> None:
+    log = _write_transcript(
+        tmp_path / "parent.jsonl",
+        {"type": "PLANNER_RESPONSE", "tool_calls": None},
+        {"type": "PLANNER_RESPONSE", "tool_calls": f"invoke_subagent {CHILD}"},
+    )
+    assert _transcripts.child_subagent_ids(log) == set()
+
+    created_with_null = _write_transcript(
+        tmp_path / "created.jsonl",
+        {"type": "GENERIC", "tool_calls": None, "content": f"Created the following subagent:\n{CHILD}"},
+    )
+    assert _transcripts.child_subagent_ids(created_with_null) == {CHILD}
+
+
 def test_claude_parent_reported_agent_streams_and_handles_oserror(tmp_path: Path) -> None:
     assert _transcripts.claude_parent_reported_agent(tmp_path, AGENT_ID) is False  # directory -> OSError
     assert _transcripts.claude_parent_reported_agent(tmp_path / "missing.jsonl", AGENT_ID) is False
 
-    parent = _write_transcript(tmp_path / "parent.jsonl", {"toolUseResult": {"agentId": AGENT_ID.upper()}})
+    parent = tmp_path / "parent.jsonl"
+    parent.write_text(
+        json.dumps({"toolUseResult": {"agentId": AGENT_ID.upper()}, "note": "a\u2028b"}, ensure_ascii=False)
+        + "\n"
+        + json.dumps({"toolUseResult": {}})
+        + "\n",
+        encoding="utf-8",
+    )
     assert _transcripts.claude_parent_reported_agent(parent, AGENT_ID) is True
+    assert _transcripts.claude_parent_reported_agent(parent, f" {AGENT_ID.upper()} ") is True
+    assert _transcripts.claude_parent_reported_agent(parent, "") is False
+    assert _transcripts.claude_parent_reported_agent(parent, "   ") is False
 
 
 @pytest.mark.parametrize(
