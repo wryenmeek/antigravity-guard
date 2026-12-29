@@ -88,7 +88,7 @@ _GATE_GH_TIMEOUT_SEC = 8
 # Total budget for a command that merges, however many merges, pages or git calls it needs. A PreToolUse hook that
 # outlives the manifest `timeout` (60s) is non-blocking (fail-open) in Claude Code, so the guard must deny before that.
 _MERGE_DEADLINE_SEC = 45
-_GIT_ARG_FLAGS = frozenset({"-C", "-c", "--config-env", "--git-dir", "--work-tree", "--namespace", "--super-prefix"})
+_GIT_ARG_FLAGS = frozenset({"-C", "-c", "--git-dir", "--work-tree", "--namespace", "--super-prefix", "--config-env"})
 # Upper bound on the directories to look up for one merge after `cd` segments; more than this denies.
 _MAX_MERGE_DIRS = 6
 _MERGE_ABORT_FLAGS = frozenset({"--abort", "--continue", "--quit"})
