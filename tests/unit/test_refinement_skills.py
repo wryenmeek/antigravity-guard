@@ -104,6 +104,12 @@ def test_discover_suggests_each_refinement_cue(tmp_path: Path, name: str, descri
         "Review code (not for grilling) before a commit.",
         "Fix bugs instead of breaking a plan into tickets.",
         "Triage bug reports. Not for triage of issues.",  # the exclusion cancels the match
+        "Review code. Not for multi-step work, e.g. issue triage.",  # "e.g." does not end the clause
+        "Review code. Not for planning, i.e. splitting a spec into tickets.",
+        "Review code. When NOT to use: issue triage.",
+        "Review code. Not suitable for issue triage.",
+        "Review code. Not designed for grilling a plan.",
+        "Review code. Do NOT trigger for issue triage.",
         "Implement one issue.",  # a weak cue alone is not enough
         "Run multi-PR triage.",  # pull requests, not issues
         "Review a change against its spec.",  # reads a spec, does not write one
