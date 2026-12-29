@@ -14,6 +14,7 @@ from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
+from antigravity_guard._git import run_git_stdout
 from antigravity_guard.git_worktree import resolve_git_context, resolve_trusted_cwd
 from antigravity_guard.issue_audit import handle_stop_hook, verify_issue_audits
 from antigravity_guard.skill_receipts import (
@@ -38,6 +39,22 @@ _NO_VERIFY_MIN_PREFIX = "--no-veri"
 _GIT_CONFIG_FLAGS = frozenset({"-c", "--config-env"})
 _HOOKS_PATH_KEY = "core.hookspath"
 _HOOKS_PATH_ENV_RE = re.compile(r"(?i)\bGIT_CONFIG_(?:KEY_\d+|PARAMETERS)=\S*core\.hookspath")
+# `git config` options whose value is the next token.
+_CONFIG_VALUE_FLAGS = frozenset(
+    {"-f", "--file", "--blob", "-t", "--type", "--default", "--comment", "--value", "--url"}
+)
+_CONFIG_VERBS = frozenset({"get", "list", "edit", "set", "unset", "remove-section", "rename-section"})
+# The option forms of those verbs, by the shortest prefix that git accepts for each.
+_CONFIG_VERB_OPTIONS = {
+    "-l": "list",
+    "-e": "edit",
+    "--ge": "get",
+    "--li": "list",
+    "--ed": "edit",
+    "--un": "unset",
+    "--rem": "remove-section",
+    "--ren": "rename-section",
+}
 _DASH_F_RE = re.compile(r"(?:^|\s)-F\s+(?:\"([^\"]+)\"|'([^']+)'|([^\s]+))")
 _ENV_ASSIGN_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*=")
 # Shell reserved words that can prefix a command in the same segment (`{ cd x; ...; }`, `if cd x`, `then cd x`, `! cmd`).
@@ -286,6 +303,78 @@ def _commit_hook_bypass(cmd_line: str, segments: list[list[str]]) -> str | None:
             return "`--no-verify` / `-n`"
         if _git_options_set_hooks_path(seg):
             return "a `core.hooksPath` override"
+    return None
+
+
+def _config_verb_and_args(args: list[str]) -> tuple[str, list[str]]:
+    """Splits `git config` args into `(verb, positional args)`; the verb is empty for `git config <key> [<value>]`."""
+    verb, positional, idx = "", [], 0
+    while idx < len(args):
+        tok = args[idx]
+        idx += 1
+        if tok == "--":
+            positional.extend(args[idx:])
+            break
+        if not tok.startswith("-"):
+            positional.append(tok)
+        elif tok in _CONFIG_VALUE_FLAGS:
+            idx += 1
+        else:
+            verb = next((v for prefix, v in _CONFIG_VERB_OPTIONS.items() if tok.startswith(prefix)), verb)
+    if not verb and positional and positional[0] in _CONFIG_VERBS:
+        verb = positional.pop(0)
+    return verb, positional
+
+
+def _new_hooks_path(args: list[str]) -> str | None:
+    """Returns the value that a `git config` call gives to `core.hooksPath` ("" when it removes it), else None."""
+    verb, positional = _config_verb_and_args(args)
+    if not positional or verb in {"get", "list", "edit"}:
+        return None
+    name = positional[0].lower()
+    if verb in {"remove-section", "rename-section"}:
+        return "" if name == "core" else None
+    if name != _HOOKS_PATH_KEY:
+        return None
+    if verb == "unset":
+        return ""
+    return positional[1] if len(positional) > 1 else None
+
+
+def _is_tracked_hooks_dir(value: str, repo_dir: str) -> bool:
+    """True when `value` is a directory of this repository with a tracked `pre-commit` or `commit-msg` hook.
+
+    Husky keeps its generated wrappers in `.husky/_` and the tracked hooks one level up.
+    """
+    root = _resolve_repo_root(repo_dir).resolve()
+    target = (root / value).resolve()
+    if not value or not target.is_dir() or not target.is_relative_to(root):
+        return False
+    tracked_dir = target.parent if target.relative_to(root).as_posix() == ".husky/_" else target
+    names = [(tracked_dir / hook).relative_to(root).as_posix() for hook in ("pre-commit", "commit-msg")]
+    return bool(run_git_stdout(root, "--literal-pathspecs", "ls-files", "--", *names))
+
+
+def _hooks_path_config_denial(segments: list[list[str]], raw_cwd: str | None) -> dict[str, Any] | None:
+    """Denies a `git config` call that points `core.hooksPath` away from the tracked hooks of the repository."""
+    for seg in segments:
+        sub = _git_subcommand(seg)
+        value = _new_hooks_path(sub[1]) if sub and sub[0] == "config" else None
+        if value is None:
+            continue
+        dirs = _merge_dirs(segments, seg, raw_cwd) if raw_cwd else None
+        target = _git_dash_c_dir(seg, dirs[-1]) if dirs else None
+        trusted = resolve_trusted_cwd(target) if target else None
+        if trusted is None or not _is_tracked_hooks_dir(value, trusted):
+            return {
+                "decision": "deny",
+                "reason": (
+                    "[ANTIGRAVITY COMMIT GUARD BLOCKED]\nThis `git config` call changes `core.hooksPath`, which would "
+                    "switch off the git hooks for later commits. Only a literal path to a directory of this "
+                    "repository with a tracked `pre-commit` or `commit-msg` hook, such as `.githooks`, is permitted. "
+                    "Run it on its own, from an existing checkout. Ask the user to make any other change."
+                ),
+            }
     return None
 
 
@@ -606,6 +695,37 @@ def _commit_target_dir(segments: list[list[str]], base_cwd: str | None) -> str |
     return cur
 
 
+def _commit_closing_text(cmd_line: str, commit_args: list[str]) -> str:
+    """Returns the args of one commit when they hold its whole message, else the whole command line."""
+    text = " ".join(commit_args)
+    has_message = any(re.match(r"--message\b|-[a-zA-Z]*m", arg) for arg in commit_args)
+    return text if has_message and not any(ch in text for ch in "$`") else cmd_line
+
+
+def _check_later_commits(
+    cmd_line: str,
+    conv_id: str,
+    raw_cwd: str | None,
+    payload: dict[str, Any],
+    segments: list[list[str]],
+    transcript_path: str | None,
+) -> dict[str, Any] | None:
+    """Runs the commit gates for every commit after the first, in each directory that it can run in."""
+    commits = [(seg, sub[1]) for seg in segments if (sub := _git_subcommand(seg)) and sub[0] == "commit"]
+    for seg, args in commits[1:]:
+        dirs = _merge_dirs(segments, seg, raw_cwd) if raw_cwd else None
+        targets = [_git_dash_c_dir(seg, cur) for cur in dirs or []]
+        trusted = {t for target in targets if target and (t := resolve_trusted_cwd(target))}
+        if not trusted or None in targets:
+            return _untrusted_commit_dir_denial()
+        text = _commit_closing_text(cmd_line, args)
+        for cwd in sorted(trusted):
+            denial = _check_commit_gates(text, conv_id, cwd, payload, None, args, transcript_path=transcript_path)
+            if denial is not None:
+                return denial
+    return None
+
+
 def _untrusted_commit_dir_denial() -> dict[str, Any]:
     return {
         "decision": "deny",
@@ -626,7 +746,8 @@ def _run_commit_pre_gates(
     commit_args: list[str] | None,
 ) -> tuple[str | None, str | None, dict[str, Any] | None]:
     """Resolves the commit's real directory and runs the gates; returns `(trusted_cwd, transcript, denial)`."""
-    target_dir = _commit_target_dir(segments if segments is not None else _split_shell_segments(cmd_line), raw_cwd)
+    segments = segments if segments is not None else _split_shell_segments(cmd_line)
+    target_dir = _commit_target_dir(segments, raw_cwd)
     trusted_cwd = resolve_trusted_cwd(target_dir) if target_dir else None
     if trusted_cwd is None:
         return None, None, _untrusted_commit_dir_denial()
@@ -634,7 +755,7 @@ def _run_commit_pre_gates(
     transcript_path = str(raw_transcript) if raw_transcript else None
     denial = _check_commit_gates(
         cmd_line, conv_id, trusted_cwd, payload, segments, commit_args, transcript_path=transcript_path
-    )
+    ) or _check_later_commits(cmd_line, conv_id, raw_cwd, payload, segments, transcript_path)
     return trusted_cwd, transcript_path, denial
 
 
@@ -694,6 +815,14 @@ def _handle_push_hook(cmd_line: str, raw_cwd: str | None) -> dict[str, Any] | No
             "then submit a pull request with 'gh pr create'."
         ),
     }
+
+
+def _config_or_push_denial(cmd_line: str, raw_cwd: str | None, segments: list[list[str]]) -> dict[str, Any] | None:
+    """Denies a `core.hooksPath` change or a direct push to a protected branch."""
+    denial = _hooks_path_config_denial(segments, raw_cwd)
+    if denial is not None or not _has_push_segment(segments):
+        return denial
+    return _handle_push_hook(cmd_line, raw_cwd)
 
 
 def _iter_gh_merge_tokens(raw_tokens: list[str]) -> Iterator[tuple[str, str, bool]]:
@@ -1087,10 +1216,9 @@ def _evaluate_pre_tool_payload(payload: dict[str, Any]) -> dict[str, Any]:
             return decision
         # A trailer rewrite must not short-circuit the push/merge gates for the rest of a chained command.
         rewrite = decision
-    if _has_push_segment(segments):
-        decision = _handle_push_hook(cmd_line, raw_cwd)
-        if decision is not None:
-            return decision
+    decision = _config_or_push_denial(cmd_line, raw_cwd, segments)
+    if decision is not None:
+        return decision
     # Every merge in a chained command must pass its gates, not only the first.
     for merge_seg in _find_merge_segments(segments):
         decision = _handle_merge_hook(cmd_line, raw_cwd, payload, merge_seg, segments)

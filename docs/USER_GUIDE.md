@@ -52,7 +52,8 @@ When a PR or commit closes an issue (`Closes|Fixes|Resolves #N` and their `close
 
 ### 5. Safer Git & Worktree Habits Out of the Box
 Even in repositories with **no** extra configuration files, installing the Antigravity Guard plugin gives you immediate protection:
-- Blocks `git commit --no-verify` (`-n`, also in a cluster such as `-nm`, and short forms such as `--no-verif`), and a commit whose command overrides `core.hooksPath`.
+- Blocks `git commit --no-verify` (`-n`, also in a cluster such as `-nm`, and short forms such as `--no-verif`), and a commit whose command overrides `core.hooksPath`. It also denies a `git config` call that removes `core.hooksPath` or points it to anything except a directory of the repository with a tracked `pre-commit` or `commit-msg` hook, such as `.githooks` or `.husky`.
+- Checks every `git commit` in a chained command, also when the commits are in different repositories.
 - Blocks direct `git push` to `main` or `master`.
 - Blocks `git merge` / `gh pr merge` from inside any linked git worktree (while still allowing `git merge --abort`).
 - Cleans up clean local branches that are merged into the default branch or whose upstream is gone, plus unlocked worktrees, in one command (`antigravity-guard prune`; also run automatically after a merge command). Branches whose upstream is gone are deleted with `git branch -D` without a merge check, which fits squash-merged pull requests, and untracked `VERIFIED_COMPLETE` issue audit ledgers are removed. It skips the main and invoking worktrees' checked-out branches, dirty/staged/untracked checkouts, locked worktrees, and worktrees with unreadable status.
@@ -127,6 +128,7 @@ Antigravity Guard is designed to work out of the box with minimal setup, but it 
 | Action | Result |
 | :--- | :--- |
 | `git commit --no-verify` / `-n` / `-nm`, or `git -c core.hooksPath=... commit` | Denied, with the reason |
+| `git config core.hooksPath <path>`, `--unset`, or `--remove-section core` | Denied, unless `<path>` is a directory of the repository with a tracked `pre-commit` or `commit-msg` hook |
 | `git commit` | Allowed; a `Claude-Session-ID:` trailer is added through `updatedInput`, plus `validated-by:` footers when required skills have fresh receipts |
 | Commit staged files covered by a `gate` rule without a fresh Skill Receipt | Denied until the skill is read or invoked |
 | `gh pr merge` when the guard cannot tell which repository it acts on, for example after `cd` into a different repository or with `GH_REPO=` in the command | Denied; name the repository with `--repo <owner>/<repo>` in each merge (`GITHUB_REPOSITORY` is intentionally ignored, matching `gh`) |
