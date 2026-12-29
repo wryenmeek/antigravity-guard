@@ -45,14 +45,15 @@ Running `antigravity-guard lint-issue` before labeling an issue `ready-for-agent
 - **Checks completeness:** Verifies blast-radius notes, documentation criteria, and parity between `### Skill Review Criteria` and `## Acceptance Criteria`. With `--strict`, also fails closed if `## Acceptance Criteria` lacks `- [ ]` checklist items or if no required skills match and no `### Skill Review Criteria` section is present (catching unsliced specs before `ready-for-agent`).
 
 ### 4. Confidence That Closed Issues Are Truly Complete (`verify-issue`)
-When a PR or commit closes an issue (`Closes|Fixes|Resolves #N` and their `close`/`fix`/`resolve` variants, in a commit message or the PR description), Antigravity Guard checks `.infigraph/reviews/issue_<N>_audit.json` to verify:
-- An independent subagent review actually ran and corroborated the result.
+When a PR or commit closes an issue (`Closes|Fixes|Resolves #N` and their `close`/`fix`/`resolve` variants, in a commit message or the PR description; `Closes: #N`, `Closes owner/repo#N` and `Closes <issue URL>` count too, but not a reference to another repository), Antigravity Guard checks `.infigraph/reviews/issue_<N>_audit.json` to verify:
+- An independent subagent review actually ran and corroborated the result. The subagent ID must be in the output of the call that started it; an ID that is only in a prompt is not proof.
 - Every finding was adjudicated and resolved.
 - Every acceptance criterion is marked `IMPLEMENTED`. When a criterion names an `artifact`, that file must exist inside the repository, and its `artifact_sha256` and `symbols` (when given) must still match; an `IMPLEMENTED` criterion with no `artifact` is rejected.
 
 ### 5. Safer Git & Worktree Habits Out of the Box
 Even in repositories with **no** extra configuration files, installing the Antigravity Guard plugin gives you immediate protection:
-- Blocks `git commit --no-verify` (`-n`).
+- Blocks `git commit --no-verify` (`-n`, also in a cluster such as `-nm`, and short forms such as `--no-verif`), and a commit whose command overrides `core.hooksPath`. It also denies a `git config` call that removes `core.hooksPath` or points it to anything except a directory of the repository with a tracked `pre-commit` or `commit-msg` hook, such as `.githooks` or `.husky`.
+- Checks every `git commit` in a chained command, also when the commits are in different repositories.
 - Blocks direct `git push` to `main` or `master`.
 - Blocks `git merge` / `gh pr merge` from inside any linked git worktree (while still allowing `git merge --abort`).
 - Cleans up clean local branches that are merged into the default branch or whose upstream is gone, plus unlocked worktrees, in one command (`antigravity-guard prune`; also run automatically after a merge command). Branches whose upstream is gone are deleted with `git branch -D` without a merge check, which fits squash-merged pull requests, and untracked `VERIFIED_COMPLETE` issue audit ledgers are removed. It skips the main and invoking worktrees' checked-out branches, dirty/staged/untracked checkouts, locked worktrees, and worktrees with unreadable status.
@@ -95,7 +96,7 @@ Antigravity Guard is designed to work out of the box with minimal setup, but it 
 - **Issue closure & triage conventions:** `Closes|Fixes|Resolves #<N>` (and the `close[sd]`/`fix(e[sd])`/`resolve[sd]` forms, in a commit message or the PR body) triggers `.infigraph/reviews/issue_<N>_audit.json` validation. `lint-issue` and `AGENTS.md` are designed to pair with Matt Pocock's triage & engineering skills (configured per-repo via `/setup-matt-pocock-skills`): they assume the default triage label vocabulary (`ready-for-agent`, `ready-for-human`), GitHub Issues via `gh`, single-context domain docs (`GLOSSARY.md`, `docs/adr/`), and `## Blocked by` and `## Acceptance Criteria` headings (as produced by Pocock's `to-tickets`). `### Skill Review Criteria` is this repo's own convention, not a Pocock heading. Note that `lint-issue` currently checks the default `ready-for-agent` / `ready-for-human` label strings directly rather than reading custom label mappings from `docs/agents/triage-labels.md`, and `/setup-matt-pocock-skills` itself is optional if your repo already uses those default labels.
 
 ### 4. Always-On vs. Opt-In Boundaries
-- **Always-on (with plugin/action):** `--no-verify` block, `main`/`master` push block, linked-worktree merge block, session ID trailers, and PR telemetry.
+- **Always-on (with plugin/action):** `--no-verify` and `core.hooksPath` block, `main`/`master` push block, linked-worktree merge block, session ID trailers, and PR telemetry.
 - **Opt-in per repository:**
   - `verify-skills` & `audit-skills` activate only when `.github/required-skills.json` exists. With `--trusted-base-ref`, `verify-skills` also activates when only the base ref has the file.
   - The pending Pre-Merge Guard status for a missing Telemetry Report activates only with `--pending-when-missing-report` together with `--post-status`; without it, a missing report fails `verify`.
@@ -126,7 +127,8 @@ Antigravity Guard is designed to work out of the box with minimal setup, but it 
 
 | Action | Result |
 | :--- | :--- |
-| `git commit --no-verify` / `-n` | Denied, with the reason |
+| `git commit --no-verify` / `-n` / `-nm`, or `git -c core.hooksPath=... commit` | Denied, with the reason |
+| `git config core.hooksPath <path>`, `--unset`, or `--remove-section core` | Denied, unless `<path>` is a directory of the repository with a tracked `pre-commit` or `commit-msg` hook |
 | `git commit` | Allowed; a `Claude-Session-ID:` trailer is added through `updatedInput`, plus `validated-by:` footers when required skills have fresh receipts |
 | Commit staged files covered by a `gate` rule without a fresh Skill Receipt | Denied until the skill is read or invoked |
 | `gh pr merge` when the guard cannot tell which repository it acts on, for example after `cd` into a different repository or with `GH_REPO=` in the command | Denied; name the repository with `--repo <owner>/<repo>` in each merge (`GITHUB_REPOSITORY` is intentionally ignored, matching `gh`) |
