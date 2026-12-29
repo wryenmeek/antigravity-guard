@@ -640,7 +640,14 @@ _INVOKE_SKILL_RE = re.compile(r"invoke-skill\.sh\W+([a-zA-Z0-9][\w-]*)")
 _SKILL_MENTION_RE = re.compile(
     r"(?<![\w./\\-])/([a-zA-Z0-9][\w-]*)(?![\w/\\-]|\.\w)|`/?([a-zA-Z0-9][\w-]*)`|(?<![\w-])([a-zA-Z0-9][\w-]*) skill\b"
 )
-_READ_TOOLS = frozenset({"view_file", "read_file", "Read", "run_command", "Bash"})
+_SHELL_TOOLS = frozenset({"run_command", "Bash"})
+_READ_TOOLS = _SHELL_TOOLS | {"view_file", "read_file", "Read"}
+# The parts of a shell command that write or manage files: a redirect target, or a file command up to its end.
+_SHELL_WRITE_RE = re.compile(
+    r">>?\s*[^\s;&|<>]+"
+    r"|(?:^[\"']?|[;&|(\n])\s*(?:sudo\s+)?(?:sed\s+(?:-\S+\s+)*(?:-\w*i|--in-place)|tee|rm|mv|cp|ln|touch|chmod"
+    r"|git\s+(?:-C\s+\S+\s+)?(?:add|rm|mv|restore|checkout|commit|diff|log|status))\b[^;&|\n]*"
+)
 _DELEGATION_TOOLS = frozenset({"invoke_subagent", "Agent", "Task"})
 _USAGE_LINE_TOKENS = (
     "SKILL.md",
@@ -675,14 +682,18 @@ def _mentioned_skills(text: str) -> set[str]:
 
 
 def _call_skills(call: dict[str, Any]) -> set[str]:
-    """Names the skills that one tool call reads, runs, or passes to a child agent. Edits to a skill are not use."""
+    """Names the skills that one tool call reads, runs, or passes to a child agent.
+
+    A call that edits, copies, or removes a skill file is not use, also when a common shell command does it.
+    """
     tool, args = str(call.get("name") or call.get("tool")), call.get("args")
     if tool == "Skill" and isinstance(args, dict):
         return {str(args.get("skill") or "").rpartition(":")[2]}
     found: set[str] = set()
     if tool in _READ_TOOLS or tool in _DELEGATION_TOOLS:
         for text in _text_values(args):
-            found.update(_SKILL_FILE_RE.findall(text), _INVOKE_SKILL_RE.findall(text))
+            read = _SHELL_WRITE_RE.sub(" ", text) if tool in _SHELL_TOOLS else text
+            found.update(_SKILL_FILE_RE.findall(read), _INVOKE_SKILL_RE.findall(text))
             if tool in _DELEGATION_TOOLS:
                 found |= _mentioned_skills(text)
     return found
@@ -744,13 +755,14 @@ def _session_usage(logs: Path, cutoff: float) -> tuple[set[str], int] | None:
             if (logs / name).stat().st_mtime >= cutoff:
                 recent.append(logs / name)
     found: set[str] = set()
-    skipped = 0
+    skipped, incomplete = 0, False
     for path in recent:
         skills, skipped, incomplete = _scan_usage(path, cutoff)
         found |= skills
         if not incomplete:
             break
-    return (found, skipped) if recent else None
+    # A cut compact transcript with no full transcript to replace it can hide use, so it counts as an unreadable line.
+    return (found, skipped or int(incomplete)) if recent else None
 
 
 def collect_skill_usage(

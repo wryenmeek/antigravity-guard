@@ -168,6 +168,8 @@ def test_discover_skills_budget_includes_skills_linked_by_the_same_run(home: Pat
         _call("view_file", AbsolutePath="/h/.gemini/config/skills/tidy-code/SKILL.md"),
         _call("view_file", AbsolutePath='"/h/.gemini/config/skills/tidy-code/SKILL.md"'),  # value kept JSON-quoted
         _call("run_command", CommandLine="cat ~/.gemini/config/skills/tidy-code/SKILL.md"),
+        _call("run_command", CommandLine="cat /h/tidy-code/SKILL.md 2>/dev/null | head > /tmp/x"),
+        _call("run_command", CommandLine="cd /h && git status; sed -n 1,40p skills/tidy-code/SKILL.md"),
         _call("run_command", CommandLine="./scripts/invoke-skill.sh tidy-code --all"),
         _call("Skill", skill="demo:tidy-code"),
         _call("invoke_subagent", Subagents=[{"Prompt": "Run the tidy_code skill on src/"}]),
@@ -175,7 +177,19 @@ def test_discover_skills_budget_includes_skills_linked_by_the_same_run(home: Pat
         {"type": "USER_INPUT", "content": "<USER_REQUEST>\n/tidy-code src\n</USER_REQUEST>"},
         {"tool": "view_file", "args": {"AbsolutePath": "/p/skills/tidy-code/SKILL.md"}},
     ],
-    ids=["read", "quoted", "cat", "invoke", "skill-tool", "delegate", "delegate-code", "slash", "top-level"],
+    ids=[
+        "read",
+        "quoted",
+        "cat",
+        "cat-redirect",
+        "sed-print",
+        "invoke",
+        "skill-tool",
+        "delegate",
+        "delegate-code",
+        "slash",
+        "top-level",
+    ],
 )
 def test_usage_counts_each_way_a_skill_is_used(home: Path, entry: Entry) -> None:
     _transcript(home, "s1", entry, entry)
@@ -189,6 +203,17 @@ def test_usage_counts_each_way_a_skill_is_used(home: Path, entry: Entry) -> None
         {"type": "SYSTEM_MESSAGE", "content": "Skills:\n- tidy-code (/h/skills/tidy-code/SKILL.md)"},
         {"type": "GENERIC", "content": "found /h/skills/tidy-code/SKILL.md"},
         _call("write_to_file", TargetFile="/h/skills/tidy-code/SKILL.md"),
+        *(
+            _call("run_command", CommandLine=command)
+            for command in (
+                "sed -i 's/a/b/' skills/tidy-code/SKILL.md",
+                "sed -E -i.bak 's/a/b/' skills/tidy-code/SKILL.md",
+                "cat > skills/tidy-code/SKILL.md <<EOF\nx\nEOF",
+                "echo x | tee -a skills/tidy-code/SKILL.md",
+                "cd /h && rm skills/tidy-code/SKILL.md",
+                "git add skills/tidy-code/SKILL.md && git commit -m x",
+            )
+        ),
         {**_call("view_file", AbsolutePath="/h/skills/tidy-code/SKILL.md"), "status": "ERROR"},
         {**_call("view_file", AbsolutePath="/h/skills/tidy-code/SKILL.md"), "created_at": OLD},
         {"type": "USER_INPUT", "content": "Open /srv/tidy-code/main.py and https://x.io/tidy-code/a"},
@@ -196,7 +221,23 @@ def test_usage_counts_each_way_a_skill_is_used(home: Path, entry: Entry) -> None
         {"tool_calls": [{"name": {"SKILL.md": 1}}]},
         ["SKILL.md"],
     ],
-    ids=["catalog", "output", "edit", "error", "old", "path", "bad-shape", "bad-name", "not-object"],
+    ids=[
+        "catalog",
+        "output",
+        "edit",
+        "sed",
+        "sed-e",
+        "cat-to",
+        "tee",
+        "rm",
+        "git",
+        "error",
+        "old",
+        "path",
+        "bad-shape",
+        "bad-name",
+        "not-object",
+    ],
 )
 def test_usage_ignores_listings_edits_errors_and_old_entries(home: Path, entry: Any) -> None:
     _transcript(home, "s1", entry)
@@ -261,6 +302,12 @@ def test_full_transcript_is_read_only_when_the_compact_one_can_hide_use(
     usage = wf.collect_skill_usage(now=NOW)
     assert usage.sessions == 1 and usage.skipped_lines == 0
     assert (usage.by_skill["tdd"] == 1) is reads_full
+
+
+def test_cut_transcript_without_a_full_one_is_reported(home: Path) -> None:
+    """Use that a cut entry hides cannot be recovered, so the report must say that some use may be missing."""
+    _transcript(home, "s1", {"type": "PLANNER_RESPONSE", "truncated_fields": ["tool_calls"]})
+    assert wf.collect_skill_usage(now=NOW) == (1, {}, 1)
 
 
 def test_transcripts_are_streamed_line_by_line(home: Path) -> None:
@@ -359,9 +406,9 @@ def _run_workflow(args: dict[str, Any]) -> None:
 def test_workflow_script_prints_the_report_and_changes_nothing(home: Path, capsys: pytest.CaptureFixture[str]) -> None:
     _skill(home, "one")
     before = {p: p.read_bytes() for p in home.rglob("*") if p.is_file()}
-    _run_workflow({"token_budget": 1, "days": 3})
+    _run_workflow({"token_budget": 1, "skill_budget": 7, "days": 3})
     out = capsys.readouterr().out
-    assert "OVER BUDGET" in out and "/ 1 tokens, 1 / 35 skills" in out and "last 3 days" in out
+    assert "OVER BUDGET" in out and "/ 1 tokens, 1 / 7 skills" in out and "last 3 days" in out
     _run_workflow({})
     assert "within budget" in capsys.readouterr().out
     assert {p: p.read_bytes() for p in home.rglob("*") if p.is_file()} == before
