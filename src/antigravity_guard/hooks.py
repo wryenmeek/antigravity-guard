@@ -62,7 +62,7 @@ _GATE_GH_TIMEOUT_SEC = 8
 # Total budget for a command that merges, however many merges, pages or git calls it needs. A PreToolUse hook that
 # outlives the manifest `timeout` (60s) is non-blocking (fail-open) in Claude Code, so the guard must deny before that.
 _MERGE_DEADLINE_SEC = 45
-_GIT_ARG_FLAGS = frozenset({"-C", "-c", "--git-dir", "--work-tree", "--namespace", "--super-prefix"})
+_GIT_ARG_FLAGS = frozenset({"-C", "-c", "--git-dir", "--work-tree", "--namespace", "--super-prefix", "--config-env"})
 # Upper bound on the directories to look up for one merge after `cd` segments; more than this denies.
 _MAX_MERGE_DIRS = 6
 _MERGE_ABORT_FLAGS = frozenset({"--abort", "--continue", "--quit"})
@@ -698,11 +698,25 @@ def _merge_url_slug(target: str | None) -> str | None:
     return slug if host.lower() == (os.getenv("GH_HOST") or "github.com").lower() else f"{host}/{slug}"
 
 
+def _has_git_dir_override(cmd_line: str, merge_seg: list[str]) -> bool:
+    """True when `git merge` redirects its repository via `--git-dir`/`--work-tree` or `GIT_DIR`/`GIT_WORK_TREE`."""
+    if re.search(r"\b(?:GIT_DIR|GIT_WORK_TREE)\s*=", cmd_line):
+        return True
+    for tok in merge_seg[1:]:
+        if tok == "merge":
+            break
+        if tok in {"--git-dir", "--work-tree"} or tok.startswith(("--git-dir=", "--work-tree=")):
+            return True
+    return False
+
+
 def _git_merge_dirs(merge_seg: list[str], dirs: list[str]) -> list[str] | None:
     """Applies the `git -C <dir>` options of `merge_seg` to `dirs`; None when no directory that results is known.
 
     The first directory is where the command starts. It stays first, because the caller has already checked it.
     """
+    if not dirs or not dirs[0] or not resolve_trusted_cwd(dirs[0]):
+        return None
     joined = [_git_dash_c_dir(merge_seg, cur) for cur in dirs]
     found = [d for d in joined if d is not None and (d == dirs[0] or resolve_trusted_cwd(d))]
     return list(dict.fromkeys([dirs[0], *found])) if found else None
@@ -865,7 +879,9 @@ def _worktree_and_audit_denial(
     return _check_merge_issue_audits(repo_root, payload), repo_root
 
 
-def _merge_dirs_denial(dirs: list[str] | None, is_gh: bool) -> dict[str, Any] | None:
+def _merge_dirs_denial(
+    dirs: list[str] | None, is_gh: bool, payload: dict[str, Any] | None = None
+) -> dict[str, Any] | None:
     """Denies a merge that can run in a linked worktree, or in a directory that is not known."""
     if dirs is None:
         name = "gh pr merge" if is_gh else "git merge"
@@ -883,6 +899,10 @@ def _merge_dirs_denial(dirs: list[str] | None, is_gh: bool) -> dict[str, Any] | 
         repo_root, is_worktree, _ = resolve_git_context(candidate)
         if is_worktree:
             return _worktree_denial(candidate, repo_root)
+        if payload is not None:
+            audit_denial = _check_merge_issue_audits(repo_root, payload)
+            if audit_denial is not None:
+                return audit_denial
     return None
 
 
@@ -900,8 +920,11 @@ def _handle_merge_hook(
     if merge_seg is None:
         return None
     is_gh = _gh_subcommand(merge_seg) is not None
-    dirs = _merge_dirs(segments or [merge_seg], merge_seg, raw_cwd or repo_root or "")
-    denial = _merge_dirs_denial(dirs, is_gh)
+    if not is_gh and _has_git_dir_override(cmd_line, merge_seg):
+        dirs = None
+    else:
+        dirs = _merge_dirs(segments or [merge_seg], merge_seg, raw_cwd or repo_root or "")
+    denial = _merge_dirs_denial(dirs, is_gh, payload)
     if dirs is None or denial is not None or not is_gh:
         return denial
     repo_slug, certain = _resolve_merge_repo(cmd_line, dirs, merge_seg)
