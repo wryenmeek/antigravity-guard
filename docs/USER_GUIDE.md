@@ -27,6 +27,7 @@ Every pull request gets an automated telemetry report posted as a PR comment, ca
 
 - **True billed-cost math:** Accounts for Antigravity's 75% cached prompt discount (`Uncached + 0.25 * Cached + Output`) and shows your cache hit percentage.
 - **100% commit accountability:** Every commit carries an `Antigravity-Session-ID:` (or `Claude-Session-ID:` / `External-Session-ID:` for mixed-tool teams). Before a PR can merge, `antigravity-guard verify` confirms every commit's session is accounted for and all review threads are resolved.
+- **Refresh after a rebase:** A rebase or force-push can add commits from a new session. Run `antigravity-guard post --pr <N>` again after the push, or the merge guard denies the merge.
 - **No red check on a brand-new PR (opt-in):** CI runs before anyone can post the report, so a new PR used to fail the guard first. With `--pending-when-missing-report` (Action input `pending-when-missing-report`, requires `post-status`), the Pre-Merge Guard status stays **pending** until the report is posted, then turns green. An incomplete report, unresolved threads, a failed audit gate, or a status that cannot be posted still fail. See the [README](../README.md#pending-status-for-a-missing-telemetry-report-opt-in).
 
 ### 2. Proof That Required Skills & Reviews Actually Ran
@@ -80,6 +81,7 @@ Antigravity Guard is designed to work out of the box with minimal setup, but it 
 | :--- | :--- | :--- | :--- |
 | **`git`** | All local hooks, receipts, worktree pruning | Required | Needs `git` on `PATH`. |
 | **`gh` (GitHub CLI)** | `post`, `verify`, `lint-issue` (`--issue` / `--issues` / `--all-ready`) | Required for GitHub features | Must be authenticated (`gh auth status`) with repo + `blocked_by` API access. Local-only commands (`verify-skills`, `audit-skills`, `discover-skills`, `lint-issue --file`) work without `gh`. |
+| **`ruff`** | Automatic `ruff format --check .` pre-check in Antigravity's `issue-implement/workflow.py` script (for staged Python files) | **Optional** | Wired into the Antigravity `issue-implement/workflow.py` script; runs only when the target repository configures ruff, its base branch already passes the check, and Python files are staged. Uses the ruff pinned in `uv.lock` through `uv run`, or else `ruff` on `PATH`; without either, the check is skipped. |
 | **`infigraph`** | Blast-radius analysis (`index`, `file-deps`, `impact`) referenced in `AGENTS.md` | **Optional** | `antigravity-guard` **never shells out to `infigraph`**. `.infigraph/` is simply the directory convention used to store `reviews/issue_<N>_audit.json` ledgers and opt repos into `lint-issue`. Without `infigraph`, you still write blast-radius notes in issues and `.infigraph/reviews/issue_<N>_audit.json` when closing issues (`Closes #N`). |
 
 ### 2. Local Antigravity State & Skill Roots

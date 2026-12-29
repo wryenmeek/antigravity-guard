@@ -17,6 +17,7 @@
 ## 3. Worktree Merge Discipline & Protected Branch Push Prohibition
 
 - Never run `gh pr merge` or `git merge` from inside a linked git worktree (e.g. `.worktrees/` or `.claude/worktrees/`) or push directly to `main`/`master`. Always pass `--repo <owner>/<repo>` on `gh pr merge`.
+- After a rebase or force-push of a PR branch, run `antigravity-guard post --pr <N>` before `verify` or merge. The report must list the session of every commit now on the PR, since rebased or force-pushed commits can introduce a new session ID.
 
 ## 4. Pre-`ready-for-agent` Governance Gate
 
