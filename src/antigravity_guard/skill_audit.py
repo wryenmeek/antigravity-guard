@@ -8,12 +8,15 @@ from pathlib import Path
 from typing import Any
 
 from antigravity_guard import _git
-from antigravity_guard.skill_discovery import discover_skills
+from antigravity_guard.skill_discovery import discover_skills, refinement_suggestion_note
 from antigravity_guard.skill_receipts import (
+    REFINEMENT_SKILLS_KEY,
     SESSION_TRAILER_ALTERNATION,
     _normalize_skill_name,
     _pattern_matches,
     _resolve_repo_root,
+    get_issue_refinement_skills,
+    validate_refinement_skills,
     validate_required_skills_config,
 )
 
@@ -127,12 +130,16 @@ def _compute_drift(
     rules: list[dict[str, Any]],
     tracked_files: list[str],
     catalog: dict[str, Any],
+    refinement_skills: list[str],
 ) -> dict[str, list[str]]:
     """Detects missing/unlinked skills, missing transitive deps, dead globs, and uncovered groups."""
     skill_map = {_normalize_skill_name(s["id"]): s for s in catalog.get("skills", [])}
     configured_raw = [str(s).strip() for r in rules for s in r.get("required_skills", []) if str(s).strip()]
     configured_norm = {_normalize_skill_name(s): s for s in configured_raw}
     missing, unlinked, missing_deps = _check_skill_availability(configured_norm, skill_map)
+    # Refinement skills are labels, not review obligations, so their dependencies need no rule of their own.
+    refinement_norm = {_normalize_skill_name(s): s for s in refinement_skills}
+    refinement_missing, refinement_unlinked, _ = _check_skill_availability(refinement_norm, skill_map)
     dead_globs = [
         str(r.get("pattern", ""))
         for r in rules
@@ -140,8 +147,8 @@ def _compute_drift(
     ]
     uncovered = _find_uncovered_groups(rules, tracked_files)
     return {
-        "missing_skills": sorted(missing),
-        "unlinked_skills": sorted(unlinked),
+        "missing_skills": sorted(missing | refinement_missing),
+        "unlinked_skills": sorted(unlinked | refinement_unlinked),
         "missing_transitive_deps": sorted(missing_deps),
         "dead_globs": sorted(dead_globs),
         "uncovered_groups": sorted(uncovered),
@@ -273,7 +280,7 @@ def audit_skills(
     commits = _parse_recent_commits(repo_root, limit)
     results = [_evaluate_rule(rule, commits) for rule in rules]
     catalog = discover_skills(repo_root, home=home)
-    drift = _compute_drift(rules, _git_tracked_files(repo_root), catalog)
+    drift = _compute_drift(rules, _git_tracked_files(repo_root), catalog, get_issue_refinement_skills(repo_root))
 
     passed = not drift["missing_skills"]
     if check_promotion:
@@ -342,18 +349,29 @@ def init_required_skills(
     *,
     force: bool = False,
     auto: bool = False,
+    refinement_skills: list[str] | None = None,
     home: Path | None = None,
 ) -> tuple[bool, str]:
-    """Creates a starter or repo-tailored (`--auto`) `.github/required-skills.json` in `cwd`."""
+    """Creates a starter or repo-tailored (`--auto`) `.github/required-skills.json` in `cwd`.
+
+    `refinement_skills` holds names the user confirmed. Suggested names are only listed in the message, never written.
+    """
+    errors = validate_refinement_skills(refinement_skills or [])
+    if errors:
+        return False, "Nothing written: " + " ".join(errors)
     repo_root = _resolve_repo_root(cwd)
     target = repo_root / ".github" / "required-skills.json"
     if target.exists() and not force:
         return False, f"{target} already exists (pass --force to overwrite)."
-    payload = (
-        _build_auto_rules(_git_tracked_files(repo_root), discover_skills(repo_root, home=home))
-        if auto
-        else _DEFAULT_REQUIRED_SKILLS
-    )
+    payload = _DEFAULT_REQUIRED_SKILLS
+    suggested: list[str] = []
+    if auto:
+        catalog = discover_skills(repo_root, home=home)
+        payload = _build_auto_rules(_git_tracked_files(repo_root), catalog)
+        suggested = catalog["suggested_refinement_skills"]
+    if refinement_skills:
+        payload = {**payload, REFINEMENT_SKILLS_KEY: [s.strip() for s in refinement_skills]}
     target.parent.mkdir(parents=True, exist_ok=True)
     target.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
-    return True, f"Created {target}."
+    note = f"\n{refinement_suggestion_note(suggested)}" if suggested and not refinement_skills else ""
+    return True, f"Created {target}.{note}"

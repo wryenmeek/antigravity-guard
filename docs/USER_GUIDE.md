@@ -34,6 +34,7 @@ Instead of hoping an agent followed your team's standards, `.github/required-ski
 
 - **Tamper-resistant receipts:** Whenever an agent reads a `SKILL.md` or delegates a review to a subagent, a receipt is recorded automatically. If code is edited *after* a review, the old receipt becomes stale so the agent must re-verify the final diff.
 - **Zero-guesswork setup:** `discover-skills --link-missing` finds skills across all your local folders and symlinks missing dependencies; `init-skills --auto` inspects your repository's files and generates a tailored `.github/required-skills.json` for you.
+- **Name your issue refinement skills (opt-in):** `discover-skills` also suggests which skills look like triage, grilling, domain modeling, spec, or issue-slicing work. Nothing is saved until you confirm it with `init-skills --refinement-skill NAME` or add it to `issue_refinement_skills` in the config. `audit-skills` then reports a configured skill that is missing or not linked.
 - **Rules a PR cannot quietly weaken (opt-in):** With `--trusted-base-ref origin/main` (Action input `trusted-base-ref`), a PR that downgrades, removes, or re-scopes a base-branch `"gate"` rule, or deletes `.github/required-skills.json`, still needs fresh receipts for that base rule on the files it changes. The ref and the merge base must be fetched (`fetch-depth: 0`); otherwise the check fails instead of passing. See the [README](../README.md#trusted-base-enforcement-gates-opt-in).
 - **Track drift over time:** `audit-skills` tells you which rules are actually being followed, flags dead globs or missing skills, and shows when an `advisory` rule is mature enough (`PROMOTION_READY`) to become a blocking `gate`.
 
@@ -98,6 +99,7 @@ Antigravity Guard is designed to work out of the box with minimal setup, but it 
 - **Always-on (with plugin/action):** `--no-verify` block, `main`/`master` push block, linked-worktree merge block, session ID trailers, and PR telemetry.
 - **Opt-in per repository:**
   - `verify-skills` & `audit-skills` activate only when `.github/required-skills.json` exists. With `--trusted-base-ref`, `verify-skills` also activates when only the base ref has the file.
+  - `issue_refinement_skills` is an optional key in that file. Without it, `audit-skills` checks only the skills in `rules`.
   - The pending Pre-Merge Guard status for a missing Telemetry Report activates only with `--pending-when-missing-report` together with `--post-status`; without it, a missing report fails `verify`.
   - `lint-issue` activates only when `.github/required-skills.json` or `.infigraph/` exists.
   - `verify-issue` activates when a commit message or PR body closes an issue (`Closes #N` or another closing keyword) or when an active `.infigraph/reviews/issue_<N>_audit.json` ledger is present.

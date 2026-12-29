@@ -24,7 +24,7 @@ antigravity-guard verify --pr <PR_NUMBER> [--post-status] [--pending-when-missin
 antigravity-guard verify-skills [--cwd PATH] [--staged-only] [--session-id UUID] [--trusted-base-ref REF]
 antigravity-guard discover-skills [--cwd PATH] [--link-missing] [--json]
 antigravity-guard audit-skills [--cwd PATH] [--limit 30] [--check-promotion] [--strict] [--json]
-antigravity-guard init-skills [--cwd PATH] [--force] [--auto]
+antigravity-guard init-skills [--cwd PATH] [--force] [--auto] [--refinement-skill NAME]...
 antigravity-guard verify-issue [--cwd PATH] [--issue N] [--mode commit|strict] [--commit-msg MSG] [--transcript-path PATH] [--no-verify-transcripts]
 antigravity-guard lint-issue [--cwd PATH] (--issue N | --issues SPEC | --all-ready | --file PATH) [--repo owner/repo] [--strict] [--json]
 ```
@@ -47,6 +47,7 @@ antigravity-guard version
 
 ### 5. Skill Governance, Promotion & Glob Sizing Rubric
 - **Setup & Discovery (`.github/required-skills.json`):** Run `antigravity-guard discover-skills --link-missing` to inventory local roots and symlink `~/.agents/skills/` clusters, then `antigravity-guard init-skills --auto` to generate repo-tailored rules (`"gate"` or `"advisory"`). Run `audit-skills --strict` to catch dead globs, missing skills, missing transitive deps, overly broad wildcards (root catch-alls or `>= 80%` of tracked files), and overlapping same-skill rules.
+- **Issue Refinement Skills (`issue_refinement_skills`):** `discover-skills` lists `suggested_refinement_skills` for triage, grilling, domain modeling, spec, and issue-slicing work. Show the list to the user and save only the names they confirm: pass `init-skills --refinement-skill NAME` (repeatable) when you create the file, or edit the key in an existing one.
 - **Advisory → Gate Promotion (`audit-skills --check-promotion`):** Promote an `advisory` rule to `gate` only after $\ge 80\%$ adoption across $\ge 3$ commits/PRs, `0` manual overrides, clean CI runs, and tight globs.
 - **Glob Sizing:** Balance *co-change coupling* (avoid missing related files) against *relevance dilution* (avoid unbounded `**/*` wildcards that cause context thrashing). Prefer scoped brace globs like `src/**/*.{js,ts}`.
 - **Husky v9 Integration:** In Node/TS repos using Husky v9 (`npm install` resets `core.hooksPath` to `.husky/`), enforce `Antigravity-Session-ID:` UUIDv4 trailers inside `.husky/commit-msg` rather than `git config core.hooksPath .githooks`.
