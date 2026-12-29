@@ -33,7 +33,7 @@ Three points matter for this decision:
 
 Child IDs are only needed to add child spend. Child spend needs the child's conversation database. Antigravity writes that database and the parent transcript under the same home directory, so both should be on the same machine. So `post --issue` can call the function that `post --pr` calls. A second copy in hook state could only disagree with it. For Claude Code, `claude_usage.read_claude_usage` already includes the child transcripts of the session.
 
-This differs from [ADR-0007](../adr/0007-issue-telemetry-receipts.md) (proposed) and from #61. Both say that `PostToolUse` records child IDs.
+This differs from [ADR-0007](../adr/0007-issue-telemetry-receipts.md) (proposed), from #61, and from the parent spec #43 (user story 7 and "Implementation Decisions"). All three say that `PostToolUse` records child IDs.
 
 So a module for "all provenance" would own one new fact and wrap three facts that have an owner.
 
@@ -44,7 +44,7 @@ So a module for "all provenance" would own one new fact and wrap three facts tha
 `session_state.record(event)` writes rows with a `kind`. `session_state.snapshot(session_id)` returns everything.
 
 - For: one file format, one lock, one place to look.
-- Against: the readers have different rules. The commit gate must fail closed, uses all rows of the repository, and compares times with file times. Issue tracking must fail open and uses one session. One interface must then state both sets of rules, so it is wide and not deep.
+- Against: the readers have different rules. The commit gate must fail closed, uses the rows of the session and its children with a time window as a fallback, and compares times with file times. A `verify-skills` run without a session ID, as in CI, uses all rows of the repository. Issue tracking must fail open and needs an exact session. One interface must then state both sets of rules, so it is wide and not deep.
 - Against: `_append_jsonl_line` keeps only the newest 2000 rows after the file passes 1 MiB. In a shared file, other rows push Skill Receipts out. In a test on `main` code, one Skill Receipt was gone after about 6200 issue rows of 170 bytes. That is far away for one repository, but it makes Skill Receipt freshness depend on data that has nothing to do with it.
 - Against: "pending in this turn" must be cleared, and a Skill Receipt must never be cleared.
 
@@ -132,7 +132,7 @@ Each step is one PR and leaves the tests green.
 1. Add `_hook_event.py`. Make `capture_post_tool_skill_receipt` a wrapper around `decode_post_tool` and `record_skill_event`. No behavior change, no test change.
 2. Decode once in `handle_post_tool_hook`. Move the prune step into a helper.
 3. Capture one real Antigravity `PostToolUse` payload for `gh issue create`. Add it as a test fixture. If it has no output, #61 needs the transcript for new issues.
-4. Correct #61 and ADR-0007: state who runs the sync, and remove child ID capture. The owner decides this.
+4. Correct #43, #61, and ADR-0007: state who runs the sync, and remove child ID capture. The body of #43 still describes the `Stop` sync that its own 2026-12-13 section cancels. The owner decides this.
 5. Add `session_issues.py` with #61.
 6. Optional: let `issue_audit.handle_stop_hook` use the decoder too. It reads standard input itself, so a second `Stop` step in `handle_stop_hook_cli` must read the input once and pass it as `stdin_text`.
 
@@ -150,6 +150,6 @@ For the skill labels, call `load_skill_receipts(..., use_time_fallback=False)` w
 ## Not verified
 
 - The real Antigravity `PostToolUse` payload. The tests and docs in this repository show no output field.
-- The real Claude `tool_response` for `Bash`. The prototype assumes `stdout`. The repository tests only `success`.
+- A test for the real Claude `tool_response` of `Bash`. The live capture of 2026-12-10 in the [Claude Code port note](claude-code-port.md) shows `{stdout, stderr, interrupted, isImage, noOutputExpected}`, and the prototype reads `stdout`. The repository tests only `success`.
 - Issue tools of an MCP server. The `PostToolUse` matchers in both hook manifests do not include them, so option C would not see them.
 - No `infigraph` run. The callers come from text search and from reading the code.
