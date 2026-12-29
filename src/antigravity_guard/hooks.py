@@ -14,6 +14,7 @@ from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
+from antigravity_guard import _git
 from antigravity_guard.git_worktree import resolve_git_context, resolve_trusted_cwd
 from antigravity_guard.issue_audit import handle_stop_hook, verify_issue_audits
 from antigravity_guard.skill_receipts import (
@@ -30,6 +31,26 @@ from antigravity_guard.skill_receipts import (
 
 _NO_VERIFY_RE = re.compile(r"(?:^|\s)(?:--no-verify|-n)(?:\s|$)")
 _DASH_F_RE = re.compile(r"(?:^|\s)-F\s+(?:\"([^\"]+)\"|'([^']+)'|([^\s]+))")
+# The subject pattern of `.githooks/commit-msg`; a test keeps the two equal.
+CONVENTIONAL_SUBJECT_PATTERN = (
+    r"^(feat|fix|chore|docs|style|refactor|perf|test|build|ci|revert)(\([a-zA-Z0-9_,./-]+\))?!?: .+"
+)
+_GIT_WRITTEN_SUBJECT_RE = re.compile(r"(?:Merge|Revert) ")  # exempt in the hook too
+_COMMIT_MESSAGE_FLAGS = frozenset({"-m", "--message"})
+_COMMIT_FILE_FLAGS = frozenset({"-F", "--file"})
+# `git commit` options with which the text of `-m` / `-F` is not the final subject, or no hook runs.
+_COMMIT_OTHER_SUBJECT_FLAGS = frozenset(
+    {"-e", "--edit", "-C", "--reuse-message", "-c", "--reedit-message", "--fixup", "--squash", "--dry-run"}
+)
+_COMMIT_ATTACHED_VALUE_FLAGS = frozenset({"-S", "-u"})  # an optional value, never in the next token
+_COMMIT_VALUE_FLAGS = (
+    _COMMIT_MESSAGE_FLAGS
+    | _COMMIT_FILE_FLAGS
+    | {"-t", "--template", "--author", "--date", "--trailer", "--cleanup", "--pathspec-from-file"}
+)
+_COMMIT_FLAGS = _COMMIT_VALUE_FLAGS | _COMMIT_OTHER_SUBJECT_FLAGS | _COMMIT_ATTACHED_VALUE_FLAGS
+# `-m "$(cat <<'EOF'` with a quoted delimiter: the shell passes the next lines on unchanged.
+_QUOTED_HEREDOC_RE = re.compile(r"\s*\$\(\s*cat\s+(<<-?)\s*(['\"])\w+\2[ \t]*\n")
 _ENV_ASSIGN_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*=")
 # Shell reserved words that can prefix a command in the same segment (`{ cd x; ...; }`, `if cd x`, `then cd x`, `! cmd`).
 _RESERVED_PREFIXES = frozenset({"{", "!", "if", "elif", "while", "until", "then", "do", "else", "time"})
@@ -367,6 +388,99 @@ def _resolve_commit_msg_text(
     return cmd_line, None
 
 
+def _commit_message_sources(commit_args: list[str]) -> tuple[list[str], str | None]:
+    """Returns the `-m` values and the `-F` path of a `git commit`; both are empty if they do not set the subject."""
+    messages: list[str] = []
+    path: str | None = None
+    tokens = iter(commit_args)
+    for tok in tokens:
+        if tok == "--":
+            break
+        name, attached, value = _split_flag(tok, _COMMIT_FLAGS)
+        if name in _COMMIT_OTHER_SUBJECT_FLAGS:
+            return [], None
+        if name in _COMMIT_VALUE_FLAGS and not attached:
+            value = next(tokens, "")
+        if name in _COMMIT_MESSAGE_FLAGS:
+            messages.append(value)
+        elif name in _COMMIT_FILE_FLAGS:
+            path = value
+    return messages, path
+
+
+def _first_text_line(text: str) -> str:
+    """Returns the subject line as git leaves it: without the empty lines before it and the spaces after it."""
+    return next((line.rstrip() for line in text.split("\n") if line.strip()), "")
+
+
+def _subject_of_messages(messages: list[str], cmd_line: str) -> str | None:
+    """Returns the subject that `-m` values set, or None if only the shell knows it."""
+    text = "\n\n".join(messages)
+    heredoc = _QUOTED_HEREDOC_RE.match(text)
+    subject = _first_text_line(text[heredoc.end() :] if heredoc else text)
+    # The lexer does not know `$(...)`: a `"` inside the here-document can end the value too early.
+    if heredoc and subject not in (line.rstrip() for line in cmd_line.split("\n")):
+        return None
+    if heredoc and heredoc.group(1) == "<<-":
+        subject = subject.lstrip("\t")
+    # The shell expands `$` and backticks (`_split_command_prefix` strips the outer ones). A leading quote means that the
+    # command could not be split.
+    expanded = "$" in subject or "`" in subject or f"`{subject}" in cmd_line
+    return None if expanded or subject[:1] in {"", '"', "'"} else subject
+
+
+def _subject_of_file(path: str, segments: list[list[str]], cwd: str) -> str | None:
+    """Returns the subject in a `-F` file, or None if the file is not there or the same command line may write it."""
+    for seg in segments:
+        sub = _git_subcommand(seg)
+        if sub and sub[0] == "commit":
+            break
+        if seg[0] not in {"cd", _CHDIR_MARK} and not (sub and sub[0] == "add"):
+            return None
+    msg_file = _resolve_commit_msg_file(path, Path(cwd))
+    with contextlib.suppress(OSError):
+        if msg_file is not None and msg_file.is_file():
+            return _first_text_line(msg_file.read_text(encoding="utf-8", errors="ignore")) or None
+    return None
+
+
+def _commit_msg_hook_requires_convention(repo_root: Path) -> bool:
+    """True if the `commit-msg` hook that git runs in `repo_root` holds `CONVENTIONAL_SUBJECT_PATTERN`."""
+    out = _git.run_git_stdout(repo_root, "rev-parse", "--git-path", "hooks/commit-msg")
+    hook = repo_root / (out or "").strip()
+    with contextlib.suppress(OSError):
+        if hook.is_file() and os.access(hook, os.X_OK):
+            return CONVENTIONAL_SUBJECT_PATTERN in hook.read_text(encoding="utf-8", errors="ignore")
+    return False
+
+
+def _commit_subject_denial(
+    cmd_line: str, commit_args: list[str], segments: list[list[str]], trusted_cwd: str
+) -> dict[str, Any] | None:
+    """Denies early a subject that the repository's own `commit-msg` hook would reject after the slow `pre-commit` hook.
+
+    A subject that cannot be read from the command is left to that hook.
+    """
+    messages, path = _commit_message_sources(commit_args)
+    if messages:
+        subject = _subject_of_messages(messages, cmd_line)
+    else:
+        subject = _subject_of_file(path, segments, trusted_cwd) if path else None
+    if subject is None or _GIT_WRITTEN_SUBJECT_RE.match(subject) or re.match(CONVENTIONAL_SUBJECT_PATTERN, subject):
+        return None
+    if not _commit_msg_hook_requires_convention(_resolve_repo_root(trusted_cwd)):
+        return None
+    return {
+        "decision": "deny",
+        "reason": (
+            "[ANTIGRAVITY COMMIT GUARD BLOCKED]\n"
+            "The commit subject does not follow Conventional Commits, so this repository's `commit-msg` hook would "
+            f"reject it after the other checks.\nReceived: {subject}\n\n"
+            "Action Required: use `<type>(<scope>): <text>` with one type, e.g. `fix(hooks): ...` or `docs: ...`."
+        ),
+    }
+
+
 def _check_commit_gates(
     cmd_line: str,
     conv_id: str,
@@ -387,6 +501,9 @@ def _check_commit_gates(
         return path_denial
     if not trusted_cwd:
         return None
+    subject_denial = _commit_subject_denial(cmd_line, commit_args or [], segments or [], trusted_cwd)
+    if subject_denial is not None:
+        return subject_denial
 
     ok_skills, skill_msg = verify_skills(
         trusted_cwd,

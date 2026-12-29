@@ -3,7 +3,7 @@
 ## 1. Deterministic Commit Receipts & `--no-verify` Prohibition
 
 - Every git commit executed by an Antigravity agent or subagent must include `Antigravity-Session-ID: <session-conversation-uuid>` plus any fresh `validated-by:` footers recorded by `PostToolUse`.
-- `PreToolUse` denies `git commit --no-verify` (`-n`), validates `-F` commit-message files strictly inside `repo_root`, and auto-injects commit receipts.
+- `PreToolUse` denies `git commit --no-verify` (`-n`), validates `-F` commit-message files strictly inside `repo_root`, and auto-injects commit receipts. In a repository whose executable `commit-msg` hook contains `CONVENTIONAL_SUBJECT_PATTERN` verbatim, it also denies an invalid subject (use one Conventional Commits type, e.g. `docs(workflows): ...`).
 
 ## 2. Skill Receipts & Issue Audit Gate (3-Rule Activation)
 
