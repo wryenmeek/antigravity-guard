@@ -655,7 +655,10 @@ def _read_pr_body(options: dict[str, str], run_dir: str) -> str:
     """Returns the PR body text from `--body` and `--body-file`; stdin and unreadable files give no text."""
     texts = [options.get("--body", ""), options.get("-b", "")]
     for flag in ("--body-file", "-F"):
-        path = Path(run_dir, os.path.expanduser(options.get(flag) or "-"))
+        raw = options.get(flag)
+        if not raw or raw == "-":
+            continue
+        path = Path(run_dir, os.path.expanduser(raw))
         with contextlib.suppress(OSError):
             texts.append(path.read_text(encoding="utf-8", errors="ignore") if path.is_file() else "")
     return "\n".join(texts)

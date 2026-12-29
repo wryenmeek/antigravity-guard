@@ -113,6 +113,19 @@ def test_reverted_commit_does_not_count(repo: Path, decide: Any, reverts: str) -
     assert decide("gh pr create --body 'Closes #12'", repo)["decision"] == "deny"
 
 
+def test_earlier_revert_before_closing_commit_does_not_hide_it(repo: Path, decide: Any) -> None:
+    _land(repo, "Revert earlier work\n\nReverts o/r#13")
+    _land(repo, "fix: handle x, closes #12 (#13)")
+    assert decide("gh pr create --body 'Closes #12'", repo)["decision"] == "deny"
+
+
+def test_dash_body_file_does_not_read_literal_dash_file(repo: Path, decide: Any) -> None:
+    _land(repo, "fix: handle x\n\nCloses #12")
+    (repo / "-").write_text("Closes #12\n", encoding="utf-8")
+    assert decide("gh pr create --body-file -", repo) == {"decision": "allow"}
+    assert decide("gh pr create --body 'Refs #12'", repo) == {"decision": "allow"}
+
+
 def test_repository_without_the_base_ref_is_allowed(tmp_path: Path, decide: Any) -> None:
     git(tmp_path, "init", "-q")
     assert decide("gh pr create --body 'Closes #12'", tmp_path) == {"decision": "allow"}

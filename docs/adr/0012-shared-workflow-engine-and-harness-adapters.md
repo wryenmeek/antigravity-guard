@@ -24,11 +24,12 @@ The four existing Bundled Workflow identifiers and Antigravity argument contract
 
 The shared engine (`workflow_engine`) owns the versioned request/result protocol, canonical arguments, `Phase` metadata (`mutates`, `validate`) on `WorkflowSpec`, run state, and `WorkflowRunStore` for all four Bundled Workflows. `workflow_adapter` is the single host-adapter seam: it declares per-(Harness, mode) capabilities, fails closed on missing ones, corroborates child evidence through the existing `Corroborator` registry (explicit `harness` tag; Antigravity UUIDv4 `subagent_conversation_id` is never populated from Claude IDs), delegates schema validation to `WorkflowSpec.phase(...)`, and refuses to reissue or complete mutation phases (`commit`, `push`, `pr`) without a `verified` outcome. Claude Code reaches it through `antigravity-guard workflow` and the `commands/` entry points (documented in `docs/workflow-runner.md`); all four Antigravity `run_workflow` scripts drive `WorkflowSession` directly.
 
-The Antigravity scripts use three `WorkflowSession` helpers on top of `issue_request` and `submit`:
+The Antigravity scripts use four `WorkflowSession` helpers on top of `issue_request` and `submit`:
 
-- `record_work` issues a request for finished agent work and submits its result as one state change. A run has one open request at a time, so a script that fans out agents records their results one by one afterwards, and a rejected result leaves the run unchanged. A rejected result never passes: it becomes an error row, or a review that does not pass.
+- `record_work` issues a request for finished agent work and submits its result as one state change. A run has one open request at a time, so a script that fans out agents records their results one by one afterwards. A rejected result raises `WorkflowProtocolError` and leaves the run unchanged; when the host gives no agent id, `record_work` returns `False` and records no work because there is no evidence to corroborate.
+- `record_fan_out` records every `ok` item of a finished fan-out via `record_work` and converts any engine rejection into an error row (`{"ok": False, "error": ...}`) so it cannot pass; items without an agent id are still reported without recording work.
+- `record_reviews` validates and records each skill review via `record_work`, turning any rejection into a review with a high-severity finding whose verdict cannot pass (`changes_requested` if already so, otherwise `error`).
 - `run_mutation` saves the `commit`, `push` or `pr` request before the step runs. If the step fails, the request stays open with `verify_prior_outcome`.
-- When the host gives no agent id, the script still reports the result but records no work, because there is no evidence to corroborate.
 
 `workflow_engine` owns every agent result schema. An AST ratchet (`workflow-schemas`, [ADR-0009](0009-stdlib-ast-architecture-ratchets.md)) stops a workflow script from defining its own. A run that completes removes its state file; a run that stops early keeps it for `antigravity-guard workflow next <run_id>`. The scripts themselves always start a new run.
 
