@@ -140,6 +140,7 @@ By default `verify-skill-receipts` reads `.github/required-skills.json` from the
 ```bash
 antigravity-guard post --pr <PR_NUMBER> [--repo owner/repo] [--timeout 60]
 antigravity-guard verify --pr <PR_NUMBER> [--post-status] [--pending-when-missing-report] [--ignore-unresolved-comments] [--verify-issue-audits] [--verify-skill-receipts [--trusted-base-ref REF]] [--repo owner/repo] [--timeout 60]
+antigravity-guard cache-audit [--days 14] [--session UUID] [--json]
 antigravity-guard verify-skills [--cwd PATH] [--staged-only] [--session-id UUID] [--trusted-base-ref REF]
 antigravity-guard discover-skills [--cwd PATH] [--link-missing] [--json]
 antigravity-guard audit-skills [--cwd PATH] [--limit 30] [--check-promotion] [--strict] [--json]
@@ -209,6 +210,32 @@ What `lint-issue` enforces beyond raw file-glob matching:
 - **HITL-vs-`ready-for-agent` guard:** Warns (or fails with `--strict`) when a `ready-for-agent` issue contains human-only prerequisites (manual curation, private Google Drive uploads, live paid approvals) unless relabeled `ready-for-human` or explicitly annotated with `<!-- lint-issue: allow-hitl -->`.
 - **`### Skill Review Criteria` parity:** Ensures every skill listed under `### Skill Review Criteria` also appears as an actionable check in `## Acceptance Criteria`, alongside `infigraph` blast-radius and documentation criteria.
 - **Strict structural completeness (`--strict`):** Fails closed when `## Acceptance Criteria` is missing or has no `- [ ]` checklist items, or when no required skills match concrete repo paths and no `### Skill Review Criteria` section is present (preventing unsliced PRDs/specs from passing vacuously).
+
+---
+
+## Local Prompt-Cache Diagnostics (`cache-audit`)
+
+`cache-audit` shows which prompt-cache busts in your local Antigravity sessions came from a model switch or a `SYSTEM_MESSAGE` wakeup. It is read-only and local: it reads the conversation databases and `transcript.jsonl` files, never calls GitHub, and changes nothing in the Telemetry Receipt that `post` and `verify` use.
+
+```bash
+antigravity-guard cache-audit                    # sessions written in the last 14 days
+antigravity-guard cache-audit --session <UUID>   # one session, whatever its age
+antigravity-guard cache-audit --days 30 --json
+```
+
+| Counter (`totals` and each entry in `sessions`) | Counts |
+| :--- | :--- |
+| `model_switch_uncached_tokens` | Uncached prompt tokens of every turn whose model differs from the turn before it |
+| `model_switch_full_misses` / `model_switch_partial_misses` | Those turns with no cached tokens / with some cached tokens |
+| `system_message_prefix_busts` | Woken turns with at most 35,000 cached tokens after a turn with a prompt of at least 50,000 tokens |
+| `system_message_short_gap_misses` | Other woken turns that start less than 60 seconds after the prior turn and have fewer cached tokens than half of the prior prompt |
+| `system_messages` / `system_messages_unmatched` | `SYSTEM_MESSAGE` transcript entries / entries that could not be matched to a turn |
+| `turns` / `turns_without_timestamp` | Turns with recorded prompt usage / turns with no start time |
+
+- A message is matched to the first turn that starts at or after it. Several messages before one turn are one wakeup, and a woken turn is in at most one of the two wakeup classes. A turn can still count as both a model switch and a wakeup, so do not add the two groups together.
+- "Prompt" is uncached plus cached input tokens. A turn with no model name is never counted as a switch.
+- The runtime does not document where a turn stores its start time. `cache-audit` takes the earliest start time of the conversation steps that the turn names. When a turn or a message has no usable time, the message is reported in `system_messages_unmatched` and is not guessed. Model-switch counters need no timestamps.
+- The command exits `0` also when no session matches or transcripts are missing.
 
 ---
 

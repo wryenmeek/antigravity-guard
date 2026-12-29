@@ -60,6 +60,10 @@ _Avoid_: foreign commit, third-party receipt, manual override
 Effective token expenditure after applying the prompt-cache discount to cached input tokens, used as the canonical spend metric on pull requests.
 _Avoid_: raw tokens, total tokens
 
+**Cache Bust**:
+A turn that pays for prompt tokens the turn before it had already put in the prompt cache, attributed by `cache-audit` to a model switch or a `SYSTEM_MESSAGE` wakeup.
+_Avoid_: cache drop, cache failure
+
 **Estimated Spend**:
 A priced, labeled approximation of a session's cost derived from a Harness transcript, stating where and when its prices came from. It is never combined with Billed Tokens.
 _Avoid_: billed cost, exact spend, token cost
