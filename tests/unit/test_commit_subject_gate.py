@@ -155,8 +155,16 @@ def test_message_file_that_the_same_command_writes_is_left_to_the_git_hook(decid
 
 
 def test_unreadable_message_file_is_left_to_the_git_hook(decide: Commit, repo: Path) -> None:
-    (repo / "msg.txt").write_text("bad subject\n", encoding="utf-8")
-    with patch.object(Path, "read_text", side_effect=PermissionError("no")):
+    msg_file = repo / "msg.txt"
+    msg_file.write_text("bad subject\n", encoding="utf-8")
+    real_read_text = Path.read_text
+
+    def _read_text(self: Path, encoding: str | None = None, errors: str | None = None) -> str:
+        if self.resolve() == msg_file.resolve():
+            raise PermissionError("no")
+        return real_read_text(self, encoding=encoding, errors=errors)
+
+    with patch.object(Path, "read_text", _read_text):
         assert decide("git commit -F msg.txt")["decision"] == "allow"
 
 
