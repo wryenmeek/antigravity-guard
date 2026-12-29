@@ -115,6 +115,37 @@ def test_gh_repo_env_pointing_elsewhere_is_allowed(repo: Path, decide: Any, monk
     assert decide("gh pr create --body 'Closes #12'", repo) == {"decision": "allow"}
 
 
+@pytest.mark.parametrize(
+    "command",
+    [
+        "GH_REPO=o/other gh pr create --body 'Closes #12'",
+        "env GH_REPO=o/other gh pr create --body 'Closes #12'",
+        "export GH_REPO=o/other && gh pr create --body 'Closes #12'",
+    ],
+)
+def test_inline_gh_repo_pointing_elsewhere_is_allowed(repo: Path, decide: Any, command: str) -> None:
+    _land(repo, "fix: handle x\n\nCloses #12")
+    assert decide(command, repo) == {"decision": "allow"}
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "GH_REPO=o/r gh pr create --body 'Closes #12'",
+        "GH_REPO='' gh pr create --body 'Closes #12'",
+        "env -u GH_REPO gh pr create --body 'Closes #12'",
+        "gh pr create --body 'See GH_REPO=o/other\n\nCloses #12'",
+    ],
+)
+def test_inline_gh_repo_targeting_origin_still_denies(
+    repo: Path, decide: Any, monkeypatch: pytest.MonkeyPatch, command: str
+) -> None:
+    _land(repo, "fix: handle x\n\nCloses #12")
+    if "GH_REPO=o/r" in command or "GH_REPO=''" in command or "-u GH_REPO" in command:
+        monkeypatch.setenv("GH_REPO", "o/other")
+    assert decide(command, repo)["decision"] == "deny"
+
+
 @pytest.mark.parametrize("reverts", ["This reverts commit {sha}.", "Reverts o/r#13"])
 def test_reverted_commit_does_not_count(repo: Path, decide: Any, reverts: str) -> None:
     sha = _land(repo, "fix: handle x, closes #12 (#13)")

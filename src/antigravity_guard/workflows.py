@@ -1004,7 +1004,9 @@ def _read_install_command(worktree_path: Path) -> str | None:
         config = json.loads(env_file.read_text(encoding="utf-8"))
     except (OSError, ValueError) as exc:
         raise RuntimeError(f"Could not read {env_file}: {exc}") from exc
-    install = config.get("install") if isinstance(config, dict) else config
+    if not isinstance(config, dict):
+        return None
+    install = config.get("install")
     if install is not None and not isinstance(install, str):
         raise RuntimeError(f"`install` in {env_file} must be a string")
     return (install or "").strip() or None

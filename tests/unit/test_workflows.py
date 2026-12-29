@@ -643,7 +643,10 @@ def test_detect_format_check_skips_a_repository_without_the_tool_or_with_unforma
     assert wf.detect_format_check(repo) is None
 
 
-@pytest.mark.parametrize("content", [None, "{}", '{"install": ""}', '{"install": null, "start": "x"}'])
+@pytest.mark.parametrize(
+    "content",
+    [None, "{}", '{"install": ""}', '{"install": null, "start": "x"}', "[]", '"echo should-not-run"', "123", "null"],
+)
 def test_bootstrap_issue_worktree_without_install_command_is_a_no_op(tmp_path: Path, content: str | None) -> None:
     if content is not None:
         (tmp_path / ".agents").mkdir()
@@ -657,7 +660,6 @@ def test_bootstrap_issue_worktree_without_install_command_is_a_no_op(tmp_path: P
     ("content", "message"),
     [
         ("{not json", "Could not read"),
-        ("[]", "must be a string"),
         ('{"install": ["uv", "sync"]}', "must be a string"),
         ('{"install": "sleep 5"}', "timed out after 1 seconds"),
     ],

@@ -105,17 +105,21 @@ def _lex_segments(cmd_line: str) -> list[list[str]]:
     return segments
 
 
-def _split_command_prefix(tokens: list[str]) -> tuple[list[str], list[str]]:
-    """Splits a segment into `(directories, command)`.
+def _parse_command_prefix(tokens: list[str]) -> tuple[list[str], list[str], str | None]:
+    """Splits a segment into `(directories, command, gh_repo)`.
 
     Leading reserved words (`{`, `then`), `VAR=value` assignments and wrapper commands (`sudo`, `env`, ...) are dropped.
     `directories` holds the values of wrapper options that change the directory, such as `env -C <dir>`.
+    `gh_repo` is the last inline `GH_REPO=...` value (or `""` if cleared with `env -u GH_REPO`), or None if unset.
     """
     dirs: list[str] = []
+    gh_repo: str | None = None
     idx = 0
     while idx < len(tokens):
         tok = tokens[idx].strip("`")
         if tok in _RESERVED_PREFIXES or _ENV_ASSIGN_RE.match(tok):
+            if tok.startswith("GH_REPO="):
+                gh_repo = tok.split("=", 1)[1]
             idx += 1
             continue
         wrapper = Path(tok).name
@@ -131,7 +135,14 @@ def _split_command_prefix(tokens: list[str]) -> tuple[list[str], list[str]]:
                 idx += 1
             if name in _WRAPPER_CHDIR_FLAGS.get(wrapper, ()):
                 dirs.append(value)
-    return dirs, [t.strip("`") for t in tokens[idx:]]
+            elif wrapper == "env" and name == "-u" and value == "GH_REPO":
+                gh_repo = ""
+    return dirs, [t.strip("`") for t in tokens[idx:]], gh_repo
+
+
+def _split_command_prefix(tokens: list[str]) -> tuple[list[str], list[str]]:
+    """Drops leading reserved words, `VAR=value` assignments and wrapper commands, returning `(directories, command)`."""
+    return _parse_command_prefix(tokens)[:2]
 
 
 def _strip_command_prefix(tokens: list[str]) -> list[str]:
@@ -691,7 +702,36 @@ def _read_pr_body(options: dict[str, str], run_dir: str) -> str:
     return "\n".join(texts)
 
 
-def _duplicate_pr_denial(create_args: list[str], run_dir: str) -> dict[str, Any] | None:
+def _exported_gh_repo(seg: list[str], current: str | None) -> str | None:
+    if seg[:1] == ["export"]:
+        return next((tok.split("=", 1)[1] for tok in reversed(seg[1:]) if tok.startswith("GH_REPO=")), current)
+    if seg[:1] == ["unset"] and "GH_REPO" in seg[1:]:
+        return ""
+    return current
+
+
+def _pr_create_env_repos(cmd_line: str, _depth: int = 0, inherited: str | None = None) -> list[str | None]:
+    """Returns the inline or exported `GH_REPO` override (or None) for each `gh pr create`/`new` segment in order."""
+    out: list[str | None] = []
+    exported = inherited
+    for raw in _lex_segments(cmd_line):
+        _, seg, local_repo = _parse_command_prefix(raw)
+        seg_repo = exported if local_repo is None else local_repo
+        if seg[:1] in (["export"], ["unset"]):
+            exported = _exported_gh_repo(seg, exported)
+            continue
+        script = _nested_script(seg)
+        if script is not None:
+            if _depth < _MAX_UNWRAP_DEPTH:
+                out.extend(_pr_create_env_repos(script, _depth + 1, seg_repo))
+            continue
+        gh = _gh_subcommand(seg)
+        if gh is not None and gh[0] == "pr" and gh[1] in {"create", "new"}:
+            out.append(seg_repo)
+    return out
+
+
+def _duplicate_pr_denial(create_args: list[str], run_dir: str, env_repo: str | None = None) -> dict[str, Any] | None:
     """Denies a PR that closes an issue which a commit on the PR's base branch already closes.
 
     Reads only the local `origin/<base>` ref (ADR-0005: no network calls). It saves work and protects nothing, so
@@ -701,7 +741,8 @@ def _duplicate_pr_denial(create_args: list[str], run_dir: str) -> dict[str, Any]
     issues = extract_closed_issue_numbers(_read_pr_body(options, run_dir))
     if not issues:
         return None
-    repo = options.get("repo") or os.getenv("GH_REPO")
+    env_gh_repo = os.getenv("GH_REPO") if env_repo is None else env_repo
+    repo = options.get("repo") or env_gh_repo
     if repo and repo.lower() != (detect_origin_slug(Path(run_dir)) or "").lower():
         return None
     base = options.get("base") or detect_default_branch(Path(run_dir), timeout_sec=5)
@@ -720,15 +761,17 @@ def _duplicate_pr_denial(create_args: list[str], run_dir: str) -> dict[str, Any]
     }
 
 
-def _handle_pr_create_hook(segments: list[list[str]], raw_cwd: str | None) -> dict[str, Any] | None:
+def _handle_pr_create_hook(segments: list[list[str]], raw_cwd: str | None, cmd_line: str = "") -> dict[str, Any] | None:
     """Applies the duplicate-PR check to every `gh pr create` segment."""
+    env_repos = iter(_pr_create_env_repos(cmd_line)) if cmd_line else iter(())
     for seg in segments:
         gh = _gh_subcommand(seg)
         if gh is None or gh[0] != "pr" or gh[1] not in {"create", "new"}:
             continue
+        env_repo = next(env_repos, None)
         dirs = _merge_dirs(segments, seg, raw_cwd or "")
         run_dir = resolve_trusted_cwd(dirs[-1]) if dirs else None
-        denial = _duplicate_pr_denial(gh[2], run_dir) if run_dir else None
+        denial = _duplicate_pr_denial(gh[2], run_dir, env_repo=env_repo) if run_dir else None
         if denial is not None:
             return denial
     return None
@@ -736,7 +779,7 @@ def _handle_pr_create_hook(segments: list[list[str]], raw_cwd: str | None) -> di
 
 def _push_or_pr_create_denial(cmd_line: str, raw_cwd: str | None, segments: list[list[str]]) -> dict[str, Any] | None:
     denial = _handle_push_hook(cmd_line, raw_cwd) if _has_push_segment(segments) else None
-    return denial or _handle_pr_create_hook(segments, raw_cwd)
+    return denial or _handle_pr_create_hook(segments, raw_cwd, cmd_line)
 
 
 def _iter_gh_tokens(raw_tokens: list[str], value_flags: frozenset[str]) -> Iterator[tuple[str, str, bool]]:
