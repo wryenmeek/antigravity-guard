@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import hashlib
+import inspect
 import json
 import subprocess
 import sys
 from pathlib import Path
+from typing import get_args, get_overloads, get_type_hints
 
 import pytest
 
@@ -625,17 +627,55 @@ def test_top_level_subagent_id_is_strict_uuid_not_claude_hex(tmp_path):
     assert issue_audit._validate_subagent_field("l.json", both, False, None)
 
 
-def test_claude_parent_reports_agent_streams_and_handles_oserror(tmp_path: Path) -> None:
+def test_verify_issue_audits_signature_states_what_each_mode_takes() -> None:
+    """#190: the type checker rejects a free-string mode, a commit gate without text, and staged paths in strict mode."""
     from antigravity_guard import issue_audit
 
-    agent_id = "a1b2c3d4e5f6a7b8c"
-    assert issue_audit._claude_parent_reports_agent(tmp_path, agent_id) is False  # directory -> OSError
-    assert issue_audit._claude_parent_reports_agent(tmp_path / "missing.jsonl", agent_id) is False
+    by_mode = {}
+    for overload in get_overloads(issue_audit.verify_issue_audits):
+        (mode,) = get_args(get_type_hints(overload)["mode"])
+        by_mode[mode] = inspect.signature(overload).parameters
+    assert set(by_mode) == set(get_args(issue_audit.AuditMode)) == {"commit", "strict"}
+    assert by_mode["commit"]["closing_text"].default is inspect.Parameter.empty
+    assert "extra_staged_paths" in by_mode["commit"]
+    assert by_mode["strict"]["mode"].default is inspect.Parameter.empty
+    assert "extra_staged_paths" not in by_mode["strict"]
+    assert get_type_hints(issue_audit.verify_issue_audits)["mode"] == issue_audit.AuditMode
 
-    parent = tmp_path / "parent.jsonl"
-    line = json.dumps({"toolUseResult": {"agentId": agent_id}, "note": "a b"}, ensure_ascii=False)
-    parent.write_text(line + "\n", encoding="utf-8")
-    assert issue_audit._claude_parent_reports_agent(parent, agent_id) is True
+
+@pytest.fixture
+def repo_with_open_ledger(tmp_path: Path) -> Path:
+    """A repo with a staged source file and one Seeded Open ledger, for issue 7."""
+    subprocess.run(["git", "init", "-q", str(tmp_path)], check=True, env=_clean_git_env(), timeout=15)
+    (tmp_path / "app.py").write_text("x = 1\n", encoding="utf-8")
+    subprocess.run(["git", "-C", str(tmp_path), "add", "app.py"], check=True, env=_clean_git_env(), timeout=15)
+    reviews = tmp_path / ".infigraph" / "reviews"
+    reviews.mkdir(parents=True)
+    (reviews / "issue_7_audit.json").write_text(json.dumps({"audit_phase": "SEEDED_OPEN"}), encoding="utf-8")
+    return tmp_path
+
+
+def test_commit_mode_checks_only_the_closed_issue_or_allows_seeded_open(repo_with_open_ledger: Path) -> None:
+    from antigravity_guard.issue_audit import verify_issue_audits
+
+    ok, msg = verify_issue_audits(repo_with_open_ledger, mode="commit", closing_text="fix: x\n\nCloses #42")
+    assert not ok
+    assert "issue_42_audit.json" in msg
+    assert "issue_7_audit.json" not in msg
+    assert verify_issue_audits(repo_with_open_ledger, mode="commit", closing_text="fix: x") == (
+        True,
+        "Verified 1 issue audit ledger(s) cleanly.",
+    )
+
+
+def test_gate_3_red_marker_counts_only_in_commit_mode(repo_with_open_ledger: Path) -> None:
+    from antigravity_guard.issue_audit import verify_issue_audits
+
+    text = "test: x\n\nGate-3-Red: true"
+    ok, msg = verify_issue_audits(repo_with_open_ledger, mode="commit", closing_text=text)
+    assert ok and "Gate-3-Red" in msg
+    ok, msg = verify_issue_audits(repo_with_open_ledger, mode="strict", closing_text=text)
+    assert not ok and "SEEDED_OPEN" in msg
 
 
 @pytest.mark.parametrize("label", ["Antigravity", "Claude", "External"])

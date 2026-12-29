@@ -185,6 +185,55 @@ def test_modified_files_have_no_raw_gh_subprocess_calls() -> None:
     assert violations == [], "\n".join(violations)
 
 
+# --- transcript-parsing --------------------------------------------------------------------------------------------
+
+
+def test_transcript_parsing_clean_on_repo() -> None:
+    assert ar.find_transcript_parsing_violations(ar.SRC_ROOT, ar.PLUGIN_WORKFLOWS) == []
+
+
+def test_transcript_parsing_flags_synthetic(tmp_path: Path) -> None:
+    src, plugin = tmp_path / "src", tmp_path / "plugin"
+    _write(
+        src,
+        "bad.py",
+        "import re\n"
+        "A = re.compile(r'^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$')\n"  # 2
+        "B = re.compile(rf'{A}{{8}}(?:-{A}{{4}}){{3}}-{A}{{12}}')\n"  # 3: placeholder class
+        "C = r'[0-9a-fA-F-]{36}'\n"  # 4: loose shape
+        "def _extract_child_subagent_ids(e):\n"  # 5
+        "    return e.get('name') == 'invoke_subagent'\n"  # 6
+        "def g(line, e):\n"
+        "    if 'invoke_subagent' in line:\n"  # 8
+        "        return e['tool'] in {'invoke_subagent', 'run_workflow'}\n"  # 9
+        "    return 'Created the following subagent:' in line or e.get('toolUseResult')\n",  # 10
+    )
+    _write(plugin, "wf/workflow.py", "def f(c):\n    return '[agent:' in c\n")  # 2
+    violations = ar.find_transcript_parsing_violations(src, plugin)
+    assert sorted((v.split(":")[0], int(v.split(":")[1])) for v in violations) == [
+        *(("bad.py", line) for line in (2, 3, 4, 5, 6, 8, 9, 10)),
+        ("wf/workflow.py", 2),
+    ]
+    assert all("antigravity_guard._transcripts" in v for v in violations)
+
+
+def test_transcript_parsing_allows_owner_and_unrelated_code(tmp_path: Path) -> None:
+    _write(tmp_path, "_transcripts.py", "P = r'[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{12}'\nQ = '[agent:'\n")
+    _write(
+        tmp_path,
+        "ok.py",
+        "import uuid\n"
+        "RUN = uuid.uuid4().hex\n"
+        "HEX17 = r'^[0-9a-f]{17}$'\n"
+        "SAFE = r'^[a-f0-9-]{8,64}$'\n"
+        "TRAILER = r'Session-ID: ([a-f0-9-]{36})'\n"
+        "TOOLS = frozenset({'invoke_subagent', 'run_workflow'})\n"
+        "def f(tool_name, row):\n"
+        "    return tool_name in {'invoke_subagent', 'Agent'} or row.get('tool') in TOOLS\n",
+    )
+    assert ar.find_transcript_parsing_violations(tmp_path) == []
+
+
 # --- commit-message-join -------------------------------------------------------------------------------------------
 
 

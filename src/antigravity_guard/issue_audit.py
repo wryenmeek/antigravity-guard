@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import ast
-import contextlib
 import hashlib
 import json
 import os
@@ -13,17 +12,18 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any, Literal, overload
 
-from antigravity_guard import _git
+from antigravity_guard import _git, _transcripts
 from antigravity_guard.skill_receipts import (
     SESSION_ID_SAFE_RE,
     SESSION_TRAILER_ALTERNATION,
-    _extract_child_subagent_ids,
     _git_files,
     _resolve_repo_root,
     payload_is_claude,
 )
 
-_UUID4_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$")
+# `commit` gates one commit; `strict` gates a pull request, a merge, or the end of a session.
+AuditMode = Literal["commit", "strict"]
+
 _CLAUDE_AGENT_ID_RE = re.compile(r"^[0-9a-f]{17}$")
 _CLOSE_ISSUE_RE = re.compile(r"(?i)\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?)\s+#(\d+)\b")
 _BOOTSTRAP_PREFIXES = ("tests/", ".infigraph/", "docs/", "references/")
@@ -55,43 +55,9 @@ def is_bootstrap_only_paths(paths: list[str]) -> bool:
     return True
 
 
-def _parent_has_subagent_invocation(parent_log: Path, subagent_uuid: str) -> bool:
-    """Confirms `subagent_uuid` appears inside an `invoke_subagent` or `run_workflow` step in `parent_log`."""
-    return subagent_uuid.strip().lower() in _extract_child_subagent_ids(parent_log)
-
-
 def _is_valid_subagent_id(subagent_id: Any) -> bool:
     """`subagent_conversation_id` is strictly an Antigravity conversation UUIDv4."""
-    return isinstance(subagent_id, str) and bool(_UUID4_RE.match(subagent_id.strip().lower()))
-
-
-def _entry_is_error(entry: dict[str, Any]) -> bool:
-    """True when a Claude transcript line is an errored tool result (`is_error` on any content block)."""
-    message = entry.get("message")
-    content = message.get("content") if isinstance(message, dict) else None
-    blocks = content if isinstance(content, list) else []
-    return any(isinstance(b, dict) and b.get("is_error") is True for b in blocks) or entry.get("is_error") is True
-
-
-def _claude_parent_reports_agent(parent_log: Path, agent_id: str) -> bool:
-    """Confirms a non-error tool-result line in the parent Claude transcript carries `toolUseResult.agentId`."""
-    try:
-        with parent_log.open(encoding="utf-8", errors="ignore") as fh:
-            for raw_line in fh:
-                if agent_id not in raw_line.lower():
-                    continue
-                with contextlib.suppress(json.JSONDecodeError):
-                    entry = json.loads(raw_line)
-                    result = entry.get("toolUseResult") if isinstance(entry, dict) else None
-                    if (
-                        isinstance(result, dict)
-                        and str(result.get("agentId", "")).lower() == agent_id
-                        and not _entry_is_error(entry)
-                    ):
-                        return True
-    except OSError:
-        return False
-    return False
+    return isinstance(subagent_id, str) and _transcripts.is_uuid4(subagent_id.strip())
 
 
 def _verify_claude_subagent(agent_id: str, parent_transcript: Path | None) -> list[str]:
@@ -102,7 +68,7 @@ def _verify_claude_subagent(agent_id: str, parent_transcript: Path | None) -> li
     sub_log = (sub_dir / f"agent-{agent_id}.jsonl").resolve()
     if not sub_log.is_relative_to(sub_dir) or not sub_log.is_file():
         return [f"Missing Claude subagent transcript log for {agent_id} at {sub_log}"]
-    if not _claude_parent_reports_agent(parent_transcript, agent_id):
+    if not _transcripts.claude_parent_reported_agent(parent_transcript, agent_id):
         return [f"Subagent {agent_id} was not reported by active parent transcript {parent_transcript}"]
     return []
 
@@ -143,7 +109,7 @@ def _verify_subagent_transcript(subagent_id: Any, parent_transcript: Path | None
     sub_log = (brain_root / clean_id / ".system_generated" / "logs" / "transcript.jsonl").resolve()
     if not sub_log.is_relative_to(brain_root) or not sub_log.is_file():
         return [f"Missing Antigravity subagent transcript log for {clean_id} at {sub_log}"]
-    if parent_transcript is not None and not _parent_has_subagent_invocation(parent_transcript, clean_id):
+    if parent_transcript is not None and not _transcripts.parent_invoked_subagent(parent_transcript, clean_id):
         return [f"Subagent {clean_id} was not invoked by active parent transcript {parent_transcript}"]
     return []
 
@@ -350,7 +316,7 @@ def _read_ledger_phase(ledger: Path) -> str:
 
 
 def _select_target_ledgers(
-    repo_root: Path, issue_num: int | None, closed_ids: list[int], *, mode: str = "commit"
+    repo_root: Path, issue_num: int | None, closed_ids: list[int], *, mode: AuditMode
 ) -> list[Path]:
     """Picks ledgers to verify. Closing keywords add targets; in strict mode they never narrow the full scan."""
     reviews_dir = repo_root / ".infigraph" / "reviews"
@@ -394,7 +360,6 @@ def verify_issue_audits(
     closing_text: str = "",
     transcript_path: str | Path | None = None,
     verify_transcripts: bool = True,
-    extra_staged_paths: list[str] | None = None,
 ) -> tuple[bool, str]: ...
 
 
@@ -402,17 +367,31 @@ def verify_issue_audits(
     cwd: str | Path | None = None,
     *,
     issue_num: int | None = None,
-    mode: str = "commit",
+    mode: AuditMode = "commit",
     closing_text: str = "",
     transcript_path: str | Path | None = None,
     verify_transcripts: bool = True,
     extra_staged_paths: list[str] | None = None,
 ) -> tuple[bool, str]:
-    """Enforces `.infigraph/reviews/issue_<N>_audit.json` completeness per 3-rule activation.
+    """Checks that the Issue Audit Ledgers (`.infigraph/reviews/issue_<N>_audit.json`) in scope are complete.
 
-    `closing_text` is any text that may carry GitHub closing keywords (a commit message, a PR body, or both).
-    Its `Closes|Fixes|Resolves #<N>` references add target ledgers, and in `commit` mode it also carries the
-    `Gate-3-Red: true` bootstrap marker. In `strict` mode it never narrows the full active-ledger scan.
+    `closing_text` is any text that may carry a Closing Keyword: a commit message, a PR body, or both. An active
+    ledger is one that is not Verified Complete, or that changed in the working tree or on this branch.
+
+    Both modes: `issue_num` selects that one ledger, and Closing Keywords then select nothing.
+
+    `commit` mode gates one commit, so `closing_text` is required:
+
+    - Closing Keywords select only their own ledgers. With no Closing Keyword and no `issue_num`, all active ledgers
+      are checked and Seeded Open is allowed.
+    - Without a Closing Keyword, a Bootstrap Commit (judged by the staged files plus `extra_staged_paths`) or a
+      `Gate-3-Red: true` marker in `closing_text` passes. Only this mode reads that marker and those paths.
+    - A repository with no ledgers passes when neither `issue_num` nor a Closing Keyword names one.
+
+    `strict` mode gates a pull request, a merge, or the end of a session:
+
+    - All active ledgers are checked. Closing Keywords add their ledgers and never narrow that scan.
+    - Seeded Open is never allowed, and a repository with no ledgers fails.
     """
     repo_root = _resolve_repo_root(cwd)
     closed_ids = extract_closed_issue_numbers(closing_text)

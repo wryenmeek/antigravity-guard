@@ -7,7 +7,7 @@ import os
 import sys
 from collections.abc import Callable
 from pathlib import Path
-from typing import Any
+from typing import Any, get_args
 
 from antigravity_guard import __version__
 from antigravity_guard.git_worktree import prune_merged_branches_and_worktrees, resolve_trusted_cwd
@@ -27,7 +27,7 @@ from antigravity_guard.hooks import (
     handle_stop_hook_cli,
     is_direct_push_to_main,
 )
-from antigravity_guard.issue_audit import handle_stop_hook, verify_issue_audits
+from antigravity_guard.issue_audit import AuditMode, handle_stop_hook, verify_issue_audits
 from antigravity_guard.issue_lint import lint_issue, lint_issues_batch, parse_issue_spec
 from antigravity_guard.plugin_sync import (
     find_agy,
@@ -149,7 +149,7 @@ def _add_gate_commands(subparsers: argparse._SubParsersAction[argparse.ArgumentP
     p_issue = subparsers.add_parser("verify-issue", help="Verify adversarial issue audit ledgers")
     p_issue.add_argument("--cwd", type=Path, default=None, help="Target repository directory")
     p_issue.add_argument("--issue", type=int, default=None, help="Specific issue number to verify")
-    p_issue.add_argument("--mode", choices=("commit", "strict"), default="commit", help="Enforcement mode")
+    p_issue.add_argument("--mode", choices=get_args(AuditMode), default="commit", help="Enforcement mode")
     p_issue.add_argument(
         "--commit-msg",
         type=str,
