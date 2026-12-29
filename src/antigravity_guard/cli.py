@@ -311,7 +311,7 @@ def _not_started_check_notes(args: argparse.Namespace) -> list[str]:
         return []
     return [
         f"Note: CI check {check.summary} ({check.url})"
-        for check in fetch_not_started_checks(f"{owner}/{name}", args.pr)
+        for check in fetch_not_started_checks(f"{owner}/{name}", args.pr, timeout_sec=args.timeout)
     ]
 
 

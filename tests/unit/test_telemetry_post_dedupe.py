@@ -101,3 +101,10 @@ def test_unreadable_comments_do_not_stop_the_post(pr: FakePr) -> None:
     with patch.object(cli, "get_pr_comments", side_effect=RuntimeError("timeout")):
         assert cli.generate_and_post_telemetry(5, "o/r") is True
     assert len(pr.comments) == 2
+
+
+def test_empty_commits_skips_pr_comments_lookup(pr: FakePr) -> None:
+    pr.commits = []
+    with patch.object(cli, "get_pr_comments") as comments_lookup:
+        assert cli.generate_and_post_telemetry(5, "o/r") is False
+    comments_lookup.assert_not_called()

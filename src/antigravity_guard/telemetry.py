@@ -657,11 +657,13 @@ def _head_commit_sha(commits: list[dict[str, Any]]) -> str:
 def _latest_report_covers_head(pr_num: int, repo: str | None, timeout: int, commits: list[dict[str, Any]]) -> bool:
     """True when the newest report was made for the current head commit and still covers every session."""
     head_sha = _head_commit_sha(commits)
+    if not head_sha:
+        return False
     try:
         receipt = _extract_receipt_from_comments(_cli_mod().get_pr_comments(pr_num, repo, timeout=timeout))
     except (RuntimeError, OSError, ValueError):
         return False
-    if not head_sha or receipt is None or receipt.get("head_sha") != head_sha:
+    if receipt is None or receipt.get("head_sha") != head_sha:
         return False
     committed_sessions, all_cids = _collect_pr_sessions(commits)
     external_cids = {e["session_id"] for e in _collect_external_sessions(commits)}

@@ -237,7 +237,8 @@ def fetch_pr_details(repo_slug: str, pr_number: int, *, timeout_sec: int = 20) -
 
 
 def _fetch_details_and_check_reasons(pr: dict[str, Any]) -> dict[str, Any]:
-    not_started = github.find_not_started_checks(pr["repo"], pr["failed_check_items"])
+    not_started = github.find_not_started_checks(pr["repo"], pr.get("failed_check_items", []))
+    pr.pop("failed_check_items", None)
     return {
         **fetch_pr_details(pr["repo"], int(pr["number"])),
         "not_started_checks": [check.summary for check in not_started],
@@ -279,6 +280,8 @@ def fetch_open_prs_parallel(
                 details = list(pool.map(_fetch_details_and_check_reasons, detail_targets))
             for pr, det in zip(detail_targets, details, strict=True):
                 pr.update(det)
+    for pr in all_prs:
+        pr.pop("failed_check_items", None)
 
     return all_prs, repo_errors
 

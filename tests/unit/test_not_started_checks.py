@@ -115,6 +115,33 @@ def test_pr_triage_shows_why_a_check_did_not_start(tmp_path: Path, capsys: pytes
     assert f"build did not start: {BUDGET}; a \\| b" in out
     assert "test did not start" not in out
     assert BUDGET in prompts[0]
+    assert "failed_check_items" not in prompts[0]
+
+
+def test_fetch_open_prs_parallel_strips_failed_check_items() -> None:
+    pr = {
+        "number": 5,
+        "title": "Add x",
+        "author": {"login": "a"},
+        "headRefName": "x",
+        "baseRefName": "main",
+        "isDraft": False,
+        "statusCheckRollup": [_check(1)],
+    }
+
+    def fake(cmd: list[str], **_kw: object) -> subprocess.CompletedProcess[str]:
+        if cmd[1:3] == ["pr", "list"]:
+            return subprocess.CompletedProcess(cmd, 0, json.dumps([pr]), "")
+        if cmd[1:3] == ["pr", "view"]:
+            return subprocess.CompletedProcess(cmd, 0, json.dumps({"files": [], "reviews": [], "comments": []}), "")
+        return _gh(cmd)
+
+    with patch("subprocess.run", side_effect=fake):
+        prs, errs = wf.fetch_open_prs_parallel(["o/r"])
+    assert not errs
+    assert len(prs) == 1
+    assert "failed_check_items" not in prs[0]
+    assert prs[0]["not_started_checks"] == [f"build did not start: {BUDGET}"]
 
 
 @pytest.mark.parametrize("passed", [True, False])
@@ -122,7 +149,7 @@ def test_verify_adds_the_reason_without_changing_the_result(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], passed: bool
 ) -> None:
     check = github.NotStartedCheck("build", 1, JOB_URL.format(1), (BUDGET,))
-    monkeypatch.setattr("sys.argv", ["antigravity-guard", "verify", "--pr", "5", "--repo", "o/r"])
+    monkeypatch.setattr("sys.argv", ["antigravity-guard", "verify", "--pr", "5", "--repo", "o/r", "--timeout", "42"])
     with (
         patch.object(cli, "verify_pr_telemetry", return_value=(passed, "telemetry result", None, "abc")),
         patch.object(cli, "fetch_not_started_checks", return_value=[check]) as lookup,
@@ -130,7 +157,7 @@ def test_verify_adds_the_reason_without_changing_the_result(
     ):
         cli.main()
     assert exit_info.value.code == (0 if passed else 1)
-    lookup.assert_called_once_with("o/r", 5)
+    lookup.assert_called_once_with("o/r", 5, timeout_sec=42)
     captured = capsys.readouterr()
     text = captured.out if passed else captured.err
     assert text == f"telemetry result\nNote: CI check build did not start: {BUDGET} ({JOB_URL.format(1)})\n"
