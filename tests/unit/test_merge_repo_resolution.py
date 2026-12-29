@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import contextlib
 import io
 import json
 import os
 import subprocess
+import sys
 import time
 from pathlib import Path
 from typing import Any
@@ -48,9 +50,21 @@ def checked(monkeypatch: pytest.MonkeyPatch) -> list[tuple[int, str | None]]:
     return seen
 
 
+def _eval_payload(payload: dict[str, Any]) -> dict[str, Any]:
+    out = io.StringIO()
+    old_stdin = sys.stdin
+    sys.stdin = io.StringIO(json.dumps(payload))
+    try:
+        with contextlib.redirect_stdout(out):
+            hooks.handle_pre_tool_hook()
+    finally:
+        sys.stdin = old_stdin
+    return json.loads(out.getvalue())
+
+
 def _decide(cmd: str, cwd: Path) -> dict[str, Any]:
     payload = {"toolCall": {"name": "run_command", "args": {"CommandLine": cmd}}, "cwd": str(cwd)}
-    return hooks._evaluate_pre_tool_payload(payload)
+    return _eval_payload(payload)
 
 
 @pytest.mark.parametrize(
@@ -166,7 +180,7 @@ def test_merge_from_unknown_repo_dir_or_no_cwd_is_denied(
     payload: dict[str, Any] = {"toolCall": {"name": "run_command", "args": {"CommandLine": "gh pr merge 2"}}}
     if cwd_name is not None:
         payload["cwd"] = str(repos / cwd_name)
-    decision = hooks._evaluate_pre_tool_payload(payload)
+    decision = _eval_payload(payload)
     assert decision["decision"] == "deny"
     assert "--repo" in decision["reason"]
     assert checked == []
@@ -349,3 +363,118 @@ def test_directory_option_of_a_wrapper_is_followed(
     assert _decide(f"{prefix} gh pr merge 2 -R o/two", repos / "one") == {"decision": "allow"}
     assert _decide(f"{prefix.replace('../two', 'src')} gh pr merge 2", repos / "one") == {"decision": "allow"}
     assert checked == [(2, "o/two"), (2, "o/one")]
+
+
+_INTO_WORKTREE = [
+    "cd ../wt && git merge main",
+    "cd .. && cd wt && git merge main",
+    "pushd ../wt; git merge main",
+    "(cd ../wt; git merge main)",
+    "env -C ../wt git merge main",
+    "sudo -D ../wt git merge main",
+    "git -C ../wt merge main",
+    "git -C .. -C wt merge main",
+    "git -C .. -c user.name=t -C wt --no-pager merge main",
+    "cd src && git -C ../../wt merge main",
+    "eval 'cd ../wt && git merge main'",
+    "bash -c 'cd ../wt && git merge main'",
+    "bash -c 'git -C ../wt merge main'",
+    "git merge main && git -C ../wt merge main",
+]
+
+
+@pytest.mark.parametrize("cmd", _INTO_WORKTREE)
+def test_git_merge_after_a_change_into_a_linked_worktree_is_denied(
+    cmd: str, repos: Path, linked_worktree: Path
+) -> None:
+    decision = _decide(cmd, repos / "one")
+    assert decision["decision"] == "deny"
+    assert "WORKTREE GUARD" in decision["reason"]
+    assert str(linked_worktree) in decision["reason"]
+
+
+@pytest.mark.parametrize("flag", ["--abort", "--continue", "--quit"])
+@pytest.mark.parametrize("cmd", _INTO_WORKTREE[:-1])
+def test_git_merge_can_be_ended_in_a_linked_worktree(cmd: str, flag: str, repos: Path, linked_worktree: Path) -> None:
+    assert _decide(cmd.replace("merge main", f"merge {flag}"), repos / "one") == {"decision": "allow"}
+
+
+@pytest.mark.parametrize(
+    "cmd",
+    [
+        "git merge main",
+        "cd src && git merge main",
+        "cd src && cd .. && git merge main",
+        "git -C src merge main",
+        "git -C src -C .. merge main",
+        "env -C src git merge main",
+        "git merge main && cd ../wt",
+        "git -C ../wt status && git merge main",
+        "git -C ../wt merge --abort && git merge main",
+        "git -C ../two merge main",
+    ],
+)
+def test_git_merge_in_a_primary_checkout_is_allowed(cmd: str, repos: Path, linked_worktree: Path) -> None:
+    assert _decide(cmd, repos / "one") == {"decision": "allow"}
+
+
+@pytest.mark.parametrize(
+    "cmd",
+    [
+        'cd "$DIR" && git merge main',
+        "cd - && git merge main",
+        "cd ../new-dir && git merge main",
+        'env -C "$DIR" git merge main',
+        'git -C "$DIR" merge main',
+        "git -C `pwd` merge main",
+        "git worktree add ../new-dir && git -C ../new-dir merge main",
+    ],
+)
+def test_git_merge_in_an_unknown_directory_is_denied(cmd: str, repos: Path) -> None:
+    decision = _decide(cmd, repos / "one")
+    assert decision["decision"] == "deny"
+    assert "`git merge` runs" in decision["reason"]
+    assert "literal path" in decision["reason"]
+    assert "--repo" not in decision["reason"]
+
+
+@pytest.mark.parametrize("bad_cwd", [None, "", "relative/path", "/nonexistent/antigravity-guard-missing-dir"])
+def test_git_merge_with_untrusted_or_omitted_cwd_is_denied(bad_cwd: str | None) -> None:
+    payload: dict[str, Any] = {"toolCall": {"name": "run_command", "args": {"CommandLine": "git merge main"}}}
+    if bad_cwd is not None:
+        payload["cwd"] = bad_cwd
+    decision = _eval_payload(payload)
+    assert decision["decision"] == "deny"
+    assert "`git merge` runs" in decision["reason"]
+
+
+@pytest.mark.parametrize(
+    "cmd",
+    [
+        "git --git-dir=../wt/.git merge main",
+        "git --git-dir ../wt/.git merge main",
+        "git --work-tree=../wt merge main",
+        "git --work-tree ../wt merge main",
+        "GIT_DIR=../wt/.git git merge main",
+        "GIT_WORK_TREE=../wt git merge main",
+    ],
+)
+def test_git_merge_with_git_dir_or_work_tree_override_is_denied(cmd: str, repos: Path) -> None:
+    decision = _decide(cmd, repos / "one")
+    assert decision["decision"] == "deny"
+    assert "`git merge` runs" in decision["reason"]
+
+
+def test_git_dash_c_merge_checks_issue_audits_in_target_repo(repos: Path) -> None:
+    reviews = repos / "two" / ".infigraph" / "reviews"
+    reviews.mkdir(parents=True)
+    (reviews / "issue_99_audit.json").write_text('{"phase": "OPEN"}', encoding="utf-8")
+    decision = _decide("git -C ../two merge main", repos / "one")
+    assert decision["decision"] == "deny"
+    assert "ISSUE MERGE GUARD BLOCKED" in decision["reason"]
+
+
+def test_git_config_env_flag_is_skipped_when_finding_merge(repos: Path, linked_worktree: Path) -> None:
+    decision = _decide("git -C ../wt --config-env foo.bar=ENV merge main", repos / "one")
+    assert decision["decision"] == "deny"
+    assert "WORKTREE GUARD" in decision["reason"]

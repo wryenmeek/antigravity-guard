@@ -33,7 +33,6 @@
   "unit/test_issue_audit.py::issue_audit._verify_subagent_transcript": 1,
   "unit/test_issue_audit.py::skill_receipts._is_claude_payload": 3,
   "unit/test_issue_lint.py::cli._run_lint_issue": 4,
-  "unit/test_merge_repo_resolution.py::hooks._evaluate_pre_tool_payload": 2,
   "unit/test_merge_repo_resolution.py::hooks._find_merge_segment": 1,
   "unit/test_merge_repo_resolution.py::hooks._split_shell_segments": 2,
   "unit/test_p2_remediations.py::hooks._collect_commit_trailers": 3,

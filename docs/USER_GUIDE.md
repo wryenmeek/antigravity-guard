@@ -54,7 +54,7 @@ When a PR or commit closes an issue (`Closes|Fixes|Resolves #N` and their `close
 Even in repositories with **no** extra configuration files, installing the Antigravity Guard plugin gives you immediate protection:
 - Blocks `git commit --no-verify` (`-n`).
 - Blocks direct `git push` to `main` or `master`.
-- Blocks `git merge` / `gh pr merge` from inside any linked git worktree (while still allowing `git merge --abort`).
+- Blocks `git merge` / `gh pr merge` from inside any linked git worktree (while still allowing `git merge --abort`, `--continue` and `--quit`).
 - Cleans up clean local branches that are merged into the default branch or whose upstream is gone, plus unlocked worktrees, in one command (`antigravity-guard prune`; also run automatically after a merge command). Branches whose upstream is gone are deleted with `git branch -D` without a merge check, which fits squash-merged pull requests, and untracked `VERIFIED_COMPLETE` issue audit ledgers are removed. It skips the main and invoking worktrees' checked-out branches, dirty/staged/untracked checkouts, locked worktrees, and worktrees with unreadable status.
 
 ---
@@ -90,7 +90,7 @@ Antigravity Guard is designed to work out of the box with minimal setup, but it 
 
 ### 3. Repository & Git Workflow Conventions
 - **Protected branches:** Direct pushes to `main` and `master` are blocked by `PreToolUse`.
-- **Worktrees:** `git merge` and `gh pr merge` are blocked from inside any linked git worktree (`.worktrees/`, `.claude/worktrees/`, …), except `git merge --abort`.
+- **Worktrees:** `git merge` and `gh pr merge` are blocked from inside any linked git worktree (`.worktrees/`, `.claude/worktrees/`, …), except `git merge --abort`, `--continue` and `--quit`.
 - **Commit trailers:** Commits are expected to carry `Antigravity-Session-ID: <uuid>` (or `Claude-Session-ID:` / `External-Session-ID:` for external tools), plus `validated-by:` footers when skills were reviewed.
 - **Issue closure & triage conventions:** `Closes|Fixes|Resolves #<N>` (and the `close[sd]`/`fix(e[sd])`/`resolve[sd]` forms, in a commit message or the PR body) triggers `.infigraph/reviews/issue_<N>_audit.json` validation. `lint-issue` and `AGENTS.md` are designed to pair with Matt Pocock's triage & engineering skills (configured per-repo via `/setup-matt-pocock-skills`): they assume the default triage label vocabulary (`ready-for-agent`, `ready-for-human`), GitHub Issues via `gh`, single-context domain docs (`GLOSSARY.md`, `docs/adr/`), and `## Blocked by` and `## Acceptance Criteria` headings (as produced by Pocock's `to-tickets`). `### Skill Review Criteria` is this repo's own convention, not a Pocock heading. Note that `lint-issue` currently checks the default `ready-for-agent` / `ready-for-human` label strings directly rather than reading custom label mappings from `docs/agents/triage-labels.md`, and `/setup-matt-pocock-skills` itself is optional if your repo already uses those default labels.
 
@@ -130,9 +130,10 @@ Antigravity Guard is designed to work out of the box with minimal setup, but it 
 | `git commit` | Allowed; a `Claude-Session-ID:` trailer is added through `updatedInput`, plus `validated-by:` footers when required skills have fresh receipts |
 | Commit staged files covered by a `gate` rule without a fresh Skill Receipt | Denied until the skill is read or invoked |
 | `gh pr merge` when the guard cannot tell which repository it acts on, for example after `cd` into a different repository or with `GH_REPO=` in the command | Denied; name the repository with `--repo <owner>/<repo>` in each merge (`GITHUB_REPOSITORY` is intentionally ignored, matching `gh`) |
-| `gh pr merge` after `cd` or `env -C` into a linked worktree, or into a directory that the guard cannot read from the command, for example `cd "$DIR"` | Denied, also with `--repo`; run the merge from the primary repository root |
+| `gh pr merge` after `cd` or `env -C` into a linked worktree, or into a directory that the guard cannot read from the command, for example `cd "$DIR"` | Denied, also with `--repo` and also when a later `cd` goes back to the primary checkout; run the merge as a separate command from the primary repository root |
+| `git merge` (except `--abort`, `--continue` and `--quit`) after `cd`, `env -C` or `git -C` into a linked worktree, with `GIT_DIR`/`GIT_WORK_TREE` or `--git-dir`/`--work-tree`, or into a directory that the guard cannot read from the command, for example `cd "$DIR"` | Denied, also when a later `cd` goes back to the primary checkout; run the merge as a separate command from the primary repository root |
 | Commands inside `eval` and `bash -c` | Checked like direct commands; denied when they are nested more than 4 levels deep |
-| `git push` to `main` / `master`; `git merge` / `gh pr merge` in a linked worktree (except `git merge --abort`) | Denied |
+| `git push` to `main` / `master`; `git merge` / `gh pr merge` in a linked worktree (except `git merge --abort`, `--continue` and `--quit`) | Denied |
 | A merge whose checks take longer than 45 seconds in total, for example several `gh pr merge` commands in one line | Denied; run each merge as a separate command |
 | Unparseable or unrecognised payload, or an internal error while evaluating | Denied (fail closed, exit code 0 with a deny decision) |
 | A missing `antigravity-guard` binary | Denied (the manifest converts the failure to exit 2) |
