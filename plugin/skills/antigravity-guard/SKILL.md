@@ -13,6 +13,7 @@ Use this skill to compute cached token expenditure, record/verify skill executio
 ```bash
 antigravity-guard post --pr <PR_NUMBER> [--repo owner/repo] [--timeout 60]
 ```
+After a rebase, a force-push, or any push from another session, run `post --pr <PR_NUMBER>` again. The new commits can carry a session that the posted report does not list, and the merge guard then denies the merge.
 
 ### 2. Verify PR Pre-Merge Guard & CI Audits
 ```bash
@@ -56,7 +57,8 @@ Read the target workflow's `workflow.json` under `~/.gemini/config/plugins/antig
 - **Multi-PR Triage** (`pr-triage/workflow.py`): Concurrently pre-fetches open PRs across repos, short-circuits clean drafts, and fans out 1-turn `flash` `research` agents. (Read-only discovery; to review an open PR's diff against standards and spec, use `/code-review <PR>` or `ce-code-review`.)
 - **Pre-Commit Multi-Skill Review** (`pre-commit-review/workflow.py`): Runs fail-fast pre-checks, matches staged files via `.github/required-skills.json`, pre-slices diffs, and fans out stateful model-tiered reviewers. Pass `issue: <N>` to give reviewers the originating issue body and comments.
 - **Batch Issue Readiness Audit** (`issue-readiness-audit/workflow.py`): Runs in-process `lint-issue` + referenced-path checks, then fans out parallel `flash` `research` agents that also see each issue's comments (untrusted data).
-- **Ready-for-Agent Issue Implementation** (`issue-implement/workflow.py`): Selects an explicit or top unblocked `ready-for-agent` issue, implements acceptance criteria in an isolated worktree via a stateful implementer, runs parallel model-tiered skill reviews + adversarial AC audit with warm-cache re-verification, writes a validated audit ledger, and opens a PR. The implementer and the adversarial AC auditor both receive the issue body and comments (untrusted data; the auditor reports any violated comment constraint).
-  - Pass the repo's formatter/linter/typecheck commands in `Args.pre_checks` so issues are caught before LLM reviews, and on manual worktree recovery put `Closes #<N>` in the PR body rather than the commit message (since `PreToolUse` resolves `.infigraph/reviews/` from the parent `cwd`).
+- **Ready-for-Agent Issue Implementation** (`issue-implement/workflow.py`): Selects an explicit or top unblocked `ready-for-agent` issue, implements acceptance criteria in an isolated worktree via a stateful implementer, runs parallel model-tiered skill reviews + adversarial AC audit with warm-cache re-verification, writes a validated audit ledger, and opens a PR. The PR says `Closes #<N>` only when the audit shows that the whole issue is done; otherwise it says `Part of #<N>`, lists the remaining work, and carries no audit ledger. The implementer and the adversarial AC auditor both receive the issue body and comments (untrusted data; the auditor reports any violated comment constraint).
+  - Before any agent starts, the workflow runs the `install` command from the target repo's `.agents/environment.json` in the worktree. Pre-checks then find the worktree's `.venv/bin` first on `PATH`. Pass `bootstrap_env: false` to skip the install command.
+  - Pass the repo's linter/typecheck/test commands (and any formatter other than ruff) in `Args.pre_checks` so issues are caught before LLM reviews. `ruff format --check .` runs by itself for Python changes when the repo configures ruff and its base branch passes the check. On manual worktree recovery put `Closes #<N>` in the PR body rather than the commit message (since `PreToolUse` resolves `.infigraph/reviews/` from the parent `cwd`).
 
 *(Backwards-compatible alias `antigravity-telemetry` supports all commands and flags.)*
