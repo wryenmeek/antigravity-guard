@@ -9,7 +9,7 @@ Before triage, read `docs/agents/triage-labels.md`.
 Use the canonical category and state labels.
 
 ### Domain docs
-Before codebase exploration, and before you propose or make a workflow or architecture change, read `docs/agents/domain.md` and the ADRs it points to.
+Before codebase exploration, and before you propose or make a workflow or architecture change, read `docs/agents/domain.md`.
 This is a single-context repository.
 
 ### Tests
