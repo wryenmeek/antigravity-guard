@@ -198,6 +198,32 @@ def test_plugin_validate_and_sync_local_removes_legacy_plugin(tmp_path: Path, mo
         plugin_sync.sync_plugin_local(repo_root=repo_root, target_config_dir=dest_dir)
 
 
+def test_validate_plugin_bundle_checks_bundled_workflows(tmp_path: Path) -> None:
+    """Each Bundled Workflow needs a readable workflow.json with its own name and an existing entry file."""
+    repo_root = _make_valid_bundle(tmp_path)
+    folder = repo_root / "plugin" / "workflows" / "demo"
+    folder.mkdir(parents=True)
+    manifest = folder / "workflow.json"
+
+    def errors() -> list[str]:
+        return plugin_sync.validate_plugin_bundle(repo_root=repo_root, strict=True, require_agy=False)[1]
+
+    assert "Missing or invalid plugin/workflows/demo/workflow.json" in errors()[0]
+    for text, message in (
+        ("{bad", "Missing or invalid"),
+        ("[]", "Expected `name` 'demo'"),
+        ('{"name": "other", "entry": "workflow.py"}', "Expected `name` 'demo'"),
+        ('{"name": "demo"}', "Missing `entry` file None"),
+        ('{"name": "demo", "entry": "workflow.py"}', "Missing `entry` file 'workflow.py'"),
+    ):
+        manifest.write_text(text, encoding="utf-8")
+        found = errors()
+        assert len(found) == 1 and message in found[0]
+    (folder / "workflow.py").write_text("", encoding="utf-8")
+    (folder.parent / "__pycache__").mkdir()
+    assert errors() == []
+
+
 def test_validate_plugin_bundle_checks_all_skill_frontmatter(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """validate_plugin_bundle checks every skill dir for SKILL.md with valid name and description without agy."""
     repo_root = tmp_path / "repo"

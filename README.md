@@ -21,7 +21,7 @@
 3. **Adversarial Issue Completion Audits & Triage Linting (`verify-issue` + `lint-issue` + `Stop`)**: Validates `.infigraph/reviews/issue_<N>_audit.json` (`VERIFIED_COMPLETE`, strict UUIDv4 (Antigravity) or harness-tagged `review_evidence` (`harness: "claude"` + 17-hex agent ID) + parent `transcriptPath` subagent link, 100% findings adjudicated `VERIFIED`/`REJECTED` with `VERIFIED` findings `REMEDIATED`, 100% Acceptance Criteria `IMPLEMENTED` (SHA-256 hash and AST symbol checks apply to criteria that name an `artifact`); `Stop` scopes session commit checks to current-branch changes) and enforces pre-`ready-for-agent` readiness (DAG `blocked_by` consistency, HITL-vs-AFK checks, skill-AC parity, and bounded parallel batch linting).
 4. **Ground-Truth & Mixed-Tool Telemetry (`post` + `verify`)**: Reads protobuf varint turn records from `~/.gemini/antigravity/conversations/*.db` factoring Antigravity's 75% cached prompt discount ($\text{Uncached} + 0.25 \times \text{Cached} + \text{Output}$), and attests `Claude-Session-ID:` / `External-Session-ID:` commits in mixed-tool PRs.
 5. **Fail-Closed Pre-Merge & Push Guards**: Blocks direct pushes to `main`/`master`, blocks `git merge` / `gh pr merge` run from inside any linked git worktree (including `.worktrees/` and Claude Code's `.claude/worktrees/`; `git merge --abort` is exempt), and verifies 100% session provenance + resolved review threads via GraphQL pagination.
-6. **Bundled Workflows (`plugin/workflows/`)**: Ships `run_workflow` orchestration scripts (`pr-triage`, `pre-commit-review`, `issue-readiness-audit`, `issue-implement`) backed by stdlib Python helpers (`antigravity_guard.workflows`) to isolate heavy fan-out, multi-skill reviews, and ready-for-agent issue implementation from parent conversation context and prompt caches.
+6. **Bundled Workflows (`plugin/workflows/`)**: Ships `run_workflow` orchestration scripts (`pr-triage`, `pre-commit-review`, `issue-readiness-audit`, `issue-implement`, `skill-catalog-audit`) backed by stdlib Python helpers (`antigravity_guard.workflows`) to isolate heavy fan-out, multi-skill reviews, and ready-for-agent issue implementation from parent conversation context and prompt caches. `validate-plugin --strict` checks that each `workflow.json` is valid and that its entry file exists.
 
 ---
 
@@ -143,7 +143,7 @@ antigravity-guard verify --pr <PR_NUMBER> [--post-status] [--pending-when-missin
 antigravity-guard verify-skills [--cwd PATH] [--staged-only] [--session-id UUID] [--trusted-base-ref REF]
 antigravity-guard discover-skills [--cwd PATH] [--link-missing] [--json]
 antigravity-guard audit-skills [--cwd PATH] [--limit 30] [--check-promotion] [--strict] [--json]
-antigravity-guard init-skills [--cwd PATH] [--force] [--auto]
+antigravity-guard init-skills [--cwd PATH] [--force] [--auto] [--refinement-skill NAME]...
 antigravity-guard verify-issue [--cwd PATH] [--issue N] [--mode commit|strict] [--commit-msg MSG] [--transcript-path PATH] [--no-verify-transcripts]
 antigravity-guard lint-issue [--cwd PATH] (--issue N | --issues SPEC | --all-ready | --file PATH) [--repo owner/repo] [--strict] [--json]
 antigravity-guard prune [--cwd /path/to/repo] [--quiet]
@@ -164,6 +164,15 @@ antigravity-guard discover-skills --link-missing   # Inventory 5 local roots & s
 antigravity-guard init-skills --auto --cwd /path/to/repo
 ```
 
+**Global skill budget:** every skill in `~/.gemini/config/skills/` and in the enabled plugins under `~/.gemini/config/plugins/` adds its `SKILL.md` frontmatter to every session. `discover-skills` estimates that cost (`ceil(len(frontmatter) / 4)` tokens for each skill), reports it with `--json` as `estimated_frontmatter_tokens` and `budget_exceeded`, and prints a warning when it is over the budget. The warning never changes the exit code (`0`).
+
+| Limit | Default | Environment variable | `skill-catalog-audit` argument |
+| :--- | :--- | :--- | :--- |
+| Frontmatter tokens | `4000` | `AGY_SKILL_TOKEN_BUDGET` | `token_budget` |
+| Global skills | `35` | `AGY_SKILL_COUNT_BUDGET` | `skill_budget` |
+
+An argument wins over the variable, and the variable wins over the default. A variable that is not a positive integer is ignored. To see which skills to remove, run the `skill-catalog-audit` Bundled Workflow: it compares the catalog with the Antigravity session transcripts of the last `days` (default `30`) and lists unused and duplicate skills. It calls no model and changes nothing.
+
 Schema:
 
 ```json
@@ -179,14 +188,16 @@ Schema:
       "required_skills": ["ce-doc-review"],
       "enforcement": "advisory"
     }
-  ]
+  ],
+  "issue_refinement_skills": ["triage", "grilling", "to-spec"]
 }
 ```
 
 - `enforcement: "gate"` (`Enforcement Gate`) blocks `git commit` / CI if any matched file lacks a fresh Skill Receipt.
 - `enforcement: "advisory"` (`Advisory Obligation`) records a mandatory review obligation without blocking commits; promote to `"gate"` once `antigravity-guard audit-skills --check-promotion` reports `PROMOTION_READY` ($\ge 80\%$ adoption across $\ge 3$ commits, `0` overrides, tight globs).
+- `issue_refinement_skills` (optional) names the skills your repository uses to find, define, and split issues (see [ADR 0007](docs/adr/0007-issue-telemetry-receipts.md)). It is a list of unique, non-empty skill names. It adds no review obligation, but a malformed list makes the whole config invalid. `discover-skills` and `init-skills --auto` suggest names from each skill's name and description; nothing saves a suggestion. To confirm names, pass `--refinement-skill NAME` (repeatable) to `init-skills`, or edit the list in an existing file.
 - **Drift & Availability (`audit-skills`):** Always fails on malformed rules and `missing_skills`. `--check-promotion` also fails on unhealthy `"gate"` rules (unbounded globs or `< 80%` adoption). Every other drift key is a warning by default, and `--strict` fails on all of them except `uncovered_groups`, which stays informational:
-  - `unlinked_skills`, `missing_transitive_deps`: configured skills that are not linked locally or are missing dependencies.
+  - `unlinked_skills`, `missing_transitive_deps`: configured skills that are not linked locally or are missing dependencies. `issue_refinement_skills` count toward `missing_skills` (which includes broken symlinks) and `unlinked_skills`, but not toward `missing_transitive_deps`.
   - `dead_globs`: patterns that match no tracked file.
   - `broad_wildcards`: root-level catch-alls (`*`, `**`, `**/*`, `**/*.*`), or a pattern matching `>= 80%` of tracked files in a repository with `>= 10` tracked files.
   - `overlapping_rules`: two rules that require the same skill on an identical pattern or on at least one common tracked file. Separate `"gate"` and `"advisory"` rules on one glob with disjoint skill lists are fine.

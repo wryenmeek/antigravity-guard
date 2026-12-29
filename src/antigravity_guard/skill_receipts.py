@@ -55,6 +55,7 @@ _WORKFLOW_AGENT_DONE_RE = re.compile(
 )
 _CHILD_DELEGATION_TOOLS = frozenset({"invoke_subagent", "run_workflow"})
 _REQUIRED_SKILLS_REL = ".github/required-skills.json"
+REFINEMENT_SKILLS_KEY = "issue_refinement_skills"
 
 
 def _resolve_repo_root(cwd: str | Path | None) -> Path:
@@ -732,6 +733,23 @@ def _validate_single_rule(idx: int, rule: Any) -> list[str]:
     return errors
 
 
+def validate_refinement_skills(names: Any) -> list[str]:
+    """Validates an `issue_refinement_skills` value: a list of unique, non-empty skill names."""
+    if not isinstance(names, list):
+        return [f"`{REFINEMENT_SKILLS_KEY}` must be a list of skill names."]
+    errors: list[str] = []
+    seen: set[str] = set()
+    for idx, name in enumerate(names, start=1):
+        if not isinstance(name, str) or not name.strip():
+            errors.append(f"`{REFINEMENT_SKILLS_KEY}` entry #{idx} must be a non-empty string.")
+            continue
+        key = _normalize_skill_name(name)
+        if key in seen:
+            errors.append(f"`{REFINEMENT_SKILLS_KEY}` entry #{idx} duplicates skill {name.strip()!r}.")
+        seen.add(key)
+    return errors
+
+
 def _parse_required_skills_config(text: str) -> tuple[list[dict[str, Any]], list[str]]:
     """Parses `.github/required-skills.json` text into `(rules, validation_errors)`."""
     try:
@@ -743,6 +761,7 @@ def _parse_required_skills_config(text: str) -> tuple[list[dict[str, Any]], list
     errors: list[str] = []
     for idx, rule in enumerate(cfg["rules"], start=1):
         errors.extend(_validate_single_rule(idx, rule))
+    errors.extend(validate_refinement_skills(cfg.get(REFINEMENT_SKILLS_KEY, [])))
     return [r for r in cfg["rules"] if isinstance(r, dict)], errors
 
 
@@ -762,6 +781,25 @@ def validate_required_skills_config(repo_root: Path) -> list[str]:
     """Validates `.github/required-skills.json` schema and pathspec syntax."""
     parsed = _read_required_skills_config(repo_root)
     return [] if parsed is None else parsed[1]
+
+
+def get_issue_refinement_skills(repo_root: Path) -> list[str]:
+    """Returns the configured `issue_refinement_skills` names, trimmed and without duplicates.
+
+    This is the single reader of that key. It never raises: a missing or unreadable config, or a value that
+    is not a list, gives `[]`, and unusable entries are skipped (`validate_required_skills_config` reports them).
+    Names keep their declared spelling, so compare them through `_normalize_skill_name` like `required_skills`.
+    """
+    try:
+        cfg = json.loads((repo_root / _REQUIRED_SKILLS_REL).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return []
+    raw = cfg.get(REFINEMENT_SKILLS_KEY) if isinstance(cfg, dict) else None
+    names: dict[str, str] = {}
+    for name in raw if isinstance(raw, list) else []:
+        if isinstance(name, str) and name.strip():
+            names.setdefault(_normalize_skill_name(name), name.strip())
+    return list(names.values())
 
 
 @dataclass(frozen=True)

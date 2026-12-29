@@ -45,8 +45,27 @@ def _validate_plugin_skills(skills_dir: Path) -> list[str]:
     return errors
 
 
+def _check_plugin_workflows(workflows_dir: Path) -> list[str]:
+    """Checks that each Bundled Workflow has a readable `workflow.json` with its own name and an existing entry file."""
+    errors: list[str] = []
+    for folder in sorted(p for p in workflows_dir.glob("*") if p.is_dir() and not p.name.startswith((".", "__"))):
+        label = f"plugin/workflows/{folder.name}/workflow.json"
+        try:
+            manifest = json.loads((folder / "workflow.json").read_text(encoding="utf-8"))
+        except (OSError, ValueError) as exc:
+            errors.append(f"Missing or invalid {label}: {exc}")
+            continue
+        if not isinstance(manifest, dict) or manifest.get("name") != folder.name:
+            errors.append(f"Expected `name` {folder.name!r} in {label}")
+            continue
+        entry = manifest.get("entry")
+        if not isinstance(entry, str) or not (folder / entry).is_file():
+            errors.append(f"Missing `entry` file {entry!r} named in {label}")
+    return errors
+
+
 def _check_required_plugin_assets(plugin_dir: Path, manifest: dict[str, Any]) -> list[str]:
-    """Validates hooks, logo SVG, skills, and rules inside the plugin bundle."""
+    """Validates hooks, logo SVG, skills, workflows, and rules inside the plugin bundle."""
     errors: list[str] = []
     logo_rel = manifest.get("logo")
     if not isinstance(logo_rel, str) or not (plugin_dir / logo_rel).is_file():
@@ -62,6 +81,7 @@ def _check_required_plugin_assets(plugin_dir: Path, manifest: dict[str, Any]) ->
             errors.append(f"Invalid JSON in plugin/hooks.json: {exc}")
 
     errors.extend(_validate_plugin_skills(plugin_dir / "skills"))
+    errors.extend(_check_plugin_workflows(plugin_dir / "workflows"))
     if not (plugin_dir / "rules" / "AGENTS.md").is_file():
         errors.append("Missing plugin/rules/AGENTS.md")
     return errors

@@ -376,7 +376,7 @@ def test_markdown_formatters() -> None:
 
 
 def test_bundled_plugin_workflow_manifests() -> None:
-    for name in ("pr-triage", "pre-commit-review", "issue-readiness-audit", "issue-implement"):
+    for name in ("pr-triage", "pre-commit-review", "issue-readiness-audit", "issue-implement", "skill-catalog-audit"):
         wf_dir = REPO_ROOT / "plugin" / "workflows" / name
         manifest = json.loads((wf_dir / "workflow.json").read_text(encoding="utf-8"))
         assert manifest["name"] == name

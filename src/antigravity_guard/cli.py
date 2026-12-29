@@ -186,6 +186,13 @@ def _add_gate_commands(subparsers: argparse._SubParsersAction[argparse.ArgumentP
     p_init.add_argument("--cwd", type=Path, default=None, help="Target repository directory")
     p_init.add_argument("--force", action="store_true", help="Overwrite existing .github/required-skills.json")
     p_init.add_argument("--auto", action="store_true", help="Tailor rules from git ls-files and discovered skills")
+    p_init.add_argument(
+        "--refinement-skill",
+        action="append",
+        dest="refinement_skills",
+        metavar="NAME",
+        help="Confirmed skill to save under issue_refinement_skills (repeatable; suggestions are never saved)",
+    )
 
     p_disc = subparsers.add_parser("discover-skills", help="Discover local skills and inter-skill dependencies")
     p_disc.add_argument("--cwd", type=Path, default=None, help="Target repository directory")
@@ -435,7 +442,12 @@ def _run_audit_skills(args: argparse.Namespace) -> int:
 
 
 def _run_init_skills(args: argparse.Namespace) -> int:
-    ok, msg = init_required_skills(args.cwd, force=args.force, auto=getattr(args, "auto", False))
+    ok, msg = init_required_skills(
+        args.cwd,
+        force=args.force,
+        auto=getattr(args, "auto", False),
+        refinement_skills=getattr(args, "refinement_skills", None),
+    )
     (sys.stdout if ok else sys.stderr).write(msg + "\n")
     return 0 if ok else 1
 
