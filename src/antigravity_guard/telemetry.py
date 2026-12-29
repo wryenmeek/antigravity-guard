@@ -921,7 +921,7 @@ def audit_cache(days: int = DEFAULT_CACHE_AUDIT_DAYS, session_id: str | None = N
 
     A named session is audited whatever its age; otherwise `days` selects sessions by last database write.
     """
-    cids = _recent_session_ids(days) if session_id is None else [session_id.strip()]
+    cids = _recent_session_ids(days) if session_id is None else [session_id.strip().lower()]
     sessions = [s for cid in cids if (s := _audit_session_cache(cid)) is not None]
     return {
         "schema_version": CACHE_AUDIT_SCHEMA_VERSION,

@@ -234,7 +234,7 @@ antigravity-guard cache-audit --days 30 --json
 
 - A message is matched to the first turn that starts at or after it. Several messages before one turn are one wakeup, and a woken turn is in at most one of the two wakeup classes. A turn can still count as both a model switch and a wakeup, so do not add the two groups together.
 - "Prompt" is uncached plus cached input tokens. A turn with no model name is never counted as a switch.
-- The runtime does not document where a turn stores its start time, so `cache-audit` finds it by its protobuf `Timestamp` shape. When a turn or a message has no usable time, the message is reported in `system_messages_unmatched` and is not guessed. Model-switch counters need no timestamps.
+- The runtime does not document where a turn stores its start time. `cache-audit` takes the earliest start time of the conversation steps that the turn names. When a turn or a message has no usable time, the message is reported in `system_messages_unmatched` and is not guessed. Model-switch counters need no timestamps.
 - The command exits `0` also when no session matches or transcripts are missing.
 
 ---

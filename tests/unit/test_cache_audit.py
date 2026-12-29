@@ -208,6 +208,12 @@ def test_messages_that_cannot_be_matched_are_reported_not_guessed(home: Path) ->
     assert session["system_message_prefix_busts"] == session["system_message_short_gap_misses"] == 0
 
 
+def test_session_id_is_matched_without_case(home: Path) -> None:
+    """An uppercase UUID names the same lowercase database, as in the other telemetry commands."""
+    _write_db(home, [FixtureTurn(uncached=0, cached=100_000, started_at=T0)])
+    assert audit_cache(session_id=f" {CID.upper()} ")["totals"]["sessions"] == 1
+
+
 def test_turn_timestamp_is_resolved_from_steps_metadata(home: Path) -> None:
     """Turn start time comes from the earliest `steps.metadata` field 1 referenced by `gen_metadata.data` field 2."""
     import contextlib
