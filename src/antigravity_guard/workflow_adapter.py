@@ -9,12 +9,12 @@ module and `workflow_engine`; adapters only execute agent work natively and repo
 from __future__ import annotations
 
 import json
-import re
 from collections.abc import Mapping
 from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
+from antigravity_guard._transcripts import is_uuid4
 from antigravity_guard.issue_audit import _validate_review_evidence, _verify_subagent_transcript
 from antigravity_guard.workflow_engine import (
     WORKFLOW_SPECS,
@@ -100,9 +100,7 @@ def _corroborate(
         if verify_transcripts:
             errors = _verify_subagent_transcript(result.agent_id, parent_transcript)
         else:
-            errors = (
-                [] if re.fullmatch(r"[0-9a-fA-F-]{36}", result.agent_id) else ["agent_id must be an Antigravity UUID"]
-            )
+            errors = [] if is_uuid4(result.agent_id) else ["agent_id must be an Antigravity UUIDv4"]
     else:
         errors = _validate_review_evidence(dict(evidence), verify_transcripts, parent_transcript)
     if errors:

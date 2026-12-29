@@ -20,7 +20,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-from antigravity_guard import _git, github, issue_audit, issue_lint, skill_receipts
+from antigravity_guard import _git, _transcripts, github, issue_audit, issue_lint, skill_receipts
 
 LIGHT_REVIEW_SKILLS: frozenset[str] = frozenset(
     {
@@ -1040,7 +1040,6 @@ def _create_github_pr(
     return (int(pr_match.group(1)) if pr_match else None), pr_url
 
 
-_UUID4_FULL_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$", re.IGNORECASE)
 _PROTECTED_BRANCHES = frozenset({"main", "master"})
 
 
@@ -1048,7 +1047,7 @@ def _validate_ship_inputs(branch: str, base_branch: str, session_id: str) -> Non
     """Fail closed before commit/push: no protected-branch pushes and a valid session UUID trailer."""
     if branch in _PROTECTED_BRANCHES or branch == base_branch:
         raise RuntimeError(f"Refusing to commit/push directly to protected or base branch `{branch}`.")
-    if not _UUID4_FULL_RE.match(session_id.strip()):
+    if not _transcripts.is_uuid4(session_id.strip()):
         raise RuntimeError(f"Invalid session_id for Antigravity-Session-ID trailer: {session_id!r}")
 
 

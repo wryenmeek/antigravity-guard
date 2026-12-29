@@ -625,19 +625,6 @@ def test_top_level_subagent_id_is_strict_uuid_not_claude_hex(tmp_path):
     assert issue_audit._validate_subagent_field("l.json", both, False, None)
 
 
-def test_claude_parent_reports_agent_streams_and_handles_oserror(tmp_path: Path) -> None:
-    from antigravity_guard import issue_audit
-
-    agent_id = "a1b2c3d4e5f6a7b8c"
-    assert issue_audit._claude_parent_reports_agent(tmp_path, agent_id) is False  # directory -> OSError
-    assert issue_audit._claude_parent_reports_agent(tmp_path / "missing.jsonl", agent_id) is False
-
-    parent = tmp_path / "parent.jsonl"
-    line = json.dumps({"toolUseResult": {"agentId": agent_id}, "note": "a b"}, ensure_ascii=False)
-    parent.write_text(line + "\n", encoding="utf-8")
-    assert issue_audit._claude_parent_reports_agent(parent, agent_id) is True
-
-
 @pytest.mark.parametrize("label", ["Antigravity", "Claude", "External"])
 def test_session_commit_files_matches_every_session_trailer_label(tmp_path: Path, label: str) -> None:
     from antigravity_guard import issue_audit

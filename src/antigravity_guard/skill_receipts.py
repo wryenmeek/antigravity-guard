@@ -16,7 +16,7 @@ from fnmatch import fnmatch
 from pathlib import Path, PurePosixPath
 from typing import Any, Literal, get_args
 
-from antigravity_guard import _git
+from antigravity_guard import _git, _transcripts
 from antigravity_guard._git import (
     resolve_common_repo_root as _resolve_common_repo_root,
 )
@@ -48,11 +48,6 @@ SessionTrailerLabel = Literal["Antigravity", "Claude", "External"]
 SESSION_TRAILER_LABELS: tuple[str, ...] = get_args(SessionTrailerLabel)
 SESSION_TRAILER_ALTERNATION = "|".join(SESSION_TRAILER_LABELS)
 SESSION_ID_SAFE_RE = re.compile(r"[A-Za-z0-9._-]{4,128}")
-_UUID4_RE = re.compile(r"\b[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\b", re.IGNORECASE)
-_WORKFLOW_AGENT_DONE_RE = re.compile(
-    r"-\s+\[agent:[^\]]+\][^\n]*?\bdone(?:,\s*turn\s+\d+)?\s+\(([0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12})\)",
-    re.IGNORECASE,
-)
 _CHILD_DELEGATION_TOOLS = frozenset({"invoke_subagent", "run_workflow"})
 _REQUIRED_SKILLS_REL = ".github/required-skills.json"
 
@@ -419,71 +414,6 @@ def _parse_row_epoch(row: dict[str, Any]) -> float | None:
     return None
 
 
-def _entry_child_subagent_ids(entry: dict[str, Any]) -> set[str]:
-    """Extracts lowercase UUIDv4 subagent and workflow child IDs from a non-error parent transcript entry."""
-    found: set[str] = set()
-    for tc in entry.get("tool_calls", []):
-        if isinstance(tc, dict) and tc.get("name") == "invoke_subagent":
-            found.update(m.lower() for m in _UUID4_RE.findall(json.dumps(tc)))
-    tool_name = entry.get("tool") or entry.get("name")
-    if tool_name == "invoke_subagent" and "[ANTIGRAVITY ISSUE" not in str(entry.get("content", "")):
-        found.update(m.lower() for m in _UUID4_RE.findall(json.dumps(entry)))
-    content = str(entry.get("content", ""))
-    entry_type = str(entry.get("type", ""))
-    if entry_type == "GENERIC" and "created the following subagent:" in content.lower():
-        found.update(m.lower() for m in _UUID4_RE.findall(content))
-    if entry_type in {"GENERIC", "SYSTEM_MESSAGE"} and "[agent:" in content:
-        found.update(m.lower() for m in _WORKFLOW_AGENT_DONE_RE.findall(content))
-    return found
-
-
-def _scan_transcript_for_child_ids(path: Path) -> tuple[set[str], bool]:
-    """Streams one transcript JSONL file for child IDs and reports whether content truncation occurred."""
-    child_ids: set[str] = set()
-    saw_truncated = False
-    with contextlib.suppress(OSError), path.open(encoding="utf-8", errors="ignore") as fh:
-        for line in fh:
-            if not any(
-                tok in line
-                for tok in (
-                    "Created the following subagent:",
-                    "invoke_subagent",
-                    "[agent:",
-                    "truncated_fields",
-                )
-            ):
-                continue
-            with contextlib.suppress(json.JSONDecodeError):
-                entry = json.loads(line)
-                if not isinstance(entry, dict) or str(entry.get("status", "")).upper() == "ERROR":
-                    continue
-                child_ids.update(_entry_child_subagent_ids(entry))
-                truncated = entry.get("truncated_fields")
-                if (
-                    isinstance(truncated, list)
-                    and "content" in truncated
-                    and entry.get("type") in {"GENERIC", "SYSTEM_MESSAGE"}
-                ):
-                    saw_truncated = True
-    return child_ids, saw_truncated
-
-
-def _extract_child_subagent_ids(transcript_path: str | Path | None) -> set[str]:
-    """Extracts child subagent and `run_workflow` UUIDv4 IDs spawned from a parent transcript file."""
-    if not transcript_path:
-        return set()
-    path = Path(transcript_path)
-    if not path.is_file():
-        return set()
-    child_ids, saw_truncated = _scan_transcript_for_child_ids(path)
-    if saw_truncated and path.name == "transcript.jsonl":
-        full_path = path.with_name("transcript_full.jsonl")
-        if full_path.is_file():
-            full_ids, _ = _scan_transcript_for_child_ids(full_path)
-            child_ids.update(full_ids)
-    return child_ids
-
-
 def _allowed_session_ids(
     session_id: str | None,
     transcript_path: str | Path | None,
@@ -491,7 +421,7 @@ def _allowed_session_ids(
     """Returns `(lowercased_allowed_session_ids, has_explicit_children)` for a session."""
     if not session_id:
         return None, False
-    children = _extract_child_subagent_ids(transcript_path)
+    children = _transcripts.child_subagent_ids(transcript_path)
     return {session_id.strip().lower()} | children, bool(children)
 
 

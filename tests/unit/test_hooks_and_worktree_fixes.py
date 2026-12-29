@@ -11,7 +11,7 @@ from unittest.mock import patch
 
 import antigravity_guard.cli as cli
 from antigravity_guard import _git as git_mod
-from antigravity_guard import git_worktree, hooks, issue_audit
+from antigravity_guard import _transcripts, git_worktree, hooks, issue_audit
 from tests.conftest import GitWorktreeFixture, _clean_git_env
 
 SUBAGENT_UUID = "11111111-2222-4333-8444-555555555555"
@@ -183,7 +183,7 @@ def test_parent_transcript_ignores_error_denial_entries(tmp_path: Path) -> None:
         "content": f"[ANTIGRAVITY ISSUE GATE BLOCKED] Subagent {SUBAGENT_UUID} was not invoked by active parent",
     }
     parent_log.write_text(json.dumps(error_entry) + "\n", encoding="utf-8")
-    assert not issue_audit._parent_has_subagent_invocation(parent_log, SUBAGENT_UUID)
+    assert not _transcripts.parent_invoked_subagent(parent_log, SUBAGENT_UUID)
 
     generic_entry = {
         "step_index": 3,
@@ -192,7 +192,7 @@ def test_parent_transcript_ignores_error_denial_entries(tmp_path: Path) -> None:
         "content": f'Created the following subagent:\n{{\n  "conversationId": "{SUBAGENT_UUID}"\n}}',
     }
     parent_log.write_text(json.dumps(generic_entry) + "\n", encoding="utf-8")
-    assert issue_audit._parent_has_subagent_invocation(parent_log, SUBAGENT_UUID)
+    assert _transcripts.parent_invoked_subagent(parent_log, SUBAGENT_UUID)
 
 
 def test_git_merge_abort_exempted_from_merge_guard(

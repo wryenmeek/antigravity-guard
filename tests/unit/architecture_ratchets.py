@@ -8,6 +8,7 @@ Ratchets, by name:
 - `git-subprocess`, `gh-subprocess`, `duplicate-helpers`: raw `subprocess.run(["git"|"gh", ...])` and copied
   `_run_git` / `_clean_env` / `_cli_mod` helpers (`find_architecture_violations`).
 - `commit-message-join`: only `telemetry.commit_message_text` joins `messageHeadline` and `messageBody`.
+- `transcript-parsing`: UUIDv4 patterns and child-agent extraction from transcripts live only in `_transcripts.py`.
 - `untrusted-wording`: the untrusted-data framing lives only in `workflows._untrusted_note`.
 - `subprocess-json`: `json.loads` of subprocess output routes through `github.run_gh_json` (remaining sites budgeted).
 - `workflow-args`: Bundled Workflow `args` keys are declared in `workflow.json`.
@@ -19,7 +20,8 @@ budget above the real count also fails until it is lowered, so budgets only shri
 
 Known limits (accepted, not detected): wording or joins assembled across several statements (`parts.append(...)`,
 `s += ...`) or through non-constant values, `getattr`/`exec`/`os.system` indirection, a command list or subprocess
-output passed through a variable or helper return, and a private helper reached through a variable holding a module.
+output passed through a variable or helper return, a UUID pattern assembled from non-literal parts, and a private
+helper reached through a variable holding a module.
 """
 
 from __future__ import annotations
@@ -43,6 +45,7 @@ Scope = tuple[ast.AST, ...]  # enclosing function definitions, outermost first
 COMMIT_MESSAGE_OWNER: Owner = ("telemetry.py", "commit_message_text")
 UNTRUSTED_NOTE_OWNER: Owner = ("workflows.py", "_untrusted_note")
 GIT_OWNER: Owner = ("_git.py", None)
+TRANSCRIPTS_OWNER: Owner = ("_transcripts.py", None)
 SUBPROCESS_JSON_OWNER: Owner = ("github.py", "run_gh_json")
 
 # Pre-existing violations, counted per file. These only shrink (see `check_budget`).
@@ -204,6 +207,46 @@ def find_architecture_violations(
         "raw `subprocess.run(['gh', ...])` call outside budget; use `antigravity_guard.github.run_gh`",
     )
     return found
+
+
+# --- transcript-parsing ------------------------------------------------------------------------------------------
+
+# A regex with the 8-4-4-4-12 group lengths, or one that is nothing but 36 characters of a hex class. The commit trailer
+# pattern in `telemetry.py` (`Antigravity-Session-ID:` and 36 characters) reads commit text, so it is not a match.
+_UUID_PATTERN_RE = re.compile(r"\{8\}.*\{4\}.*\{12\}|^\^?\[[^\]]*a-f[^\]]*\]\{36\}\$?$", re.IGNORECASE | re.DOTALL)
+# Phrases and keys that only transcript entries for a started child agent carry.
+_CHILD_ENTRY_RE = re.compile(r"created the following subagent|\[agent:|toolUseResult", re.IGNORECASE)
+_CHILD_HELPER_NAME_RE = re.compile(r"child_subagent_ids|subagent_invocation|invoked_subagent")
+
+
+def _is_invoke_subagent_probe(node: ast.AST) -> bool:
+    """`"invoke_subagent" in line`, or an entry field (`x.get(...)`, `x[...]`) compared with `invoke_subagent`."""
+    if not isinstance(node, ast.Compare) or "invoke_subagent" not in string_constants(node):
+        return False
+    reads_field = any(
+        isinstance(n, ast.Subscript) or (isinstance(n, ast.Call) and call_name(n) == "get") for n in ast.walk(node)
+    )
+    return reads_field or (isinstance(node.left, ast.Constant) and isinstance(node.ops[0], (ast.In, ast.NotIn)))
+
+
+def _is_transcript_parser(node: ast.AST, _scope: Scope) -> bool:
+    if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+        return _CHILD_HELPER_NAME_RE.search(node.name) is not None
+    if _is_invoke_subagent_probe(node):
+        return True
+    text = _flatten_text(node)
+    return text is not None and any(p.search(text) for p in (_UUID_PATTERN_RE, _CHILD_ENTRY_RE))
+
+
+def find_transcript_parsing_violations(*roots: Path) -> list[str]:
+    """`transcript-parsing`: UUIDv4 patterns and child-agent transcript parsing outside `_transcripts.py`."""
+    return find_owner_only(
+        roots,
+        TRANSCRIPTS_OWNER,
+        _is_transcript_parser,
+        "duplicate transcript UUID or child-agent parsing; use `antigravity_guard._transcripts.is_uuid4` / "
+        "`child_subagent_ids` / `parent_invoked_subagent` / `claude_parent_reported_agent`",
+    )
 
 
 # --- commit-message-join -----------------------------------------------------------------------------------------
