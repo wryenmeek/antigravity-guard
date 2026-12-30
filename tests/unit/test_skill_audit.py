@@ -231,7 +231,13 @@ def _plugin_rule() -> dict[str, Any]:
 
 def _opted_in_repo(root: Path, rules: list[dict[str, Any]], *staged: str) -> Path:
     """Creates a git repo with `rules` configured and each `staged` path added to the index."""
-    subprocess.run(["git", "init", "-b", "main", str(root)], check=True, capture_output=True, env=_clean_git_env())
+    subprocess.run(
+        ["git", "init", "-b", "main", str(root)],
+        check=True,
+        capture_output=True,
+        timeout=15,
+        env=_clean_git_env(),
+    )
     cfg = root / ".github" / "required-skills.json"
     cfg.parent.mkdir(parents=True)
     cfg.write_text(json.dumps({"rules": rules}), encoding="utf-8")
@@ -286,7 +292,14 @@ def test_lint_issue_body_maps_paths_through_the_plugin_rule(tmp_path: Path, rel:
 def test_shipped_rules_stay_clean_under_strict_audit_with_nested_skill_files(tmp_path: Path) -> None:
     """Nested skill Markdown matches both `*.md` and the plugin rule without strict overlap or breadth drift."""
     nested = [p for p in PLUGIN_RULE_MATCHES if "/skills/" in p]
-    others = ["GLOSSARY.md", "action.yml", "tests/unit/test_a.py", "src/antigravity_guard/cli.py", "hooks/hooks.json"]
+    others = [
+        "GLOSSARY.md",
+        "action.yml",
+        "tests/unit/test_a.py",
+        "tests/unit/test_b.py",
+        "src/antigravity_guard/cli.py",
+        "hooks/hooks.json",
+    ]
     repo = _opted_in_repo(tmp_path / "repo", _shipped_rules(), *nested, *others, ".github/workflows/ci.yml")
     ok, report = skill_audit.audit_skills(repo, strict=True, home=tmp_path / "home")
     drift = report["drift"]
