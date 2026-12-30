@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
@@ -13,6 +14,11 @@ from typing import Any
 
 from antigravity_guard import __version__
 from antigravity_guard.skill_discovery import _parse_frontmatter
+
+
+def _resolve_repo_root(repo_root: Path | None) -> Path:
+    """Resolves the repository that holds `plugin/`; defaults to the checkout this module runs from."""
+    return (repo_root or Path(__file__).resolve().parents[2]).resolve()
 
 
 def _read_pyproject_version(repo_root: Path) -> str | None:
@@ -102,7 +108,7 @@ def validate_plugin_bundle(
     repo_root: Path | None = None, strict: bool = True, require_agy: bool = True
 ) -> tuple[bool, list[str]]:
     """Validates plugin manifest metadata, version parity, assets, and optional `agy` strict check."""
-    root = (repo_root or Path(__file__).resolve().parents[2]).resolve()
+    root = _resolve_repo_root(repo_root)
     plugin_dir = root / "plugin"
     manifest_path = plugin_dir / "plugin.json"
     if not manifest_path.is_file():
@@ -224,13 +230,83 @@ def installed_plugin_version_drift(install_dir: Path | None = None) -> str | Non
     )
 
 
+INSTALL_METADATA_FILE = "installed_version.json"
+_CONTENT_HASH_KEY = "content_sha256"
+# Files a tool or the OS can drop into either tree; they are not part of the bundle.
+_UNHASHED_DIRS = frozenset({"__pycache__"})
+_UNHASHED_FILES = frozenset({".DS_Store"})
+
+
+def _reraise(exc: OSError) -> None:
+    raise exc
+
+
+def _bundle_files(plugin_dir: Path) -> list[tuple[str, Path]]:
+    """Lists the bundle's regular files as sorted (relative POSIX path, path) pairs, without install metadata."""
+    files: list[tuple[str, Path]] = []
+    # `sync-plugin` copies the target of a symlink, so follow links to see the same content on both sides.
+    for current, dirs, names in os.walk(plugin_dir, onerror=_reraise, followlinks=True):
+        dirs[:] = [d for d in dirs if d not in _UNHASHED_DIRS]
+        for name in names:
+            path = Path(current) / name
+            rel = path.relative_to(plugin_dir).as_posix()
+            if name not in _UNHASHED_FILES and rel != INSTALL_METADATA_FILE and path.is_file():
+                files.append((rel, path))
+    return sorted(files)
+
+
+def plugin_content_hash(plugin_dir: Path) -> str | None:
+    """Returns the SHA-256 over the bundle's sorted relative paths and file bytes, or None when unreadable or absent.
+
+    Walks and reads the whole bundle: call it from explicit commands only, never from a harness hook (ADR-0005).
+    """
+    digest = hashlib.sha256()
+    try:
+        files = _bundle_files(plugin_dir)
+        for rel, path in files:
+            digest.update(os.fsencode(rel) + b"\0" + hashlib.sha256(path.read_bytes()).digest())
+    except OSError:
+        return None
+    return digest.hexdigest() if files else None
+
+
+def _recorded_content_hash(install_dir: Path) -> str | None:
+    """Content hash `sync-plugin` recorded at install time; None for absent, malformed, or older metadata."""
+    try:
+        recorded = json.loads((install_dir / INSTALL_METADATA_FILE).read_text(encoding="utf-8")).get(_CONTENT_HASH_KEY)
+    except (OSError, ValueError, AttributeError):
+        return None
+    return recorded if isinstance(recorded, str) else None
+
+
+def installed_plugin_content_drift(repo_root: Path | None = None, install_dir: Path | None = None) -> str | None:
+    """Returns a remediation warning when the installed bundle's content differs from the repository's `plugin/`.
+
+    Finds the drift that equal versions hide. Compares both the hash recorded at install time and the hash of the
+    files on disk, so an install without a recorded hash is still checked. Reads local files only. Returns None when
+    either bundle is absent or unreadable. For explicit commands only (see `plugin_content_hash`).
+    """
+    installed_dir = install_dir or default_install_dir()
+    installed = plugin_content_hash(installed_dir)
+    if installed is None:
+        return None
+    current = plugin_content_hash(_resolve_repo_root(repo_root) / "plugin")
+    recorded = _recorded_content_hash(installed_dir)
+    if current is None or (installed == current and recorded in (None, current)):
+        return None
+    return (
+        f"[antigravity-guard] WARNING: installed plugin content ({installed_dir}) differs from this repository's "
+        "plugin/ bundle. Run `antigravity-guard sync-plugin --clean-legacy` to reinstall the plugin."
+    )
+
+
 def sync_plugin_local(
     repo_root: Path | None = None,
     target_config_dir: Path | None = None,
     clean_legacy: bool = True,
 ) -> dict[str, Any]:
     """Synchronizes `plugin/` to `~/.gemini/config/plugins/antigravity-guard/` and removes legacy copy."""
-    root = (repo_root or Path(__file__).resolve().parents[2]).resolve()
+    root = _resolve_repo_root(repo_root)
     ok, errors = validate_plugin_bundle(repo_root=root, strict=True, require_agy=False)
     if not ok:
         raise RuntimeError("Plugin validation failed:\n" + "\n".join(f"  - {e}" for e in errors))
@@ -241,8 +317,9 @@ def sync_plugin_local(
     if dest_dir.exists():
         shutil.rmtree(dest_dir)
     shutil.copytree(root / "plugin", dest_dir)
-    (dest_dir / "installed_version.json").write_text(
-        json.dumps({"version": __version__}, indent=2) + "\n",
+    metadata = {"version": __version__, _CONTENT_HASH_KEY: plugin_content_hash(root / "plugin")}
+    (dest_dir / INSTALL_METADATA_FILE).write_text(
+        json.dumps(metadata, indent=2) + "\n",
         encoding="utf-8",
     )
 

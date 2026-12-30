@@ -180,7 +180,10 @@ def test_plugin_validate_and_sync_local_removes_legacy_plugin(tmp_path: Path, mo
     res = plugin_sync.sync_plugin_local(repo_root=repo_root, target_config_dir=dest_dir, clean_legacy=True)
     assert res["removed_legacy"] is True
     assert not legacy_dir.exists()
-    assert json.loads((dest_dir / "installed_version.json").read_text(encoding="utf-8")) == {"version": __version__}
+    assert json.loads((dest_dir / "installed_version.json").read_text(encoding="utf-8")) == {
+        "version": __version__,
+        "content_sha256": plugin_sync.plugin_content_hash(plugin_dir),
+    }
 
     # Negative validation branches
     (plugin_dir / "hooks.json").write_text("{bad json", encoding="utf-8")
