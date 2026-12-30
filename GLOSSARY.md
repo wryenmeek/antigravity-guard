@@ -105,7 +105,7 @@ An early commit containing only tests, documentation, configuration metadata, or
 _Avoid_: red commit, setup commit, wip commit
 
 **Reference-Only Path**:
-A file that an issue cites as context and declares it will not edit, so issue readiness linting requires no skill review criteria for it. A path without that declaration is a deliverable.
+A file that an issue cites as context and declares it will not edit, so issue readiness linting requires no skill review criteria for it. A path without that declaration is a deliverable, except when every non-declared mention is a whole double-quoted literal or an existing test path invoked only in read-only `pytest` code spans when no line mentions editing tests.
 _Avoid_: context file, background path, ignored path
 
 **HITL Override**:
