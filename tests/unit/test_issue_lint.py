@@ -401,7 +401,7 @@ def test_lint_issues_batch_all_ready_non_empty_uses_github_adapter(tmp_path: Pat
         patch.object(
             issue_lint, "fetch_issue_via_gh", return_value={"title": "Ready", "body": valid_body, "labels": []}
         ),
-        patch.object(issue_lint, "fetch_blocked_by_via_gh", return_value=set()),
+        patch.object(issue_lint, "fetch_blocked_by_via_gh", return_value={}),
     ):
         ok, results = issue_lint.lint_issues_batch(tmp_path, all_ready=True)
     assert ok
@@ -570,8 +570,11 @@ def test_strict_file_lint_rejects_draft_that_only_cites_reference_paths(tmp_path
 
 
 @pytest.mark.parametrize("word", ["gate", "advisory", "strict", "required", "optional", "Gate"])
-def test_governance_words_in_skill_criteria_are_not_skills(tmp_path: Path, word: str) -> None:
+def test_governance_words_in_skill_criteria_are_not_skills(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, word: str
+) -> None:
     """Backticked enforcement words need no acceptance criterion, and alone they do not satisfy `--strict` (#116)."""
+    monkeypatch.setenv("HOME", str(tmp_path))
     _write_required_skills(tmp_path)
     body = f"### Skill Review Criteria\n- `tdd` (`{word}` on source)\n- [ ] x\n## Blast Radius\ninfigraph\n"
     criteria = "## Acceptance Criteria\n- [ ] `tdd` done.\n- [ ] Documentation: N/A — no doc changes.\n"
@@ -583,8 +586,11 @@ def test_governance_words_in_skill_criteria_are_not_skills(tmp_path: Path, word:
     assert "Strict mode requires at least one matched required skill" in msg_alone
 
 
-def test_unknown_or_configured_skill_tokens_still_need_a_criterion(tmp_path: Path) -> None:
+def test_unknown_or_configured_skill_tokens_still_need_a_criterion(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """Only tokens in the allowlist (discovered skills or `.github/required-skills.json`) are checked (#116)."""
+    monkeypatch.setenv("HOME", str(tmp_path))
     _write_required_skills(tmp_path)
     body = "### Skill Review Criteria\n- `not-installed-here`, `gate`\n" + _FOOTER
     ok, msg = issue_lint.lint_issue_body(body, tmp_path)
@@ -788,9 +794,9 @@ def test_sync_blockers_writes_to_the_repository_of_the_path(tmp_path: Path, monk
     """`GITHUB_REPOSITORY` does not redirect the reads and writes away from the origin of `--cwd` (#116)."""
     fake = _FakeGitHub({5: "## Blocked by\n- #7\n"})
     _write_required_skills(tmp_path)
-    subprocess.run(["git", "init", "-q", str(tmp_path)], check=True)
+    subprocess.run(["git", "init", "-q", str(tmp_path)], check=True, env=_clean_git_env())
     origin = ["remote", "add", "origin", "https://github.com/o/r.git"]
-    subprocess.run(["git", "-C", str(tmp_path), *origin], check=True)
+    subprocess.run(["git", "-C", str(tmp_path), *origin], check=True, env=_clean_git_env())
     monkeypatch.setenv("GITHUB_REPOSITORY", "other/repo")
     with patch.object(github, "run_gh", side_effect=lambda args, **kw: fake.run(["gh", *args], **kw)):
         ok, msg = issue_lint.lint_issue(tmp_path, issue_num=5, sync_blockers=True)

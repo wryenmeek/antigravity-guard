@@ -468,15 +468,26 @@ def test_select_ready_issue_returns_none_when_all_candidates_blocked() -> None:
         ]
 
 
-def test_branch_name_and_extract_issue_review_skills() -> None:
+def test_branch_name_and_extract_issue_review_skills(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     feat = {"number": 42, "title": "Add New Workflow Helper!", "labels": [{"name": "enhancement"}]}
     bug = {"number": 7, "title": "Fix Crash on Empty Input", "labels": [{"name": "bug"}]}
     assert wf.make_issue_branch_name(feat) == "feat/issue-42-add-new-workflow-helper"
     assert wf.make_issue_branch_name(bug) == "fix/issue-7-fix-crash-on-empty-input"
     assert wf.make_issue_branch_name(feat, prefix="chore") == "chore/issue-42-add-new-workflow-helper"
 
-    body = "## Summary\n\n### Skill Review Criteria\n- `tdd`\n- `ce-code-review`\n\n## Acceptance Criteria\n- done"
-    assert wf.extract_issue_review_skills(body) == ["tdd", "ce-code-review"]
+    body = (
+        "## Summary\n\n"
+        "### Skill Review Criteria\n- `tdd` (`gate` on source)\n- `ce-code-review`\n\n"
+        "## Acceptance Criteria\n- done"
+    )
+    assert wf.extract_issue_review_skills(body) == ["tdd", "gate", "ce-code-review"]
+    assert wf.extract_issue_review_skills(body, known_skills={"tdd", "ce-code-review"}) == ["tdd", "ce-code-review"]
+
+    monkeypatch.setenv("HOME", str(tmp_path))
+    cfg = tmp_path / ".github" / "required-skills.json"
+    cfg.parent.mkdir(parents=True)
+    cfg.write_text('{"rules": [{"pattern": "src/**", "required_skills": ["tdd", "ce-code-review"]}]}', encoding="utf-8")
+    assert wf.extract_issue_review_skills(body, repo_root=tmp_path) == ["tdd", "ce-code-review"]
 
 
 def test_format_issue_comments() -> None:

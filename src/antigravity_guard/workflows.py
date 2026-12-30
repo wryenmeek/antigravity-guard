@@ -15,6 +15,7 @@ import shlex
 import shutil
 import subprocess
 import tempfile
+from collections.abc import Collection
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime
 from pathlib import Path
@@ -686,9 +687,23 @@ def select_ready_issue(
     return {"issue": unblocked[0], "open_blockers": [], "skipped_blocked": skipped_blocked}
 
 
-def extract_issue_review_skills(body: str) -> list[str]:
-    """Extract canonical skill names listed under `### Skill Review Criteria` in an issue body."""
-    return issue_lint._extract_skill_review_criteria(body or "")
+def extract_issue_review_skills(
+    body: str,
+    known_skills: Collection[str] | None = None,
+    repo_root: str | Path | None = None,
+) -> list[str]:
+    """Extract canonical skill names listed under `### Skill Review Criteria` in an issue body.
+
+    When `known_skills` or `repo_root` is provided, filters tokens against the normalized allowlist
+    so backticked governance words (e.g. `gate`) are not returned as reviewer skills.
+    """
+    if known_skills is not None:
+        normalized_known: frozenset[str] | None = frozenset(issue_lint._normalize_skill(s) for s in known_skills)
+    elif repo_root is not None:
+        normalized_known = issue_lint._known_skills(Path(repo_root))
+    else:
+        normalized_known = None
+    return issue_lint._extract_skill_review_criteria(body or "", known_skills=normalized_known)
 
 
 def _untrusted_note(instruction: str = "") -> str:
