@@ -25,8 +25,9 @@ def run_gh(
     *,
     cwd: Path | str | None = None,
     timeout: int = DEFAULT_TIMEOUT_SEC,
+    extra_env: dict[str, str] | None = None,
 ) -> subprocess.CompletedProcess[str]:
-    """Run a `gh` CLI command with captured text output and an explicit timeout."""
+    """Run a `gh` CLI command with captured text output and an explicit timeout; `extra_env` adds variables for it."""
     return subprocess.run(
         ["gh", *args],
         cwd=str(cwd) if cwd is not None else None,
@@ -34,6 +35,7 @@ def run_gh(
         text=True,
         timeout=timeout,
         check=False,
+        env={**os.environ, **extra_env} if extra_env else None,
     )
 
 

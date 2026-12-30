@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Any
 
 from antigravity_guard import __version__
+from antigravity_guard.feedback_cli import FEEDBACK_SUBCOMMANDS, add_feedback_parser, run_feedback_command
 from antigravity_guard.git_worktree import prune_merged_branches_and_worktrees, resolve_trusted_cwd
 from antigravity_guard.github import (
     get_all_pr_commits_and_head,
@@ -55,6 +56,7 @@ from antigravity_guard.workflow_cli import add_workflow_parser, run_workflow_com
 
 __all__ = [
     "DEFAULT_TIMEOUT_SEC",
+    "FEEDBACK_SUBCOMMANDS",
     "RECEIPT_END",
     "RECEIPT_START",
     "audit_skills",
@@ -225,6 +227,7 @@ def _add_maintenance_commands(subparsers: argparse._SubParsersAction[argparse.Ar
     p_sync.add_argument("--clean-legacy", action="store_true", default=True, help="Remove legacy plugin dir")
 
     add_workflow_parser(subparsers)
+    add_feedback_parser(subparsers)
     subparsers.add_parser("version", help="Show version information")
 
 
@@ -508,6 +511,7 @@ def main() -> None:
         "validate-plugin": lambda: _run_validate_plugin(args),
         "sync-plugin": lambda: _run_sync_plugin(args),
         "workflow": lambda: run_workflow_command(args),
+        "feedback": lambda: run_feedback_command(args),
     }
     sys.exit(handlers[args.command]())
 
