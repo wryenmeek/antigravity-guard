@@ -69,16 +69,33 @@ def test_gh_probe_turns_off_gh_usage_data(tmp_path: Path, monkeypatch: pytest.Mo
     device_id = tmp_path / "device-id"
     gh = tmp_path / "bin" / "gh"
     gh.parent.mkdir()
-    script = f'#!/bin/sh\n[ "$GH_TELEMETRY" = false ] || echo id > "{device_id}"\necho "gh version 2.91.0"\n'
+    script = (
+        "#!/bin/sh\n"
+        f'[ "$GH_TELEMETRY" = false ] && [ "$DO_NOT_TRACK" = true ] || echo id > "{device_id}"\n'
+        'echo "gh version 2.91.0"\n'
+    )
     gh.write_text(script, encoding="utf-8")
     gh.chmod(0o755)
     monkeypatch.setenv("PATH", f"{gh.parent}{os.pathsep}{os.environ['PATH']}")
     monkeypatch.delenv("GH_TELEMETRY", raising=False)
+    monkeypatch.delenv("DO_NOT_TRACK", raising=False)
     subprocess.run(["gh", "--version"], check=True, capture_output=True)
     assert device_id.exists()
     device_id.unlink()
     assert env_fingerprint(tmp_path)["gh"] == "2.91.0"
     assert not device_id.exists()
+
+
+@pytest.mark.parametrize(("returncode", "stdout"), [(1, "gh version 2.91.0"), (0, "unknown version")])
+def test_unusable_tool_output_is_unknown(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, returncode: int, stdout: str
+) -> None:
+    def run(cmd: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+        return subprocess.CompletedProcess(cmd, returncode, stdout=stdout, stderr="")
+
+    monkeypatch.setattr(subprocess, "run", run)
+    fingerprint = env_fingerprint(tmp_path)
+    assert (fingerprint["gh"], fingerprint["git"]) == (None, None)
 
 
 @pytest.mark.parametrize("error", [FileNotFoundError("gh"), subprocess.TimeoutExpired("gh", 2)])

@@ -66,6 +66,17 @@ def test_capture_stores_a_scrubbed_entry_with_every_field(run: Cli, tmp_path: Pa
     assert str(tmp_path) not in (run.data / "feedback.jsonl").read_text(encoding="utf-8")
 
 
+def test_command_whitespace_is_normalized_to_none_and_over_limit_is_rejected(run: Cli) -> None:
+    code, _, err = run("note", "--command", "  \t\n  ")
+    assert (code, err) == (0, "")
+    assert run.entries[-1]["command"] is None
+
+    code, _, err = run("note", "--command", "x" * (feedback.MAX_COMMAND_CHARS + 1))
+    assert code == 1
+    assert f"{feedback.MAX_COMMAND_CHARS} characters" in err
+    assert len(run.entries) == 1
+
+
 @pytest.mark.parametrize("text", ["list is what broke", "delete\n", "scrub", "env", "--stdin"])
 def test_stdin_always_captures_even_reserved_words(run: Cli, text: str) -> None:
     code, _, err = run("--stdin", stdin=text)
