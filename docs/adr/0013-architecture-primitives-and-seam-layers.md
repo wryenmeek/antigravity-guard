@@ -1,20 +1,20 @@
 ---
-status: proposed
+status: accepted
 ---
 
 # Architecture Primitives and Seam Layers
 
-`antigravity-guard` organizes its flat `src/antigravity_guard/` package into four acyclic seam layers—**Tier 0 Substrate Primitives**, **Tier 1 Provenance & Evidence Primitives**, **Tier 2 Governance & Orchestration Engines**, and **Tier 3 Outer Adapters & Entry Seams**—to be enforced once accepted by stdlib AST ratchets in `tests/unit/architecture_ratchets.py` and `tests/unit/test_architecture_invariants.py` ([ADR-0009](0009-stdlib-ast-architecture-ratchets.md)) rather than directory splits or third-party architecture linters.
+`antigravity-guard` organizes its flat `src/antigravity_guard/` package into four acyclic seam layers—**Tier 0 Substrate Primitives**, **Tier 1 Provenance & Evidence Primitives**, **Tier 2 Governance & Orchestration Engines**, and **Tier 3 Outer Adapters & Entry Seams**—enforced by stdlib AST ratchets in `tests/unit/architecture_ratchets.py` and `tests/unit/test_architecture_invariants.py` ([ADR-0009](0009-stdlib-ast-architecture-ratchets.md)) rather than directory splits or third-party architecture linters.
 
 ## Context
 
-The package has grown into a multi-module flat namespace covering git/GitHub substrate helpers, **Commit Receipt** / **Skill Receipt** provenance, governance engines, **Bundled Workflow** orchestration, and **Harness** adapters. [ADR-0009](0009-stdlib-ast-architecture-ratchets.md) establishes the **Single-Owner Seam** pattern (`_git`, `github.run_gh_json`, `telemetry.commit_message_text`, `workflows._untrusted_note`, and shrink-only budgets in `tests/unit/architecture_ratchets.py`), and [ADR-0012](0012-shared-workflow-engine-and-harness-adapters.md) defines the shared workflow engine and host-adapter seam, but no decision defines the full set of architecture primitives, allowed dependency direction across modules, or cross-module `src/` interface rules.
+The package has grown into a multi-module flat namespace covering git/GitHub substrate helpers, **Commit Receipt** / **Skill Receipt** provenance, governance engines, **Bundled Workflow** orchestration, and **Harness** adapters. [ADR-0009](0009-stdlib-ast-architecture-ratchets.md) establishes the **Single-Owner Seam** pattern (`_git`, `github.run_gh_json`, `telemetry.commit_message_text`, `workflows._untrusted_note`, and shrink-only budgets in `tests/unit/architecture_ratchets.py`), and [ADR-0012](0012-shared-workflow-engine-and-harness-adapters.md) defines the shared workflow engine and host-adapter seam, but neither decision defined the full set of architecture primitives, allowed dependency direction across modules, or cross-module `src/` interface rules.
 
 Without an explicit layer contract:
 
 - Lower-tier modules (`github.py`, `telemetry.py`) and sibling Tier 3 `hooks.py` resolve `cli.py` dynamically via `_cli_mod()` so legacy `@patch.object(cli, ...)` tests keep intercepting calls.
-- Modules inside `src/antigravity_guard/` import and call private `_*` members across module seams (both `from mod import _*` and `mod._*` attribute access), eroding locality (`private-helper-test-calls` currently ratchets `tests/`, not `src/`-to-`src/` access).
-- Locally constructed `["gh", ...]` command lists passed via variables to `subprocess.run` fall into the variable-indirection limit documented in `tests/unit/architecture_ratchets.py`.
+- Modules inside `src/antigravity_guard/` import and call private `_*` members across module seams (both `from mod import _*` and `mod._*` attribute access), eroding locality (`private-helper-test-calls` ratchets `tests/` only, not `src/`-to-`src/` access).
+- Before this decision, locally constructed `["gh", ...]` command lists passed via variables to `subprocess.run` fell into [ADR-0009](0009-stdlib-ast-architecture-ratchets.md)'s variable-indirection limit.
 
 ## Decision
 
@@ -35,7 +35,7 @@ Out-of-package Tier 3 entry seams sit outside `src/antigravity_guard/` and depen
 2. **Public cross-module interfaces:** Promote any helper consumed across `src/antigravity_guard/` modules to a documented public symbol (or extract it to a Tier 0/1 primitive such as `_transcripts.py`) instead of importing or accessing `_*` members across modules.
 3. **Direct seam imports (no upward or cyclic `cli` back-edges):** Import and patch the owning Tier 0–2 module seam directly—or inject dependencies—instead of resolving `antigravity_guard.cli` via `_cli_mod()` from any module in `src/antigravity_guard/` (Tiers 0–2 upward or Tier 3 sibling cycles such as `hooks.py`).
 4. **Uniform Harness adapter seams (design & review invariant):** Route multi-harness dispatch through explicit seams (`ADAPTER_CAPABILITIES` + `WorkflowSession` for **Bundled Workflows**; a single public `issue_audit` corroboration interface for child agents that preserves `subagent_conversation_id` for Antigravity and the **Corroborator** registry `CORROBORATORS` for non-Antigravity **Review Evidence** per [ADR-0010](0010-claude-code-second-harness-with-list-prices.md) and [ADR-0012](0012-shared-workflow-engine-and-harness-adapters.md)).
-5. **Enforcement via shrink-only budgets:** Tier direction and Invariants 1–3 will be enforced in `tests/unit/architecture_ratchets.py` and `tests/unit/test_architecture_invariants.py` via `check_budget` shrink-only maps—preserving [ADR-0001](0001-zero-runtime-dependencies.md) and [ADR-0009](0009-stdlib-ast-architecture-ratchets.md)—while Invariant 4 is enforced through unit tests and design review.
+5. **Enforcement via shrink-only budgets:** Tier direction and Invariants 1–3 are enforced in `tests/unit/architecture_ratchets.py` and `tests/unit/test_architecture_invariants.py` via `check_budget` shrink-only maps (`TIER_IMPORT_BUDGET`, `SRC_PRIVATE_ACCESS_BUDGET`, `GH_SUBPROCESS_BUDGET`, `CLI_MOD_BUDGET`)—preserving [ADR-0001](0001-zero-runtime-dependencies.md) and [ADR-0009](0009-stdlib-ast-architecture-ratchets.md)—while Invariant 4 is enforced through unit tests and design review.
 
 ## Considered Options
 
@@ -46,13 +46,13 @@ Out-of-package Tier 3 entry seams sit outside `src/antigravity_guard/` and depen
 ## Consequences
 
 - **Single source of truth for shrink-only baselines:** Exact per-file violation counts live exclusively in `tests/unit/architecture_ratchets.py` (never duplicated as volatile prose counts). Structural follow-ups to burn down under those budgets are:
-  - Remove the sole static upward import (`github.py` -> `telemetry.DEFAULT_TIMEOUT_SEC`) by moving the timeout constant to Tier 0 or passing defaults explicitly, and burn down `CLI_MOD_BUDGET` (`github.py`, `telemetry.py`, `hooks.py`).
-  - Replace `github.py`'s entry in `GH_SUBPROCESS_BUDGET` with a `GH_OWNER` exemption (or route internal calls through `run_gh`), and migrate remaining direct and variable-held `gh` calls (`workflows.py`, `telemetry.py`, `issue_lint.py`) onto `github.run_gh` / `github.run_gh_json`.
-  - Promote or extract cross-module `src/` private-member accesses—both `from mod import _*` (`hooks.py`, `issue_audit.py`, `issue_lint.py`, `plugin_sync.py`, `skill_audit.py`, `skill_discovery.py`, `workflow_adapter.py`) and `mod._*` attribute calls (`telemetry.py`, `workflows.py`).
+  - Remove the sole static upward import (`github.py` -> `telemetry.DEFAULT_TIMEOUT_SEC`) by moving the timeout constant to Tier 0 or passing defaults explicitly, and burn down `TIER_IMPORT_BUDGET` alongside `CLI_MOD_BUDGET` (`github.py`, `telemetry.py`, `hooks.py`).
+  - `github.py` is exempted as `GH_OWNER` (matching `GIT_OWNER` for `_git.py`); migrate remaining direct and variable-held `gh` calls (`workflows.py`, `telemetry.py`, `issue_lint.py`) budgeted in `GH_SUBPROCESS_BUDGET` onto `github.run_gh` / `github.run_gh_json`.
+  - Promote or extract cross-module `src/` private-member accesses budgeted in `SRC_PRIVATE_ACCESS_BUDGET`—both `from mod import _*` (`hooks.py`, `issue_audit.py`, `issue_lint.py`, `plugin_sync.py`, `skill_audit.py`, `skill_discovery.py`, `workflow_adapter.py`) and `mod._*` attribute calls (`telemetry.py`, `workflows.py`).
   - Expose a public corroboration entry point in `issue_audit.py` so `workflow_adapter._corroborate` drops its private imports and Antigravity branch without widening **Issue Audit Ledger** `review_evidence` to accept Antigravity or weakening offline UUID checks.
 - **Upstream follow-ups owned by prior ADRs:** Extracting `_transcripts.py` remains owned by [ADR-0009](0009-stdlib-ast-architecture-ratchets.md); migrating remaining Antigravity `plugin/workflows/*/workflow.py` scripts onto `WorkflowSession` remains owned by [ADR-0012](0012-shared-workflow-engine-and-harness-adapters.md).
-- **Adding a new module** in `src/antigravity_guard/` requires assigning it a tier in the AST layer map; untiered modules fail `test_architecture_invariants.py`.
-- **Promotion to `accepted`:** Keep this ADR `proposed` until `tests/unit/architecture_ratchets.py` and `tests/unit/test_architecture_invariants.py` enforce: (a) module tier assignment and import direction across `SRC_ROOT`, (b) cross-module `src/` private-member imports and attribute accesses across `SRC_ROOT`, and (c) locally assigned `git`/`gh` `argv` subprocess calls across `SRC_ROOT` and `PLUGIN_WORKFLOWS`, each with shrink-only baseline budgets.
+- **Adding a new module** in `src/antigravity_guard/` requires assigning it a tier in `MODULE_TIERS`; untiered modules fail `test_architecture_invariants.py`.
+- **Enforced AST ratchets:** `tests/unit/architecture_ratchets.py` and `tests/unit/test_architecture_invariants.py` enforce `module-tiers` across `SRC_ROOT`, `src-private-access` across `SRC_ROOT`, and literal plus locally assigned `git`/`gh` `argv` subprocess calls across `SRC_ROOT` and `PLUGIN_WORKFLOWS`, all backed by shrink-only `check_budget` maps.
 
 ## Related Decisions
 
