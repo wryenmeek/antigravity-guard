@@ -15,6 +15,7 @@ from pathlib import Path
 from typing import Any
 
 from antigravity_guard.git_worktree import resolve_git_context, resolve_trusted_cwd
+from antigravity_guard.github import get_pr_closing_text
 from antigravity_guard.issue_audit import handle_stop_hook, verify_issue_audits
 from antigravity_guard.skill_receipts import (
     CLAUDE_SHELL_TOOLS,
@@ -57,7 +58,8 @@ _GH_ARG_FLAGS = frozenset({"-R", "--repo", "--hostname"})
 _GH_GLOBAL_BOOL_FLAGS = frozenset({"-h", "--help", "--version"})
 _PROTECTED_BRANCHES = frozenset({"main", "master"})
 # Per-call `gh` budget for the merge gate, sized so the usual calls of one merge (PR view + 3 telemetry calls + repo slug)
-# fit in `_MERGE_DEADLINE_SEC`. Extra pages or fallbacks can still reach the deadline, which denies.
+# fit in `_MERGE_DEADLINE_SEC`. Extra pages, fallbacks, or the PR body and commit reads that a repository with issue audit
+# ledgers needs can still reach the deadline, which denies.
 _GATE_GH_TIMEOUT_SEC = 8
 # Total budget for a command that merges, however many merges, pages or git calls it needs. A PreToolUse hook that
 # outlives the manifest `timeout` (60s) is non-blocking (fail-open) in Claude Code, so the guard must deny before that.
@@ -758,17 +760,71 @@ def _resolve_merge_repo(cmd_line: str, dirs: list[str], merge_seg: list[str]) ->
     return slug, slug is not None
 
 
-def _check_merge_issue_audits(repo_root: str | None, payload: dict[str, Any]) -> dict[str, Any] | None:
-    """Blocks merge if local repository has `.infigraph/reviews/issue_*_audit.json` ledgers still open."""
-    if not repo_root:
+def _has_issue_ledgers(repo_root: str) -> bool:
+    return any((Path(repo_root) / ".infigraph" / "reviews").glob("issue_*_audit.json"))
+
+
+def _is_repo_of_checkout(repo_root: str, repo_slug: str | None) -> bool:
+    """True only if `repo_slug` is the repository that `repo_root` is a checkout of."""
+    owner, name = _cli_mod().get_repo_owner_and_name(cwd=repo_root, timeout=5, use_env=False)
+    return bool(owner and name and repo_slug) and f"{owner}/{name}".lower() == str(repo_slug).lower()
+
+
+def _check_pr_issue_audits(
+    repo_root: str | None, payload: dict[str, Any], pr_num: int, repo_slug: str | None, merge_text: str
+) -> dict[str, Any] | None:
+    """Blocks the merge of a PR while the ledger of an issue that it closes is missing or incomplete.
+
+    `merge_text` is the text of the merge call itself, which can set the merge commit message. If the PR is not known
+    to be in the repository of this checkout, its issue numbers say nothing about the ledgers here, so all are checked.
+    """
+    if not repo_root or not _has_issue_ledgers(repo_root):
         return None
-    reviews_dir = Path(repo_root) / ".infigraph" / "reviews"
-    if not reviews_dir.is_dir() or not list(reviews_dir.glob("issue_*_audit.json")):
+    if not _is_repo_of_checkout(repo_root, repo_slug):
+        return _check_merge_issue_audits(repo_root, payload)
+    try:
+        text, head_sha = get_pr_closing_text(pr_num, repo_slug, timeout=_GATE_GH_TIMEOUT_SEC)
+    except (RuntimeError, OSError, ValueError) as exc:
+        return {
+            "decision": "deny",
+            "reason": (
+                f"[ANTIGRAVITY ISSUE MERGE GUARD BLOCKED]\n"
+                f"Could not read the body and commits of PR #{pr_num}, so the issues that it closes are unknown: {exc}"
+            ),
+        }
+    if not head_sha:
+        return {
+            "decision": "deny",
+            "reason": (
+                f"[ANTIGRAVITY ISSUE MERGE GUARD BLOCKED]\n"
+                f"Could not resolve the head commit of PR #{pr_num}; issue audit ledgers cannot be checked safely."
+            ),
+        }
+    denial = _check_merge_issue_audits(repo_root, payload, closing_text=f"{text}\n{merge_text}", pr_head=head_sha)
+    if denial is not None:
+        denial["reason"] += (
+            f"\n\nAction Required: complete the audits listed above, which can belong to PR #{pr_num}. If a ledger or an "
+            f"artifact is only missing or old in this checkout, run 'gh pr checkout {pr_num}' in the primary repository "
+            f"root (copy a ledger that is not committed to `.infigraph/reviews/` there) and retry."
+        )
+    return denial
+
+
+def _check_merge_issue_audits(
+    repo_root: str | None, payload: dict[str, Any], *, closing_text: str = "", pr_head: str | None = None
+) -> dict[str, Any] | None:
+    """Blocks merge if local repository has `.infigraph/reviews/issue_*_audit.json` ledgers still open.
+
+    With `pr_head`, only the ledgers of that pull request count; see `verify_issue_audits`.
+    """
+    if not repo_root or not _has_issue_ledgers(repo_root):
         return None
     transcript = payload.get("transcriptPath")
     passed, msg = verify_issue_audits(
         repo_root,
         mode="strict",
+        closing_text=closing_text,
+        pr_head=pr_head,
         transcript_path=str(transcript) if transcript else None,
         verify_transcripts=True,
     )
@@ -845,16 +901,6 @@ def _worktree_denial(worktree: str | None, repo_root: str | None) -> dict[str, A
     }
 
 
-def _worktree_and_audit_denial(
-    raw_cwd: str | None, payload: dict[str, Any]
-) -> tuple[dict[str, Any] | None, str | None]:
-    """Applies the worktree and issue-audit merge gates; returns `(denial, repo_root)`."""
-    repo_root, is_worktree, _ = resolve_git_context(raw_cwd)
-    if is_worktree:
-        return _worktree_denial(raw_cwd, repo_root), repo_root
-    return _check_merge_issue_audits(repo_root, payload), repo_root
-
-
 def _merge_dirs_denial(dirs: list[str] | None) -> dict[str, Any] | None:
     """Denies a `gh pr merge` that can run in a linked worktree, or in a directory that is not known."""
     if dirs is None:
@@ -882,11 +928,11 @@ def _handle_merge_hook(
     segments: list[list[str]] | None = None,
 ) -> dict[str, Any] | None:
     """Enforces worktree safety, issue audit completion, and PR telemetry before merging."""
-    denial, repo_root = _worktree_and_audit_denial(raw_cwd, payload)
-    if denial is not None:
-        return denial
+    repo_root, is_worktree, _ = resolve_git_context(raw_cwd)
+    if is_worktree:
+        return _worktree_denial(raw_cwd, repo_root)
     if merge_seg is None or _gh_subcommand(merge_seg) is None:
-        return None
+        return _check_merge_issue_audits(repo_root, payload)
     dirs = _merge_dirs(segments or [merge_seg], merge_seg, raw_cwd or repo_root or "")
     denial = _merge_dirs_denial(dirs)
     if dirs is None or denial is not None:
@@ -911,7 +957,8 @@ def _handle_merge_hook(
                 "Action Required: pass the PR number explicitly, e.g. `gh pr merge <N>`."
             ),
         }
-    return _telemetry_denial(pr_num, repo_slug)
+    denial = _check_pr_issue_audits(repo_root, payload, pr_num, repo_slug, "\n".join(merge_seg))
+    return denial or _telemetry_denial(pr_num, repo_slug)
 
 
 _MCP_MERGE_TOOL_RE = re.compile(r"^(?:mcp__.*|.*[_.:/-])?merge_pull_request$")
@@ -930,16 +977,18 @@ def _handle_mcp_merge_hook(
     tool_input: dict[str, Any], raw_cwd: str | None, payload: dict[str, Any]
 ) -> dict[str, Any] | None:
     """Applies the merge gates to a GitHub MCP `merge_pull_request` call, which has no shell command to parse."""
-    denial, _ = _worktree_and_audit_denial(raw_cwd, payload)
-    if denial is not None:
-        return denial
+    repo_root, is_worktree, _ = resolve_git_context(raw_cwd)
+    if is_worktree:
+        return _worktree_denial(raw_cwd, repo_root)
     pr_num, slug = _mcp_merge_pr(tool_input)
     if pr_num is None:
         return {
             "decision": "deny",
             "reason": "[ANTIGRAVITY MERGE GUARD BLOCKED]\nCould not read the pull request number from the MCP merge call.",
         }
-    return _telemetry_denial(pr_num, slug)
+    merge_text = "\n".join(v for v in tool_input.values() if isinstance(v, str))
+    denial = _check_pr_issue_audits(repo_root, payload, pr_num, slug, merge_text)
+    return denial or _telemetry_denial(pr_num, slug)
 
 
 _CLAUDE_MARK = "_claude_harness"

@@ -14,7 +14,7 @@ from typing import Any
 from antigravity_guard import _git
 from antigravity_guard._git import clean_env as clean_hook_env
 from antigravity_guard.git_worktree import resolve_trusted_cwd
-from antigravity_guard.telemetry import DEFAULT_TIMEOUT_SEC
+from antigravity_guard.telemetry import DEFAULT_TIMEOUT_SEC, commit_message_text
 
 _REMOTE_SLUG_RE = re.compile(r"[:/]([^/]+/[^/]+?)(?:\.git)?$")
 _SHA_HEX_RE = re.compile(r"^[0-9a-fA-F]{8,40}$")
@@ -374,6 +374,20 @@ def get_pr_body(pr_num: int, repo: str | None = None, timeout: int = DEFAULT_TIM
         raise RuntimeError(f"Failed to fetch PR #{pr_num} body: {res.stderr.strip()}")
     data = json.loads(res.stdout)
     return str(data.get("body") or "")
+
+
+def get_pr_closing_text(
+    pr_num: int, repo: str | None = None, timeout: int = DEFAULT_TIMEOUT_SEC
+) -> tuple[str, str | None]:
+    """Returns `(text, head_sha)`: the PR body and every commit message, where closing keywords can be.
+
+    Raises `RuntimeError`, `OSError` or `ValueError` when either cannot be read, so that a caller does not take unknown
+    closing keywords for none.
+    """
+    cli = _cli_mod()
+    body = cli.get_pr_body(pr_num, repo, timeout=timeout)
+    commits, head_sha = cli.get_all_pr_commits_and_head(pr_num, repo, timeout=timeout)
+    return "\n".join([body, *(commit_message_text(c) for c in commits)]), head_sha
 
 
 def post_commit_status(

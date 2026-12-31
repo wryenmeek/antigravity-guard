@@ -50,6 +50,14 @@ When a PR or commit closes an issue (`Closes|Fixes|Resolves #N` and their `close
 - Every finding was adjudicated and resolved.
 - Every acceptance criterion is marked `IMPLEMENTED`. When a criterion names an `artifact`, that file must exist inside the repository, and its `artifact_sha256` and `symbols` (when given) must still match; an `IMPLEMENTED` criterion with no `artifact` is rejected.
 
+When an agent merges a pull request, the `PreToolUse` merge guard checks only the ledgers of that pull request, so a stale ledger that another session left in the checkout does not block it. This applies once the checkout holds at least one ledger:
+
+- The guard reads closing keywords from the PR body, its commit messages, and the merge commit message in the merge call. It denies the merge when it cannot read the PR.
+- The PR head must resolve to a full commit SHA, and the guard must establish which ledgers the PR changed. It denies the merge if either check fails; it does not fall back to local ledger contents.
+- Each selected ledger and its artifact hashes, symbols, and regression-test references are checked against the same pinned PR head. Reviewer evidence must also be corroborated with the supplied parent transcript; missing ledger files, artifacts, or transcript context deny the merge.
+- If the PR closes no issue, open ledgers (`SEEDED_OPEN` or unreadable) still deny the merge, because one of them can be this PR's unfinished audit. If it closes an issue, only the open ledgers of issues that its text names do.
+- `git merge`, and a PR of a different repository than the checkout, still need every active ledger to pass.
+
 ### 5. Safer Git & Worktree Habits Out of the Box
 Even in repositories with **no** extra configuration files, installing the Antigravity Guard plugin gives you immediate protection:
 - Blocks `git commit --no-verify` (`-n`).
@@ -131,6 +139,7 @@ Antigravity Guard is designed to work out of the box with minimal setup, but it 
 | Commit staged files covered by a `gate` rule without a fresh Skill Receipt | Denied until the skill is read or invoked |
 | `gh pr merge` when the guard cannot tell which repository it acts on, for example after `cd` into a different repository or with `GH_REPO=` in the command | Denied; name the repository with `--repo <owner>/<repo>` in each merge (`GITHUB_REPOSITORY` is intentionally ignored, matching `gh`) |
 | `gh pr merge` after `cd` or `env -C` into a linked worktree, or into a directory that the guard cannot read from the command, for example `cd "$DIR"` | Denied, also with `--repo`; run the merge from the primary repository root |
+| Merge of a pull request that closes an issue with a missing or incomplete Issue Audit Ledger, in a checkout that holds ledgers | Denied; ledgers of unrelated issues [do not count](#4-confidence-that-closed-issues-are-truly-complete-verify-issue) |
 | Commands inside `eval` and `bash -c` | Checked like direct commands; denied when they are nested more than 4 levels deep |
 | `git push` to `main` / `master`; `git merge` / `gh pr merge` in a linked worktree (except `git merge --abort`) | Denied |
 | A merge whose checks take longer than 45 seconds in total, for example several `gh pr merge` commands in one line | Denied; run each merge as a separate command |

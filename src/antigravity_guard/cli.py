@@ -14,6 +14,7 @@ from antigravity_guard.git_worktree import prune_merged_branches_and_worktrees, 
 from antigravity_guard.github import (
     get_all_pr_commits_and_head,
     get_pr_body,
+    get_pr_closing_text,
     get_pr_comments,
     get_pr_commits,
     get_repo_owner_and_name,
@@ -43,7 +44,6 @@ from antigravity_guard.telemetry import (
     RECEIPT_END,
     RECEIPT_START,
     calc_usd_cost,
-    commit_message_text,
     extract_session_ids_from_text,
     generate_and_post_telemetry,
     get_session_telemetry,
@@ -63,6 +63,7 @@ __all__ = [
     "extract_session_ids_from_text",
     "generate_and_post_telemetry",
     "get_all_pr_commits_and_head",
+    "get_pr_body",
     "get_pr_comments",
     "get_pr_commits",
     "get_repo_owner_and_name",
@@ -291,12 +292,9 @@ def _verify_pr_issue_audits(args: argparse.Namespace) -> tuple[bool, str]:
     Fails closed when either cannot be read, since unknown closing keywords must not pass as none.
     """
     try:
-        body = get_pr_body(args.pr, args.repo, timeout=args.timeout)
-        commits, _ = get_all_pr_commits_and_head(args.pr, args.repo, timeout=args.timeout)
+        closing_text, _ = get_pr_closing_text(args.pr, args.repo, timeout=args.timeout)
     except (RuntimeError, OSError, ValueError) as exc:
         return False, f"Could not inspect PR #{args.pr} body/commits for issue audit enforcement: {exc}"
-    messages = [commit_message_text(c) for c in commits]
-    closing_text = "\n".join([body, *messages])
     return verify_issue_audits(Path.cwd(), mode="strict", verify_transcripts=False, closing_text=closing_text)
 
 
