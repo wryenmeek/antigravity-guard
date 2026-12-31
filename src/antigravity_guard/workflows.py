@@ -941,12 +941,102 @@ _REMAINING_WORK_MAX_ITEMS = 12
 _REMAINING_WORK_UNKNOWN = "The acceptance-criteria audit did not state whether the issue is complete."
 
 
-def _count_open_criteria(issue_body: str) -> int:
-    """Count unchecked items directly under `## Acceptance Criteria`, without its `###` subsections."""
+def _issue_acceptance_criteria(issue_body: str) -> list[tuple[str, bool]]:
+    """Read checklist descriptions and checked state directly under `## Acceptance Criteria`."""
     section = issue_lint._AC_SEC_RE.search(issue_body or "")
     if section is None:
-        return 0
-    return len(issue_lint._AC_CHECKLIST_RE.findall(_NEXT_HEADING_RE.split(section.group(1), maxsplit=1)[0]))
+        return []
+    main_section = _NEXT_HEADING_RE.split(section.group(1), maxsplit=1)[0]
+    criteria: list[list[Any]] = []
+    last_item: list[Any] | None = None
+    for line in main_section.splitlines():
+        match = issue_lint._AC_CHECKLIST_ITEM_RE.match(line)
+        if match:
+            criteria.append(
+                [
+                    match.group("description"),
+                    bool(match.group("state").strip()),
+                    len(match.group("indent")),
+                ]
+            )
+            last_item = criteria[-1]
+        elif line.strip() and last_item is not None and _is_checklist_continuation(line, last_item[2]):
+            last_item[0] = f"{last_item[0]} {line.strip()}"
+        else:
+            last_item = None
+    return [(" ".join(description.split()), checked) for description, checked, _indent in criteria]
+
+
+def _is_checklist_continuation(line: str, item_indent: int) -> bool:
+    """Return whether an indented non-checklist line continues the previous checklist item."""
+    indent = len(line) - len(line.lstrip(" \t"))
+    return indent > item_indent and not line.lstrip().startswith("#")
+
+
+def _audit_criterion_status_errors(criteria: Any) -> list[str]:
+    """Report missing or non-implemented records from an acceptance-criteria audit."""
+    if not isinstance(criteria, list) or not criteria:
+        return ["The audit lists no acceptance criteria."]
+    errors: list[str] = []
+    for ac in criteria:
+        if not isinstance(ac, dict):
+            errors.append("The audit contains an invalid acceptance-criteria entry.")
+            continue
+        status = str(ac.get("status") or "").upper()
+        if status != "IMPLEMENTED":
+            errors.append(f"{ac.get('id', 'AC')}: {ac.get('description', '')} ({status or 'no status'})")
+    return errors
+
+
+def _issue_criterion_index(issue_body: str) -> tuple[dict[str, int], list[str], list[str]]:
+    counts: dict[str, int] = {}
+    open_criteria: list[str] = []
+    errors: list[str] = []
+    for description, checked in _issue_acceptance_criteria(issue_body):
+        if not description:
+            errors.append("An issue acceptance criterion has no description.")
+            continue
+        counts[description] = counts.get(description, 0) + 1
+        if not checked:
+            open_criteria.append(description)
+    return counts, open_criteria, errors
+
+
+def _match_audit_criterion(
+    description: Any, issue_criterion_counts: dict[str, int], audited_descriptions: set[str]
+) -> tuple[str, str | None]:
+    if not isinstance(description, str) or not description.strip():
+        return "", "An audited acceptance criterion has no description."
+    normalized = " ".join(description.split())
+    if normalized not in issue_criterion_counts:
+        return "", f"Audit criterion `{description}` does not match an issue criterion."
+    if issue_criterion_counts[normalized] != 1 or normalized in audited_descriptions:
+        return "", f"Audit criterion `{description}` does not uniquely match an issue criterion."
+    return normalized, None
+
+
+def _audit_criterion_coverage_errors(issue_body: str, criteria: Any) -> list[str]:
+    """Require unique audit descriptions for every open criterion and reject unrelated audit records."""
+    if not isinstance(criteria, list) or not criteria:
+        return []
+    issue_criterion_counts, open_criteria, errors = _issue_criterion_index(issue_body)
+    audited_descriptions: set[str] = set()
+    covered_open: set[str] = set()
+    for ac in criteria:
+        if not isinstance(ac, dict):
+            continue
+        normalized, error = _match_audit_criterion(ac.get("description"), issue_criterion_counts, audited_descriptions)
+        if error:
+            errors.append(error)
+        else:
+            audited_descriptions.add(normalized)
+            if normalized in open_criteria:
+                covered_open.add(normalized)
+    if len(covered_open) < len(open_criteria):
+        errors.append(
+            f"The audit covers {len(covered_open)} of the {len(open_criteria)} open acceptance criteria in the issue."
+        )
+    return errors
 
 
 def issue_remaining_work(issue_body: str, ac_result: dict[str, Any]) -> list[str]:
@@ -957,16 +1047,9 @@ def issue_remaining_work(issue_body: str, ac_result: dict[str, Any]) -> list[str
     listed = ac_result.get("remaining_work")
     is_stated = isinstance(listed, list) and ac_result.get("issue_complete") is True
     remaining = [str(item).strip() for item in listed if str(item).strip()] if isinstance(listed, list) else []
-    criteria = [ac for ac in (ac_result.get("acceptance_criteria") or []) if isinstance(ac, dict)]
-    for ac in criteria:
-        status = str(ac.get("status") or "").upper()
-        if status != "IMPLEMENTED":
-            remaining.append(f"{ac.get('id', 'AC')}: {ac.get('description', '')} ({status or 'no status'})")
-    expected = _count_open_criteria(issue_body)
-    if not criteria:
-        remaining.append("The audit lists no acceptance criteria.")
-    elif len(criteria) < expected:
-        remaining.append(f"The audit covers {len(criteria)} of the {expected} acceptance criteria in the issue.")
+    criteria = ac_result.get("acceptance_criteria")
+    remaining.extend(_audit_criterion_status_errors(criteria))
+    remaining.extend(_audit_criterion_coverage_errors(issue_body, criteria))
     if not remaining and not (is_stated and ac_result.get("verdict") == "pass"):
         remaining.append(_REMAINING_WORK_UNKNOWN)
     return remaining

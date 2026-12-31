@@ -48,6 +48,9 @@ _AC_SEC_RE = re.compile(
     re.DOTALL,
 )
 _AC_CHECKLIST_RE = re.compile(r"(?m)^\s*-\s+\[\s*\]")
+_AC_CHECKLIST_ITEM_RE = re.compile(
+    r"(?m)^(?P<indent>[ \t]*)-[ \t]+\[(?P<state>[ \t]*[xX]?[ \t]*)\][ \t]*(?P<description>.*?)\s*$"
+)
 _SKILL_TOKEN_RE = re.compile(r"`([a-zA-Z0-9][a-zA-Z0-9_-]{1,63})`")
 _HITL_INDICATOR_RE = re.compile(
     r"\b(?:manual\s+(?:human\s+)?curation|human\s+(?:curation|approval|upload|testing\s+only)"

@@ -419,10 +419,11 @@ else:
                     f"`low` is advisory only. Report a constant/default that contradicts a value the issue "
                     f"states as `medium`; do not flag values the issue leaves unspecified. Report a duplicated "
                     f"private helper as `low` unless an acceptance criterion requires reusing the existing helper.\n"
-                    f"List one `acceptance_criteria` entry for each criterion in the issue. Set `issue_complete` to "
-                    f"true only when the diff delivers the whole issue. Put each criterion or slice that is deferred "
-                    f"or not delivered in `remaining_work`, or `[]` when there is none. The PR closes the issue only "
-                    f"when both show completion."
+                    f"List one `acceptance_criteria` entry for each criterion in the issue. Copy each criterion's "
+                    f"checklist text exactly into its `description`; do not combine, split, paraphrase, or duplicate "
+                    f"criteria. Set `issue_complete` to true only when the diff delivers the whole issue. Put each "
+                    f"criterion or slice that is deferred or not delivered in `remaining_work`, or `[]` when there "
+                    f"is none. The PR closes the issue only when both show completion."
                 )
                 auditor = agent(
                     auditor_standing,
