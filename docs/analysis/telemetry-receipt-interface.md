@@ -23,7 +23,7 @@ All of this is in `src/antigravity_guard/telemetry.py`.
 
 ## Do the three rules share one implementation?
 
-#52 asks to verify this for cross-machine merge, subagent rollup, and the `1/N` share. **They cannot share it yet, because two of the three do not exist.**
+#52 asks to verify this for cross-machine merge, subagent rollup, and the `1/N` share. The current code has no issue-receipt merge or share implementation. A synthetic check can test whether one `Spend` value is sufficient for the math, but it cannot prove that production paths share that implementation.
 
 | Rule | Exists on `main`? | Evidence |
 | :--- | :--- | :--- |
@@ -128,17 +128,23 @@ Rules that belong to the interface:
 - `covered_session_ids` stays a field of the PR receipt only, because `verify` reads it. An issue receipt uses `"kind": "issue"` and `sessions`.
 - Claude Estimated Spend is never added to Billed Tokens (ADR-0010).
 
-## Prototype result
+## Synthetic arithmetic check
 
-I built the `Spend` part in a throwaway copy and made the current functions use it. It is not committed. No test file was changed.
+I ran an inline Python experiment against the current SQLite extraction and PR total helpers, then used an isolated candidate `Spend` value to model merge, child rollup, and sharing. No production code or test file changed.
 
-- `telemetry.py` lost 23 lines net, before a new module of about 30 lines.
-- 1000 random reports of 0 to 25 sessions were byte-identical to `main`, apart from `verified_at`.
-- 5000 random total calculations matched `_aggregate_session_totals` exactly.
-- Full test suite: 701 passed, the same number as before.
-- Merge, two-level rollup, and share on the same `Spend` type: four sessions of 2500, split over two machines, gave 10,000 in both merge orders. One of them was top-level on one machine and a child on the other, and it was counted once.
+| Session | Uncached | Cached | Output | Billed Tokens |
+| :--- | ---: | ---: | ---: | ---: |
+| Parent, stored | 1,000 | 4,000 | 500 | 2,500 |
+| Parent, refreshed locally | 1,200 | 3,200 | 500 | 2,500 |
+| Child, stored remotely and also listed locally | 2,000 | 1,000 | 250 | 2,500 |
+| Other session A | 1,500 | 2,000 | 500 | 2,500 |
+| Other session B | 500 | 6,000 | 500 | 2,500 |
 
-This shows that one implementation can serve all three rules. It does not test `merge_issue_telemetry`, which does not exist yet.
+The experiment used the current per-session rule, `uncached + round(0.25 * cached) + output`, and summed each session's Billed Tokens. It created temporary SQLite databases with `tests.conftest.create_telemetry_db`, then compared the candidate `Spend.of_session` result with `get_session_telemetry`. All four sessions matched at 2,500 tokens; `_aggregate_session_totals` returned 10,000, and the formatted rows used the same cache-hit percentage as the candidate value. The refreshed parent replaced its stored metrics. The remote-only child stayed attached to the parent, and its duplicate top-level entry counted once: four unique sessions still totaled 10,000.
+
+For three issues (the current issue plus two `shared_with` issues), 10,000 full Billed Tokens produces a rounded displayed share of 3,333 per issue (9,999 combined). Scaling both cached and uncached counts by three leaves cache hit rate unchanged: 70.1149% full and shared. A separate weighted example—(uncached 1, cached 9) and (uncached 90, cached 10)—produced 17.3% overall cache hit, not the unweighted mean of 50%.
+
+This verifies arithmetic compatibility in the isolated candidate model and confirms that storing counts plus per-session Billed Tokens is enough for these calculations. It does **not** verify an actual cross-machine receipt merge, nested child behavior, or posting/rendering integration: those paths do not exist in `main`. The merge and child-preservation policy in this example is a model, not a tested implementation. The acceptance criterion is therefore supported as a design hypothesis, not proven end to end.
 
 ## Migration path
 
