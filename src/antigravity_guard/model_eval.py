@@ -30,7 +30,11 @@ from antigravity_guard.skill_receipts import (
     _resolve_repo_root,
     load_skill_receipts,
 )
-from antigravity_guard.telemetry import _discover_child_sessions, get_session_telemetry
+from antigravity_guard.telemetry import (
+    _discover_child_session_epochs,
+    _discover_child_sessions,
+    get_session_telemetry,
+)
 
 SCHEMA_VERSION = 1
 DEFAULT_MIN_QUALITY = 0.95
@@ -128,6 +132,7 @@ class _Evidence:
     routes: dict[str, list[Row]] | None
     _usage: dict[str, Row | None] = field(default_factory=dict)
     _children: dict[str, list[str]] = field(default_factory=dict)
+    _child_epochs: dict[str, dict[str, float | None]] = field(default_factory=dict)
 
     def usage(self, sid: str) -> Row | None:
         """Session token metrics, or None when no readable conversation database records any tokens."""
@@ -143,6 +148,12 @@ class _Evidence:
         if sid not in self._children:
             self._children[sid] = _discover_child_sessions({sid})
         return self._children[sid]
+
+    def child_epochs(self, sid: str) -> dict[str, float | None]:
+        """Timestamps from transcript records that directly identify a child creation."""
+        if sid not in self._child_epochs:
+            self._child_epochs[sid] = _discover_child_session_epochs({sid})
+        return self._child_epochs[sid]
 
     def run(self, subject: str, sid: str, *, retries: int | None, epoch: float | None) -> Run | None:
         usage = self.usage(sid)
@@ -198,8 +209,11 @@ def _load_activations(repo_root: Path, skill: str | None) -> dict[tuple[str, str
 
 def _first_pass(ledger: Row) -> bool | None:
     """True when the audit had nothing to fix, False when it had, None while the ledger is still open."""
-    if str(ledger.get("audit_phase") or "VERIFIED_COMPLETE").upper() != "VERIFIED_COMPLETE":
+    phase = str(ledger.get("audit_phase") or "VERIFIED_COMPLETE").upper()
+    if phase == "SEEDED_OPEN":
         return None
+    if phase != "VERIFIED_COMPLETE":
+        raise ValueError(f"unknown audit_phase: {phase!r}")
     findings, criteria = ledger.get("findings") or [], ledger.get("acceptance_criteria")
     if not criteria:
         raise ValueError("no acceptance_criteria")
@@ -289,23 +303,27 @@ def _skill_runs(activations: dict[tuple[str, str], _Activations], evidence: _Evi
 
 def _agent_runs(
     activations: dict[tuple[str, str], _Activations], labels: dict[str, set[str]], evidence: _Evidence
-) -> tuple[list[Run], int]:
-    """One run per measured child session, plus the number of delegations with no child that can be scored.
+) -> tuple[list[Run], int, set[str]]:
+    """Returns measured child runs, unscored delegation count, and known children without telemetry.
 
     A receipt names the agent but not the child session, so children are attributed only when their parent session
     delegated to one kind of agent. Parallel children and retries look the same, so retries stay unknown.
     """
     runs: list[Run] = []
     unattributed = 0
+    unmeasured_children: set[str] = set()
     for (sid, subject), entry in sorted(activations.items()):
         if not subject.startswith(_AGENT_PREFIXES) or entry.is_claude:
             continue
-        children = evidence.children(sid) if len(labels[sid]) == 1 else []
-        found = [evidence.run(subject, cid, retries=None, epoch=_first_epoch(entry)) for cid in children]
+        children = evidence.children(sid)
+        unmeasured_children.update(cid for cid in children if evidence.usage(cid) is None)
+        epochs = evidence.child_epochs(sid)
+        attributable_children = children if len(labels[sid]) == 1 else []
+        found = [evidence.run(subject, cid, retries=None, epoch=epochs.get(cid)) for cid in attributable_children]
         measured = [r for r in found if r is not None]
         runs.extend(measured)
         unattributed += not measured
-    return runs, unattributed
+    return runs, unattributed, unmeasured_children
 
 
 def _agent_labels(activations: dict[tuple[str, str], _Activations]) -> dict[str, set[str]]:
@@ -346,8 +364,9 @@ def _summarize_routes(rows: list[Row]) -> Row | None:
     if not rows:
         return None
 
-    def total(key: str) -> int:
-        return sum(v for row in rows if isinstance(v := row.get(key), int) and not isinstance(v, bool))
+    def total(key: str) -> int | None:
+        values = [v for row in rows if isinstance(v := row.get(key), int) and not isinstance(v, bool)]
+        return sum(values) if values else None
 
     return {
         "requests": len(rows),
@@ -412,7 +431,7 @@ def _recommend(cells: list[Row], min_quality: float) -> list[Row]:
             continue
         # When tiers tie on quality, start from the most expensive one, because that is the one to step down from.
         baseline = max(tiers, key=lambda c: (c["first_pass_rate"], c["mean_billed_tokens"], c["model"], c["effort"]))
-        cheaper = [c for c in tiers if _is_step_down(baseline, c, min_quality)]
+        cheaper = [c for c in tiers if c["pareto_optimal"] is True and _is_step_down(baseline, c, min_quality)]
         if cheaper and baseline["first_pass_rate"] > 0:
             best = min(
                 cheaper, key=lambda c: (c["mean_billed_tokens"], c["mean_retries"] or 0, c["model"], c["effort"])
@@ -510,11 +529,15 @@ def evaluate_models(
     evidence = _Evidence(_load_ledgers(repo_root, problems), _load_routes(routes_path, problems))
     activations = _load_activations(repo_root, skill)
     labels = _agent_labels(_load_activations(repo_root, None) if skill is not None else activations)
-    agent_runs, unattributed = _agent_runs(activations, labels, evidence)
+    agent_runs, unattributed, unmeasured_children = _agent_runs(activations, labels, evidence)
     runs = [*_skill_runs(activations, evidence), *agent_runs]
 
     unscored = {sid: e.is_claude for (sid, _subject), e in activations.items() if evidence.usage(sid) is None}
     measured = {r.session_id for r in runs}
+    external = {sid for sid, is_claude in unscored.items() if is_claude}
+    unmeasured = {sid for sid, is_claude in unscored.items() if not is_claude}
+    unmeasured.update(unmeasured_children)
+    unmeasured.difference_update(measured | external)
     routes = evidence.routes
     receipts = sum(len(e.epochs) for e in activations.values())
     problems += _missing_inputs(receipts, runs, compare)
@@ -527,8 +550,8 @@ def evaluate_models(
             "inputs": {
                 "skill_receipts": receipts,
                 "measured_sessions": len(measured),
-                "external_sessions": sum(unscored.values()),
-                "unmeasured_sessions": sum(not is_claude for is_claude in unscored.values()),
+                "external_sessions": len(external),
+                "unmeasured_sessions": len(unmeasured),
                 "unattributed_delegations": unattributed,
                 "completed_ledgers": sum(len(v) for v in evidence.ledgers.values()),
                 "route_requests": None if routes is None else sum(len(v) for v in routes.values()),

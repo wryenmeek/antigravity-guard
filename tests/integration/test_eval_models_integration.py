@@ -72,6 +72,18 @@ def test_empty_history_is_reported_and_fails_only_in_strict_mode(world: EvalWorl
     assert err == "ERROR: No matching Skill Receipts found\n"
 
 
+def test_unknown_audit_phase_fails_strict_mode(world: EvalWorld, cli: EvalCli) -> None:
+    world.run("valid", SKILL, BIG)
+    world.ledger("invalid", phase="VERIFIED_COMPLTE")
+
+    report = cli.json()
+    assert report["inputs"]["completed_ledgers"] == 1
+    assert report["problems"] == ["Unreadable Issue Audit Ledger: issue_2_audit.json"]
+    code, _out, err = cli("--strict", "--json")
+    assert code == 1
+    assert "Unreadable Issue Audit Ledger: issue_2_audit.json" in err
+
+
 def test_missing_route_log_leaves_effort_unknown(world: EvalWorld, cli: EvalCli) -> None:
     world.run("a", SKILL, BIG)
     report = cli.json()

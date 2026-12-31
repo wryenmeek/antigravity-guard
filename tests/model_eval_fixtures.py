@@ -71,12 +71,15 @@ class EvalWorld:
         path.write_text(json.dumps(data), encoding="utf-8")
         return path
 
-    def launched(self, parent: str, *children: str) -> None:
+    def launched(self, parent: str, *children: str, epochs: dict[str, float] | None = None) -> None:
         """Records in the parent's transcript that it launched the child sessions."""
         log = self.home / ".gemini" / "antigravity" / "brain" / session_uuid(parent) / ".system_generated" / "logs"
         for child in children:
             content = f'Created the following subagent:\n{{"conversationId": "{session_uuid(child)}"}}'
-            _append(log / "transcript.jsonl", {"type": "GENERIC", "status": "DONE", "content": content})
+            row: dict[str, Any] = {"type": "GENERIC", "status": "DONE", "content": content}
+            if epochs and child in epochs:
+                row["epoch"] = epochs[child]
+            _append(log / "transcript.jsonl", row)
 
     def route(self, session: str, **fields: Any) -> None:
         _append(self.routes, {"session_id": session_uuid(session), **fields})

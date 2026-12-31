@@ -3,13 +3,15 @@
 from __future__ import annotations
 
 import json
+from datetime import UTC, datetime
 from typing import Any
 
 import pytest
 
+from antigravity_guard import model_eval
 from antigravity_guard.model_eval import evaluate_models, format_model_report, parse_selector
 from tests.conftest import GitWorktreeFixture
-from tests.model_eval_fixtures import BIG, SKILL, SMALL, EvalCli, EvalWorld
+from tests.model_eval_fixtures import BIG, SKILL, SMALL, T0, EvalCli, EvalWorld, session_uuid
 from tests.model_eval_fixtures import cli as cli
 from tests.model_eval_fixtures import world as world
 
@@ -36,6 +38,15 @@ def test_first_pass_rate_follows_the_ledger(world: EvalWorld, ledger: dict[str, 
     world.run("a", SKILL, BIG, clean=None)
     world.ledger("a", **ledger)
     assert _only_cell(evaluate_models(world.repo))["first_pass_rate"] == expected
+
+
+@pytest.mark.parametrize("phase", ["COMPLETEE", 123])
+def test_unknown_ledger_phase_is_reported_as_invalid(world: EvalWorld, phase: Any) -> None:
+    world.run("valid", SKILL, BIG)
+    world.ledger("invalid", phase=phase)
+    report = evaluate_models(world.repo)
+    assert report["problems"] == ["Unreadable Issue Audit Ledger: issue_2_audit.json"]
+    assert _only_cell(report)["first_pass_rate"] == 1.0
 
 
 def test_outcome_reaches_the_session_that_launched_the_auditor(world: EvalWorld) -> None:
@@ -107,6 +118,73 @@ def test_agent_run_is_the_child_session_and_has_no_retry_count(world: EvalWorld)
     assert cell["mean_retries"] is None
 
 
+def test_agent_children_use_their_own_creation_epochs(world: EvalWorld) -> None:
+    boundary = datetime.fromtimestamp(T0, UTC).isoformat()
+    world.receipt("parent", "subagent:research", epoch=T0 - 10, tool="invoke_subagent")
+    world.telemetry("parent", BIG)
+    world.launched("parent", "before", "after", "unknown", epochs={"before": T0 - 1, "after": T0 + 1})
+    for child in ("before", "after", "unknown"):
+        world.telemetry(child, SMALL)
+
+    compared = evaluate_models(
+        world.repo,
+        compare=(parse_selector(f"..{boundary}"), parse_selector(f"{boundary}..")),
+    )["compare"]
+    entry = compared["subjects"][0]
+    assert (entry["baseline"]["runs"], entry["candidate"]["runs"]) == (1, 1)
+
+
+def test_child_creation_epochs_ignore_tool_calls_and_keep_undated_children_unknown(
+    world: EvalWorld, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    parent_id = session_uuid("parent")
+    created_id = session_uuid("created")
+    undated_id = session_uuid("undated")
+    unrelated_id = session_uuid("unrelated")
+    brain_root = world.home / ".gemini" / "antigravity" / "brain"
+    transcript = brain_root / parent_id / ".system_generated" / "logs" / "transcript.jsonl"
+    transcript.parent.mkdir(parents=True)
+    rows = [
+        {
+            "type": "GENERIC",
+            "status": "DONE",
+            "content": f'Created the following subagent:\n{{"conversationId": "{created_id}"}}',
+            "tool_calls": [{"name": "invoke_subagent", "args": {"conversationId": unrelated_id}}],
+            "epoch": T0,
+        },
+        {
+            "type": "GENERIC",
+            "status": "DONE",
+            "content": f'Created the following subagent:\n{{"conversationId": "{undated_id}"}}',
+            "tool_calls": None,
+        },
+    ]
+    transcript.write_text("".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8")
+    world.receipt("parent", "subagent:research", tool="invoke_subagent")
+    for child in ("created", "undated", "unrelated"):
+        world.telemetry(child, SMALL)
+    monkeypatch.setattr(
+        model_eval, "_discover_child_sessions", lambda _parent_ids: [created_id, undated_id, unrelated_id]
+    )
+    boundary = datetime.fromtimestamp(T0 - 1, UTC).isoformat()
+    report = evaluate_models(world.repo, compare=(parse_selector(f"..{boundary}"), parse_selector(f"{boundary}..")))
+    assert _only_cell(report)["runs"] == 3
+    entry = report["compare"]["subjects"][0]
+    assert entry["baseline"] is None
+    assert entry["candidate"]["runs"] == 1
+
+
+def test_unmeasured_child_sessions_are_counted(world: EvalWorld) -> None:
+    world.receipt("parent", "subagent:research", tool="invoke_subagent")
+    world.telemetry("parent", BIG)
+    world.launched("parent", "measured", "unmeasured")
+    world.telemetry("measured", SMALL)
+
+    report = evaluate_models(world.repo)
+    assert report["inputs"]["measured_sessions"] == 1
+    assert report["inputs"]["unmeasured_sessions"] == 1
+
+
 def test_children_of_a_session_with_two_agent_kinds_stay_unattributed(world: EvalWorld) -> None:
     for label in ("subagent:research", "workflow:pr-triage"):
         world.receipt("parent", label, tool="invoke_subagent")
@@ -117,6 +195,17 @@ def test_children_of_a_session_with_two_agent_kinds_stay_unattributed(world: Eva
         report = evaluate_models(world.repo, skill=skill)
         assert report["cells"] == []
         assert report["inputs"]["unattributed_delegations"] == (2 if skill is None else 1)
+
+
+def test_unmeasured_child_is_deduplicated_when_agent_kind_is_ambiguous(world: EvalWorld) -> None:
+    for label in ("subagent:research", "workflow:pr-triage"):
+        world.receipt("parent", label, tool="invoke_subagent")
+    world.telemetry("parent", BIG)
+    world.launched("parent", "unmeasured")
+
+    inputs = evaluate_models(world.repo)["inputs"]
+    assert inputs["unmeasured_sessions"] == 1
+    assert inputs["unattributed_delegations"] == 2
 
 
 def test_skill_filter_accepts_either_separator(world: EvalWorld) -> None:
@@ -184,6 +273,17 @@ def test_better_quality_and_lower_cost_are_both_pareto_optimal(world: EvalWorld)
     assert ranks == {BIG: True, SMALL: True, "gemini-4-helium": False}
 
 
+def test_recommendation_skips_dominated_candidate_before_tie_break(world: EvalWorld) -> None:
+    _tier(world, "baseline", BIG, 10, 10, uncached=10_000, turns=2)
+    _tier(world, "dominated", "a-dominated", 9, 10, uncached=500, turns=2)
+    _tier(world, "dominator", "z-dominator", 19, 20, uncached=1_000)
+
+    report = evaluate_models(world.repo, min_quality=0.9)
+    ranks = {c["model"]: c["pareto_optimal"] for c in report["cells"]}
+    assert ranks["a-dominated"] is False
+    assert report["recommendations"][0]["candidate"]["model"] == "z-dominator"
+
+
 def test_cheaper_tier_with_more_turns_is_not_recommended(world: EvalWorld) -> None:
     world.run("big", SKILL, BIG, uncached=9_000)
     world.run("small", SKILL, SMALL, uncached=1_000, turns=2)
@@ -211,6 +311,25 @@ def test_route_lines_without_a_session_are_reported(world: EvalWorld) -> None:
     report = evaluate_models(world.repo, routes_path=world.routes)
     assert report["problems"] == ["3 line(s) of the router request log have no usable session ID"]
     assert report["inputs"]["route_requests"] == 0
+
+
+def test_route_totals_stay_unknown_without_valid_integer_measurements(world: EvalWorld) -> None:
+    world.run("a", SKILL, BIG)
+    world.route("a", effort="high", cache_read_input_tokens=None, reasoning_tokens=True)
+    world.route("a", effort="high", cache_read_input_tokens="9", reasoning_tokens=1.5)
+
+    routes = _only_cell(evaluate_models(world.repo, routes_path=world.routes))["routes"]
+    assert routes["cache_read_input_tokens"] is None
+    assert routes["reasoning_tokens"] is None
+
+
+def test_route_totals_preserve_measured_zero(world: EvalWorld) -> None:
+    world.run("a", SKILL, BIG)
+    world.route("a", effort="high", cache_read_input_tokens=0, reasoning_tokens=0)
+
+    routes = _only_cell(evaluate_models(world.repo, routes_path=world.routes))["routes"]
+    assert routes["cache_read_input_tokens"] == 0
+    assert routes["reasoning_tokens"] == 0
 
 
 def test_routes_auto_discovers_env_var(world: EvalWorld, monkeypatch: pytest.MonkeyPatch) -> None:
