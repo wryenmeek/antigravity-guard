@@ -26,7 +26,12 @@ def _check(job_id: int, name: str = "build", conclusion: str = "FAILURE") -> dic
 REPLIES: dict[str, Any] = {
     "repos/o/r/actions/jobs/1": {"id": 1, "steps": []},
     "repos/o/r/check-runs/1/annotations": [{"message": BUDGET + "\n"}, {"message": BUDGET}, {"message": ""}],
-    "repos/o/r/actions/jobs/2": {"id": 2, "steps": [{"name": "test", "conclusion": "failure"}]},
+    "repos/o/r/actions/jobs/2": {
+        "id": 2,
+        "runner_id": 12,
+        "runner_name": "ubuntu-22.04",
+        "steps": [{"name": "test", "conclusion": "failure"}],
+    },
     "repos/o/r/actions/jobs/3": {"id": 3, "steps": []},
     "repos/o/r/check-runs/3/annotations": [],
 }
@@ -54,6 +59,145 @@ def test_find_not_started_checks_reports_annotations_of_zero_step_jobs() -> None
     assert "repos/o/r/check-runs/2/annotations" not in calls
 
 
+def test_inspect_actions_job_reports_runner_and_step_failures() -> None:
+    calls: list[str] = []
+    with patch("subprocess.run", side_effect=lambda cmd, **_kw: _gh(cmd, calls)):
+        inspection = github.inspect_actions_job("o/r", JOB_URL.format(2))
+
+    assert inspection is not None
+    assert inspection.runner == "ubuntu-22.04"
+    assert inspection.steps == ("test: failure",)
+    assert inspection.annotations == ()
+    assert "repos/o/r/check-runs/2/annotations" not in calls
+
+
+def test_get_check_runs_for_sha_filters_records_to_the_pinned_sha() -> None:
+    head_sha = "a" * 40
+    other_sha = "b" * 40
+    pages = [
+        {
+            "check_runs": [
+                {"id": 1, "head_sha": head_sha},
+                {"id": 2, "head_sha": other_sha},
+            ]
+        },
+        {"check_runs": [{"id": 3, "head_sha": head_sha}]},
+    ]
+    with patch.object(github, "run_gh_json", return_value=pages) as request:
+        runs = github.get_check_runs_for_sha("o/r", head_sha)
+
+    assert [run["id"] for run in runs] == [1, 3]
+    assert request.call_args.args[0] == [
+        "gh",
+        "api",
+        "--paginate",
+        "--slurp",
+        f"repos/o/r/commits/{head_sha}/check-runs?per_page=100",
+    ]
+
+
+def test_check_run_history_keeps_older_failure_and_marks_latest_same_head_result() -> None:
+    head_sha = "a" * 40
+    runs = [
+        {
+            "id": 1,
+            "name": "Package",
+            "app": {"id": 15368},
+            "head_sha": head_sha,
+            "status": "completed",
+            "conclusion": "failure",
+            "started_at": "2026-12-29T10:00:00Z",
+            "completed_at": "2026-12-29T10:20:00Z",
+        },
+        {
+            "id": 2,
+            "name": "Package",
+            "app": {"id": 15368},
+            "head_sha": head_sha,
+            "status": "completed",
+            "conclusion": "success",
+            "started_at": "2026-12-29T10:05:00Z",
+            "completed_at": "2026-12-29T10:06:00Z",
+            "runner": "ubuntu-latest",
+            "step_count": 3,
+        },
+        {
+            "id": 3,
+            "name": "Package",
+            "app": {"id": 15368},
+            "head_sha": "b" * 40,
+            "status": "completed",
+            "conclusion": "failure",
+        },
+    ]
+
+    history = wf.summarize_check_run_history(runs, head_sha)
+
+    assert len(history) == 2
+    assert history[0]["conclusion"] == "failure"
+    assert history[0]["latest"] is False
+    assert history[0]["superseded_by"] == "success"
+    assert history[1]["conclusion"] == "success"
+    assert history[1]["latest"] is True
+
+
+def test_latest_check_run_replaces_only_matching_rollup_identity() -> None:
+    head_sha = "a" * 40
+    pr = {
+        "number": 5,
+        "title": "Add x",
+        "author": {"login": "a"},
+        "headRefName": "x",
+        "headRefOid": head_sha,
+        "baseRefName": "main",
+        "isDraft": False,
+        "statusCheckRollup": [
+            {"__typename": "StatusContext", "context": "Package", "state": "FAILURE"},
+            {
+                "__typename": "CheckRun",
+                "name": "Package",
+                "app": {"id": 15368},
+                "status": "COMPLETED",
+                "conclusion": "FAILURE",
+            },
+            {
+                "__typename": "CheckRun",
+                "name": "Package",
+                "app": {"id": 789},
+                "status": "COMPLETED",
+                "conclusion": "FAILURE",
+            },
+        ],
+    }
+    runs = [
+        {
+            "id": 1,
+            "name": "Package",
+            "app": {"id": 15368},
+            "head_sha": head_sha,
+            "status": "completed",
+            "conclusion": "success",
+        },
+    ]
+
+    def fake(cmd: list[str], **_kw: object) -> subprocess.CompletedProcess[str]:
+        if cmd[1:3] == ["pr", "list"]:
+            return subprocess.CompletedProcess(cmd, 0, json.dumps([pr]), "")
+        if cmd[1:3] == ["pr", "view"]:
+            return subprocess.CompletedProcess(cmd, 0, json.dumps({"files": [], "reviews": [], "comments": []}), "")
+        if cmd[1:3] == ["api", "--paginate"]:
+            return subprocess.CompletedProcess(cmd, 0, json.dumps([{"check_runs": runs}]), "")
+        return _gh(cmd)
+
+    with patch("subprocess.run", side_effect=fake):
+        prs, errors = wf.fetch_open_prs_parallel(["o/r"])
+
+    assert not errors
+    assert prs[0]["ci_status"] == "failing (2 failed, 1 ok)"
+    assert prs[0]["failed_checks"] == ["Package", "Package"]
+    assert {item["app_id"] for item in prs[0]["check_run_history"]} == {"15368"}
+
+
 def test_find_not_started_checks_skips_what_it_cannot_read() -> None:
     legacy_status = {"context": "legacy/ci", "state": "FAILURE", "targetUrl": "https://ci.example.com/1"}
     with patch("subprocess.run", side_effect=lambda cmd, **_kw: _gh(cmd)):
@@ -79,43 +223,81 @@ def test_fetch_not_started_checks_reads_only_failed_checks() -> None:
         assert wf.fetch_not_started_checks("o/r", 5) == []
 
 
-def test_pr_triage_shows_why_a_check_did_not_start(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+def test_pr_triage_marks_older_zero_step_budget_failure_superseded_by_success(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    head_sha = "a" * 40
     pr = {
         "number": 5,
         "title": "Add x",
         "author": {"login": "a"},
         "headRefName": "x",
+        "headRefOid": head_sha,
         "baseRefName": "main",
         "isDraft": False,
-        "statusCheckRollup": [_check(1), _check(2, "test")],
+        "statusCheckRollup": [_check(1, name="Package")],
     }
-    prompts: list[str] = []
+    same_head_runs = [
+        {
+            "id": 1,
+            "name": "Package",
+            "app": {"id": 15368},
+            "head_sha": head_sha,
+            "status": "completed",
+            "conclusion": "failure",
+            "started_at": "2026-12-29T10:00:00Z",
+            "completed_at": "2026-12-29T10:00:05Z",
+            "details_url": JOB_URL.format(1),
+        },
+        {
+            "id": 2,
+            "name": "Package",
+            "app": {"id": 15368},
+            "head_sha": head_sha,
+            "status": "completed",
+            "conclusion": "success",
+            "started_at": "2026-12-29T10:05:00Z",
+            "completed_at": "2026-12-29T10:06:00Z",
+            "details_url": JOB_URL.format(2),
+        },
+    ]
 
     def reply(_role: str, prompt: str) -> dict[str, Any]:
-        prompts.append(prompt)
+        snapshot = json.loads(prompt.split("```json\n", 1)[1].split("\n```", 1)[0])
+        assert snapshot["ci_status"] == "passing (1)"
         return {
             "repo": "o/r",
             "number": 5,
             "title": "Add x",
             "ci_status": "failing",
             "review_status": "NONE",
-            "priority": "high",
-            "recommended_action": "fix-ci",
-            "blockers": ["a | b"],
+            "priority": "medium",
+            "recommended_action": "needs-review",
+            "blockers": [],
         }
 
     class Triage(WorkflowRun):
         def gh(self, cmd: list[str]) -> subprocess.CompletedProcess[str]:
             if cmd[1:3] == ["pr", "list"]:
                 return subprocess.CompletedProcess(cmd, 0, json.dumps([pr]), "")
+            if cmd[1:3] == ["api", "--paginate"]:
+                return subprocess.CompletedProcess(cmd, 0, json.dumps([{"check_runs": same_head_runs}]), "")
             return _gh(cmd)
 
     Triage("pr-triage", make_repo(tmp_path), reply).execute({"repos": ["o/r"]})
-    out = capsys.readouterr().out
-    assert f"build did not start: {BUDGET}; a \\| b" in out
-    assert "test did not start" not in out
-    assert BUDGET in prompts[0]
-    assert "failed_check_items" not in prompts[0]
+    report = capsys.readouterr().out
+    assert f"at `{head_sha}`" in report
+    assert "`Package`: failure" in report
+    assert "(app 15368)" in report
+    assert "at 2026-12-29T10:00:05Z" in report
+    assert "superseded by latest success" in report
+    assert "runner not allocated, 0 steps" in report
+    assert BUDGET in report
+    assert "`Package`: success" in report
+    assert "latest applicable result" in report
+    assert "passing (1)" in report
+    assert "rerun" not in report.lower()
+    assert "debug" not in report.lower()
 
 
 def test_fetch_open_prs_parallel_strips_failed_check_items() -> None:
@@ -124,6 +306,7 @@ def test_fetch_open_prs_parallel_strips_failed_check_items() -> None:
         "title": "Add x",
         "author": {"login": "a"},
         "headRefName": "x",
+        "headRefOid": "a" * 40,
         "baseRefName": "main",
         "isDraft": False,
         "statusCheckRollup": [_check(1)],
@@ -134,6 +317,28 @@ def test_fetch_open_prs_parallel_strips_failed_check_items() -> None:
             return subprocess.CompletedProcess(cmd, 0, json.dumps([pr]), "")
         if cmd[1:3] == ["pr", "view"]:
             return subprocess.CompletedProcess(cmd, 0, json.dumps({"files": [], "reviews": [], "comments": []}), "")
+        if cmd[1:3] == ["api", "--paginate"]:
+            return subprocess.CompletedProcess(
+                cmd,
+                0,
+                json.dumps(
+                    [
+                        {
+                            "check_runs": [
+                                {
+                                    "id": 1,
+                                    "name": "build",
+                                    "head_sha": pr["headRefOid"],
+                                    "status": "completed",
+                                    "conclusion": "failure",
+                                    "details_url": JOB_URL.format(1),
+                                }
+                            ]
+                        }
+                    ]
+                ),
+                "",
+            )
         return _gh(cmd)
 
     with patch("subprocess.run", side_effect=fake):

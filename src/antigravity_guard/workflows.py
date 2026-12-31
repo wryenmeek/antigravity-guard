@@ -38,7 +38,7 @@ LIGHT_REVIEW_SKILLS: frozenset[str] = frozenset(
 )
 
 _PR_LIST_FIELDS = (
-    "number,title,author,headRefName,baseRefName,isDraft,"
+    "number,title,author,headRefName,headRefOid,baseRefName,isDraft,"
     "updatedAt,url,reviewDecision,statusCheckRollup,mergeStateStatus"
 )
 _PR_DETAIL_FIELDS = "files,reviews,comments"
@@ -142,6 +142,189 @@ def _failed_check_items(checks: list[dict[str, Any]] | None) -> list[dict[str, A
     return [item for item in checks or [] if _classify_check_item(item)[0] == "failed"]
 
 
+def _check_run_order(run: dict[str, Any]) -> tuple[float, int]:
+    value = run.get("started_at") or run.get("created_at")
+    try:
+        parsed = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=UTC)
+        timestamp = parsed.timestamp()
+    except (TypeError, ValueError, OverflowError):
+        timestamp = float("-inf")
+    try:
+        run_id = int(run.get("id") or 0)
+    except (TypeError, ValueError):
+        run_id = 0
+    return timestamp, run_id
+
+
+def _check_run_identity(run: dict[str, Any]) -> tuple[str, str]:
+    app = run.get("app")
+    app_id = run.get("app_id") or (
+        (app.get("id") or app.get("slug") or app.get("name")) if isinstance(app, dict) else None
+    )
+    return str(app_id or ""), str(run.get("name") or "check")
+
+
+def summarize_check_run_history(check_runs: list[dict[str, Any]], head_sha: str) -> list[dict[str, Any]]:
+    """Keep exact-head check history and mark the newest run for each check name and app."""
+    exact_runs = [run for run in check_runs if run.get("head_sha") == head_sha]
+    latest_by_identity: dict[tuple[str, str], dict[str, Any]] = {}
+    for run in exact_runs:
+        identity = _check_run_identity(run)
+        latest = latest_by_identity.get(identity)
+        if latest is None or _check_run_order(run) > _check_run_order(latest):
+            latest_by_identity[identity] = run
+
+    history: list[dict[str, Any]] = []
+    for run in sorted(exact_runs, key=_check_run_order):
+        latest = latest_by_identity[_check_run_identity(run)]
+        latest_result = str(latest.get("conclusion") or latest.get("status") or "unknown").lower()
+        history_item: dict[str, Any] = {
+            "id": run.get("id"),
+            "name": str(run.get("name") or "check"),
+            "app_id": _check_run_identity(run)[0],
+            "head_sha": head_sha,
+            "status": str(run.get("status") or "unknown").lower(),
+            "conclusion": str(run.get("conclusion") or "").lower(),
+            "started_at": str(run.get("started_at") or ""),
+            "completed_at": str(run.get("completed_at") or ""),
+            "details_url": str(run.get("details_url") or ""),
+            "latest": run is latest,
+            "superseded_by": "" if run is latest else latest_result,
+        }
+        history.append(history_item)
+    return history
+
+
+def _check_rollup_with_latest_runs(
+    check_rollup: list[dict[str, Any]] | None, history: list[dict[str, Any]]
+) -> list[dict[str, Any]]:
+    latest_by_identity: dict[tuple[str, str], dict[str, Any]] = {}
+    history_by_id: dict[str, tuple[str, str]] = {}
+    history_by_url: dict[str, tuple[str, str]] = {}
+    for run in history:
+        identity = _check_run_identity(run)
+        if run.get("id") is not None:
+            history_by_id[str(run["id"])] = identity
+        if run.get("details_url"):
+            history_by_url[str(run["details_url"])] = identity
+        if run["latest"]:
+            latest_by_identity[identity] = run
+
+    merged: list[dict[str, Any]] = []
+    represented: set[tuple[str, str]] = set()
+    for check in check_rollup or []:
+        identity = _check_run_identity_from_rollup(check, history_by_id, history_by_url)
+        run = latest_by_identity.get(identity) if identity is not None else None
+        if run is None:
+            merged.append(check)
+            continue
+        identity = _check_run_identity(run)
+        represented.add(identity)
+        merged.append({**check, "status": run["status"], "conclusion": run["conclusion"]})
+    for identity, run in latest_by_identity.items():
+        if identity not in represented:
+            merged.append(
+                {
+                    "name": run["name"],
+                    "app_id": run["app_id"],
+                    "status": run["status"],
+                    "conclusion": run["conclusion"],
+                }
+            )
+    return merged
+
+
+def _check_run_identity_from_rollup(
+    check: dict[str, Any],
+    history_by_id: dict[str, tuple[str, str]],
+    history_by_url: dict[str, tuple[str, str]],
+) -> tuple[str, str] | None:
+    if check.get("__typename") == "StatusContext":
+        return None
+    name = str(check.get("name") or "")
+    if not name:
+        return None
+
+    evidence = _rollup_check_run_identity_evidence(check, history_by_id, history_by_url, name)
+    if not evidence or any(identity[1] != name for identity in evidence):
+        return None
+    identity = evidence[0]
+    return identity if all(candidate == identity for candidate in evidence) else None
+
+
+def _rollup_check_run_identity_evidence(
+    check: dict[str, Any],
+    history_by_id: dict[str, tuple[str, str]],
+    history_by_url: dict[str, tuple[str, str]],
+    name: str,
+) -> list[tuple[str, str]]:
+    evidence: list[tuple[str, str]] = []
+    app = check.get("app")
+    app_id = (app.get("id") or app.get("slug") or app.get("name")) if isinstance(app, dict) else None
+    if app_id:
+        evidence.append((str(app_id), name))
+    database_id = check.get("databaseId")
+    if database_id is None and isinstance(check.get("id"), int):
+        database_id = check["id"]
+    if database_id is not None and str(database_id) in history_by_id:
+        evidence.append(history_by_id[str(database_id)])
+    details_url = check.get("detailsUrl") or check.get("details_url")
+    if details_url and str(details_url) in history_by_url:
+        evidence.append(history_by_url[str(details_url)])
+    return evidence
+
+
+def _inspect_failed_check_runs(
+    repo_slug: str, runs: list[dict[str, Any]], *, timeout_sec: int
+) -> tuple[dict[int, github.ActionsJobInspection], dict[int, str]]:
+    failed_runs = sorted(_failed_check_items(runs), key=_check_run_order, reverse=True)
+    inspections: dict[int, github.ActionsJobInspection] = {}
+    inspection_errors: dict[int, str] = {}
+    for run in failed_runs[:25]:
+        details_url = str(run.get("details_url") or "")
+        if not details_url:
+            continue
+        try:
+            inspection = github.inspect_actions_job(repo_slug, details_url, timeout=timeout_sec)
+        except RuntimeError as exc:
+            inspection_errors[int(run["id"])] = str(exc)
+            continue
+        if inspection is not None:
+            inspections[inspection.check_run_id] = inspection
+    return inspections, inspection_errors
+
+
+def fetch_exact_head_check_history(
+    repo_slug: str, head_sha: str, *, timeout_sec: int = 15
+) -> tuple[list[dict[str, Any]], str | None]:
+    """Fetch and annotate check runs for one pinned head SHA."""
+    try:
+        runs = github.get_check_runs_for_sha(repo_slug, head_sha, timeout=timeout_sec)
+    except (RuntimeError, ValueError) as exc:
+        return [], str(exc)
+
+    history = summarize_check_run_history(runs, head_sha)
+    inspections, inspection_errors = _inspect_failed_check_runs(repo_slug, runs, timeout_sec=timeout_sec)
+    for item in history:
+        try:
+            check_run_id = int(item["id"])
+        except (TypeError, ValueError):
+            continue
+        inspection = inspections.get(check_run_id)
+        if inspection is not None:
+            item["runner"] = inspection.runner
+            item["steps"] = list(inspection.steps)
+            item["step_count"] = len(inspection.steps)
+            if not inspection.steps:
+                item["not_started_reason"] = " ".join(inspection.annotations) or "GitHub gives no reason"
+                item["annotation_error"] = inspection.annotation_error
+        if check_run_id in inspection_errors:
+            item["job_inspection_error"] = inspection_errors[check_run_id]
+    return history, None
+
+
 def fetch_not_started_checks(repo_slug: str, pr_number: int, *, timeout_sec: int = 15) -> list[github.NotStartedCheck]:
     """Find a PR's failed checks that ran no step. Best effort: returns `[]` when GitHub cannot be read."""
     cmd = ["gh", "pr", "view", str(pr_number), "--repo", repo_slug, "--json", "statusCheckRollup"]
@@ -162,10 +345,12 @@ def _normalize_pr(repo_slug: str, pr: dict[str, Any]) -> dict[str, Any]:
         "title": pr.get("title", ""),
         "author": author.get("login", "unknown"),
         "head": pr.get("headRefName", ""),
+        "head_sha": pr.get("headRefOid", ""),
         "base": pr.get("baseRefName", ""),
         "is_draft": bool(pr.get("isDraft", False)),
         "updated_at": pr.get("updatedAt", ""),
         "url": pr.get("url", ""),
+        "status_check_rollup": pr.get("statusCheckRollup") or [],
         "review_decision": pr.get("reviewDecision") or "NONE",
         "merge_state": pr.get("mergeStateStatus") or "UNKNOWN",
         "ci_status": ci_status,
@@ -237,11 +422,36 @@ def fetch_pr_details(repo_slug: str, pr_number: int, *, timeout_sec: int = 20) -
 
 
 def _fetch_details_and_check_reasons(pr: dict[str, Any]) -> dict[str, Any]:
-    not_started = github.find_not_started_checks(pr["repo"], pr.get("failed_check_items", []))
+    history: list[dict[str, Any]] = []
+    history_error: str | None = None
+    not_started: list[str] = []
+    head_sha = pr.get("head_sha")
+    if head_sha:
+        history, history_error = fetch_exact_head_check_history(pr["repo"], head_sha)
+        latest_runs = [run for run in history if run["latest"]]
+        if history and not history_error:
+            check_rollup = _check_rollup_with_latest_runs(pr.get("status_check_rollup"), history)
+            ci_status, failed_checks = summarize_check_rollup(check_rollup)
+            pr["ci_status"] = ci_status
+            pr["failed_checks"] = failed_checks
+            not_started = [
+                f"{run['name']} did not start: {run['not_started_reason']}"
+                for run in latest_runs
+                if run.get("not_started_reason")
+            ]
+        elif not history and pr.get("status_check_rollup"):
+            history_error = "No check runs were found for the pinned head SHA; status contexts are retained."
+    elif pr.get("status_check_rollup"):
+        history_error = "PR head SHA is not available; exact-head check history was not read."
+
     pr.pop("failed_check_items", None)
+    pr.pop("status_check_rollup", None)
     return {
         **fetch_pr_details(pr["repo"], int(pr["number"])),
-        "not_started_checks": [check.summary for check in not_started],
+        "head_sha": head_sha or "",
+        "check_run_history": history,
+        "check_run_history_error": history_error or "",
+        "not_started_checks": not_started,
     }
 
 
@@ -628,6 +838,55 @@ def lint_issue_batch_inproc(
     return by_issue
 
 
+def _format_check_run_history(run: dict[str, Any], prefix: str) -> str:
+    result = str(run.get("conclusion") or run.get("status") or "unknown").lower()
+    applicability = (
+        "latest applicable result"
+        if run.get("latest")
+        else f"superseded by latest {run.get('superseded_by') or 'result'}"
+    )
+    detail = f"{prefix}: `{run.get('name', 'check')}`: {result}"
+    if run.get("app_id"):
+        detail += f" (app {run['app_id']})"
+    timestamp = run.get("completed_at") or run.get("started_at")
+    if timestamp:
+        detail += f" at {timestamp}"
+    detail += f" ({applicability})"
+    runner = run.get("runner")
+    if runner or "step_count" in run:
+        detail += f"; runner {runner or 'unknown'}, {run.get('step_count', 0)} steps"
+    steps = run.get("steps") or []
+    if steps:
+        detail += "; " + ", ".join(str(step) for step in steps)
+    reason = str(run.get("not_started_reason") or "")
+    if reason:
+        detail += f"; zero-step annotation: {reason}"
+    annotation_error = str(run.get("annotation_error") or "")
+    if annotation_error:
+        detail += f"; annotations unavailable: {annotation_error}"
+    job_error = str(run.get("job_inspection_error") or "")
+    if job_error:
+        detail += f"; job details unavailable: {job_error}"
+    return detail.replace("|", r"\|")
+
+
+def _append_check_run_history(lines: list[str], results: list[dict[str, Any]]) -> None:
+    history_items = [item for item in results if item.get("check_run_history") or item.get("check_run_history_error")]
+    if not history_items:
+        return
+    lines.extend(["", "**Exact-head CI history:**"])
+    for item in history_items:
+        head_sha = str(item.get("head_sha") or "")
+        prefix = f"- `{item.get('repo', '?')}#{item.get('number', '?')}`"
+        if head_sha:
+            prefix += f" at `{head_sha}`"
+        error = str(item.get("check_run_history_error") or "")
+        if error:
+            escaped_error = error.replace("|", "\\|")
+            lines.append(f"{prefix}: exact-head check history unavailable: {escaped_error}")
+        lines.extend(_format_check_run_history(run, prefix) for run in item.get("check_run_history") or [])
+
+
 def format_pr_triage_markdown(
     results: list[dict[str, Any]],
     *,
@@ -654,6 +913,7 @@ def format_pr_triage_markdown(
             f"{item.get('ci_status', '?')} | {item.get('review_status', '?')} | "
             f"{item.get('recommended_action', '?')} | {blockers} |"
         )
+    _append_check_run_history(lines, results)
     if repo_errors:
         lines.append("")
         lines.append("**Repo discovery warnings:**")
