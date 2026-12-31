@@ -16,6 +16,7 @@ from antigravity_guard.github import (
     fetch_blocked_by_via_gh,
     fetch_issue_via_gh,
     get_repo_owner_and_name,
+    run_gh,
 )
 from antigravity_guard.skill_receipts import (
     _pattern_matches,
@@ -198,13 +199,10 @@ def _fetch_blocked_by_via_gh(issue_num: int, repo_root: Path, repo_slug: str | N
     """Fetches native GitHub `blocked_by` issue numbers via `gh api`, returning None if unavailable."""
     if not repo_slug:
         return None
-    res = subprocess.run(
-        ["gh", "api", f"repos/{repo_slug}/issues/{issue_num}/dependencies/blocked_by?per_page=100"],
-        cwd=str(repo_root),
-        capture_output=True,
-        text=True,
+    res = run_gh(
+        ["api", f"repos/{repo_slug}/issues/{issue_num}/dependencies/blocked_by?per_page=100"],
+        cwd=repo_root,
         timeout=15,
-        check=False,
         env=_git.clean_env(),
     )
     if res.returncode != 0:

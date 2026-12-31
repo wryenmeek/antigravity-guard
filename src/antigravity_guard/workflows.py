@@ -932,7 +932,6 @@ def write_issue_audit_ledger(
     return ledger_path
 
 
-_NEXT_HEADING_RE = re.compile(r"(?m)^#{1,6}\s")
 _CLOSING_REF_RE = re.compile(
     r"\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?)\s*:?\s+(?=(?:[\w.-]+/[\w.-]+)?#\d|GH-\d|https?://\S+/issues/\d)",
     re.IGNORECASE,
@@ -946,7 +945,7 @@ def _issue_acceptance_criteria(issue_body: str) -> list[tuple[str, bool]]:
     section = issue_lint._AC_SEC_RE.search(issue_body or "")
     if section is None:
         return []
-    main_section = _NEXT_HEADING_RE.split(section.group(1), maxsplit=1)[0]
+    main_section = issue_lint._SKILL_CRITERIA_SEC_RE.sub("", section.group(1))
     criteria: list[list[Any]] = []
     last_item: list[Any] | None = None
     for line in main_section.splitlines():
@@ -960,7 +959,9 @@ def _issue_acceptance_criteria(issue_body: str) -> list[tuple[str, bool]]:
                 ]
             )
             last_item = criteria[-1]
-        elif line.strip() and last_item is not None and _is_checklist_continuation(line, last_item[2]):
+        elif not line.strip():
+            continue
+        elif last_item is not None and _is_checklist_continuation(line, last_item[2]):
             last_item[0] = f"{last_item[0]} {line.strip()}"
         else:
             last_item = None
@@ -1045,7 +1046,7 @@ def issue_remaining_work(issue_body: str, ac_result: dict[str, Any]) -> list[str
     Fails closed: missing or ambiguous audit data is reported as remaining work, so the PR does not close the issue.
     """
     listed = ac_result.get("remaining_work")
-    is_stated = isinstance(listed, list) and ac_result.get("issue_complete") is True
+    is_stated = isinstance(listed, list) and not listed and ac_result.get("issue_complete") is True
     remaining = [str(item).strip() for item in listed if str(item).strip()] if isinstance(listed, list) else []
     criteria = ac_result.get("acceptance_criteria")
     remaining.extend(_audit_criterion_status_errors(criteria))
@@ -1224,8 +1225,11 @@ def commit_push_and_open_pr(
 
     `remaining_work` comes from `issue_remaining_work`. Only an empty list writes `Closes #<N>`; a non-empty list,
     or `None` (completeness unknown), writes `Part of #<N>` in the commit message and the PR body.
+    A supplied `ledger_rel` is rejected before Git operations unless completion is explicit.
     """
     _validate_ship_inputs(branch, base_branch, session_id)
+    if ledger_rel and remaining_work != []:
+        raise RuntimeError("Refusing to commit an issue audit ledger for incomplete or unspecified issue completion.")
     committed_ledger_rel: str | None = None
     if ledger_rel:
         is_ignored = _run_git_cmd(worktree_path, "check-ignore", "-q", "--", ledger_rel, timeout_sec=10).returncode == 0

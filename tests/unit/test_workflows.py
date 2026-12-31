@@ -754,6 +754,30 @@ def test_commit_push_and_open_pr_partial_or_unknown_work_is_part_of(
     assert note[-1].endswith(last_item)
 
 
+@pytest.mark.parametrize("remaining_work", [None, ["unfinished work"], ["  "]])
+def test_commit_push_and_open_pr_rejects_ledger_for_incomplete_issue(
+    tmp_path: Path, remaining_work: list[str] | None
+) -> None:
+    with (
+        patch("subprocess.run") as run,
+        pytest.raises(RuntimeError, match="audit ledger.*incomplete or unspecified"),
+    ):
+        wf.commit_push_and_open_pr(
+            tmp_path,
+            repo_slug="o/r",
+            issue={"number": 42, "title": "t"},
+            branch="feat/issue-42-t",
+            base_branch="main",
+            session_id="aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee",
+            validated_skills=[],
+            summary_bullets=[],
+            ledger_rel=".infigraph/reviews/issue_42_audit.json",
+            remaining_work=remaining_work,
+            post_telemetry=False,
+        )
+    run.assert_not_called()
+
+
 def test_commit_push_and_open_pr_skips_gitignored_ledger_in_real_repo(tmp_path: Path) -> None:
     repo = tmp_path / "repo"
     repo.mkdir()
@@ -809,6 +833,7 @@ def test_commit_push_and_open_pr_skips_gitignored_ledger_in_real_repo(tmp_path: 
             validated_skills=["ce-code-review"],
             summary_bullets=["Updated run()"],
             ledger_rel=ledger_rel,
+            remaining_work=[],
             post_telemetry=True,
         )
 
@@ -856,6 +881,7 @@ def test_commit_push_and_open_pr_fail_closed_and_telemetry_fallback(
             validated_skills=["tdd"],
             summary_bullets=["Changed"],
             ledger_rel=".infigraph/reviews/issue_42_audit.json",
+            remaining_work=[],
         )
 
 

@@ -103,6 +103,7 @@ def test_complete_audit_closes_the_issue_and_writes_the_ledger(repo: Path, capsy
     ("audit", "note"),
     [
         (_audit(issue_complete=False, remaining_work=["Wire the CLI"]), "Wire the CLI"),
+        (_audit(remaining_work=["  "]), "did not state whether the issue is complete"),
         (_audit(remaining_work=["Closes #42 later"]), "Closes issue #42 later"),
         (_audit(acceptance_criteria=[_criterion(1)]), "covers 1 of the 2 open acceptance criteria"),
         (_audit(acceptance_criteria=[_criterion(1), _criterion(1)]), "does not uniquely match"),
@@ -143,13 +144,49 @@ def test_unimplemented_criterion_still_blocks_the_pr(repo: Path, capsys: pytest.
 
 
 def test_multiline_issue_criterion_must_match_in_full(repo: Path, capsys: pytest.CaptureFixture[str]) -> None:
-    body = "## Acceptance criteria\n\n- [ ] Add endpoint\n  that rejects invalid tokens\n"
+    body = "## Acceptance criteria\n\n- [ ] Add endpoint\n\n  that rejects invalid tokens\n"
     audit = _audit(acceptance_criteria=[_criterion(1, description="Add endpoint")])
     run = ImplementRun(repo, [audit], issue_body=body)
     run.execute()
 
     assert "\nPart of #42\n" in run.pr_body
     assert "Add endpoint" in run.pr_body
+    assert "Issue left open" in capsys.readouterr().out
+
+
+def test_full_multiline_issue_criterion_can_close_the_issue(repo: Path) -> None:
+    body = "## Acceptance criteria\n\n- [ ] Add endpoint\n\n  that rejects invalid tokens\n"
+    audit = _audit(acceptance_criteria=[_criterion(1, description="Add endpoint that rejects invalid tokens")])
+    run = ImplementRun(repo, [audit], issue_body=body)
+    run.execute()
+
+    assert "\nCloses #42\n" in run.pr_body
+    assert "issue_42_audit.json" in run.pr_body
+
+
+def test_nested_acceptance_sections_are_audited_except_skill_review_criteria(
+    repo: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    body = """## Acceptance Criteria
+
+- [ ] Add endpoint
+
+### Security
+- [ ] Reject invalid tokens
+
+### Skill Review Criteria
+- [ ] Run `tdd` review
+
+### Validation
+- [ ] Add regression tests
+"""
+    audit = _audit(acceptance_criteria=[_criterion(1, description="Add endpoint")])
+    run = ImplementRun(repo, [audit], issue_body=body)
+    run.execute()
+
+    assert "\nPart of #42\n" in run.pr_body
+    assert "covers 1 of the 3 open acceptance criteria" in run.pr_body
+    assert "Run `tdd` review" not in run.pr_body
     assert "Issue left open" in capsys.readouterr().out
 
 
