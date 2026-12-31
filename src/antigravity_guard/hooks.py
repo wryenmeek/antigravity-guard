@@ -792,6 +792,14 @@ def _check_pr_issue_audits(
                 f"Could not read the body and commits of PR #{pr_num}, so the issues that it closes are unknown: {exc}"
             ),
         }
+    if not head_sha:
+        return {
+            "decision": "deny",
+            "reason": (
+                f"[ANTIGRAVITY ISSUE MERGE GUARD BLOCKED]\n"
+                f"Could not resolve the head commit of PR #{pr_num}; issue audit ledgers cannot be checked safely."
+            ),
+        }
     denial = _check_merge_issue_audits(repo_root, payload, closing_text=f"{text}\n{merge_text}", pr_head=head_sha)
     if denial is not None:
         denial["reason"] += (

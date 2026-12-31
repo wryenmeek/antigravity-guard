@@ -43,6 +43,20 @@ def run_git(repo_dir: str | Path, *args: str, timeout: int = 10) -> subprocess.C
         return None
 
 
+def run_git_bytes(repo_dir: str | Path, *args: str, timeout: int = 10) -> subprocess.CompletedProcess[bytes] | None:
+    """Execute a git subcommand and preserve its output as bytes."""
+    try:
+        return subprocess.run(
+            ["git", "-C", str(repo_dir), *args],
+            capture_output=True,
+            timeout=timeout,
+            check=False,
+            env=clean_env(),
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+
+
 def run_git_stdout(repo_dir: str | Path, *args: str, timeout: int = 5) -> str | None:
     """Execute a git subcommand inside `repo_dir` and return stdout on exit code 0."""
     res = run_git(repo_dir, *args, timeout=timeout)

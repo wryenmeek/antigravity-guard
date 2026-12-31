@@ -5,10 +5,12 @@ from __future__ import annotations
 import ast
 import contextlib
 import hashlib
+import io
 import json
 import os
 import re
 import sys
+import tarfile
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any, Literal, overload
@@ -26,10 +28,15 @@ from antigravity_guard.skill_receipts import (
 _UUID4_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$")
 _CLAUDE_AGENT_ID_RE = re.compile(r"^[0-9a-f]{17}$")
 _CLOSE_ISSUE_RE = re.compile(r"(?i)\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?)\s+#(\d+)\b")
+_COMMIT_SHA_RE = re.compile(r"^(?:[0-9a-f]{40}|[0-9a-f]{64})$", re.IGNORECASE)
 _BOOTSTRAP_PREFIXES = ("tests/", ".infigraph/", "docs/", "references/")
 _BOOTSTRAP_FILES = frozenset(
     {".github/required-skills.json", ".github/labeler.yml", "AGENTS.md", "README.md", "SKILL.md", "CONTRIBUTING.md"}
 )
+
+
+class _IndeterminateAuditRevision(ValueError):
+    """Raised when the pull request revision or its ledger scope cannot be established."""
 
 
 def extract_closed_issue_numbers(text: str) -> list[int]:
@@ -148,11 +155,11 @@ def _verify_subagent_transcript(subagent_id: Any, parent_transcript: Path | None
     return []
 
 
-def _python_ast_has_symbol(py_file: Path, symbol: str) -> bool:
-    """Checks via Python AST whether top-level function, class, or Class.method exists."""
+def _python_ast_has_symbol_content(content: bytes, symbol: str, filename: str) -> bool:
+    """Checks via Python AST whether top-level function, class, or Class.method exists in pinned bytes."""
     try:
-        tree = ast.parse(py_file.read_text(encoding="utf-8"), filename=py_file.name)
-    except (OSError, SyntaxError):
+        tree = ast.parse(content.decode("utf-8"), filename=filename)
+    except (UnicodeDecodeError, SyntaxError):
         return False
     cls_name, _, method_name = symbol.partition(".")
     for node in ast.walk(tree):
@@ -167,8 +174,97 @@ def _python_ast_has_symbol(py_file: Path, symbol: str) -> bool:
     return False
 
 
-def _symbol_exists_in_repo(repo_root: Path, rel_artifact: str, symbol: str) -> bool:
+def _python_ast_has_symbol(py_file: Path, symbol: str) -> bool:
+    """Checks a repository file via Python AST."""
+    try:
+        return _python_ast_has_symbol_content(py_file.read_bytes(), symbol, py_file.name)
+    except OSError:
+        return False
+
+
+def _is_safe_revision_path(rel_path: str) -> bool:
+    """True when a repository-relative Git tree path cannot escape or change path syntax."""
+    return (
+        bool(rel_path)
+        and not rel_path.startswith("/")
+        and "\\" not in rel_path
+        and all(part not in {"", ".", ".."} for part in rel_path.split("/"))
+    )
+
+
+def _read_revision_file(repo_root: Path, revision: str, rel_path: str) -> bytes | None:
+    """Reads a regular file from one commit without following symlinks or normalizing its bytes."""
+    if not _is_safe_revision_path(rel_path):
+        return None
+
+    tree = _git.run_git_bytes(
+        repo_root,
+        "ls-tree",
+        "-r",
+        "-z",
+        "--full-tree",
+        revision,
+        "--",
+        f":(literal){rel_path}",
+        timeout=5,
+    )
+    if tree is None or tree.returncode != 0:
+        return None
+
+    path_bytes = rel_path.encode("utf-8")
+    entries = []
+    for record in tree.stdout.split(b"\0"):
+        if not record:
+            continue
+        metadata, separator, entry_path = record.partition(b"\t")
+        if not separator or entry_path != path_bytes:
+            continue
+        fields = metadata.split()
+        if len(fields) != 3 or fields[0] not in {b"100644", b"100755"} or fields[1] != b"blob":
+            return None
+        entries.append(entry_path)
+    if len(entries) != 1:
+        return None
+
+    blob = _git.run_git_bytes(repo_root, "cat-file", "blob", f"{revision}:{rel_path}", timeout=5)
+    return blob.stdout if blob is not None and blob.returncode == 0 else None
+
+
+def _revision_test_sources(repo_root: Path, revision: str) -> list[tuple[str, bytes]] | None:
+    """Reads Python tests from the pinned revision for unqualified regression-test references."""
+    archive = _git.run_git_bytes(repo_root, "archive", "--format=tar", revision, "tests", timeout=10)
+    if archive is None or archive.returncode != 0:
+        return None
+    try:
+        with tarfile.open(fileobj=io.BytesIO(archive.stdout), mode="r:") as tar:
+            sources = []
+            for member in tar:
+                if not member.isfile() or not member.name.endswith(".py"):
+                    continue
+                if not member.name.startswith("tests/") or not _is_safe_revision_path(member.name):
+                    return None
+                source = tar.extractfile(member)
+                if source is None:
+                    return None
+                with source:
+                    sources.append((member.name, source.read()))
+            return sources
+    except (OSError, tarfile.TarError):
+        return None
+
+
+def _symbol_exists_in_content(content: bytes, rel_path: str, symbol: str) -> bool:
+    if rel_path.endswith(".py"):
+        return _python_ast_has_symbol_content(content, symbol, rel_path)
+    return symbol in content.decode("utf-8", errors="ignore")
+
+
+def _symbol_exists_in_repo(repo_root: Path, rel_artifact: str, symbol: str, *, revision: str | None = None) -> bool:
     """Checks symbol presence using AST for `.py` files and bounded regex/substring otherwise."""
+    if revision is not None:
+        content = _read_revision_file(repo_root, revision, rel_artifact)
+        return content is not None and _symbol_exists_in_content(content, rel_artifact, symbol)
+
     target = (repo_root.resolve() / rel_artifact).resolve()
     if not target.is_relative_to(repo_root.resolve()) or not target.is_file():
         return False
@@ -177,18 +273,23 @@ def _symbol_exists_in_repo(repo_root: Path, rel_artifact: str, symbol: str) -> b
     return symbol in target.read_text(encoding="utf-8", errors="ignore")
 
 
-def _verify_regression_test(repo_root: Path, test_ref: str) -> bool:
+def _verify_regression_test(repo_root: Path, test_ref: str, *, revision: str | None = None) -> bool:
     """Verifies a `file.py::test_name` or `test_name` regression test exists via Python AST."""
     if "::" in test_ref:
         rel_path, fn_name = test_ref.split("::", 1)
-        return _symbol_exists_in_repo(repo_root, rel_path, fn_name)
+        return _symbol_exists_in_repo(repo_root, rel_path, fn_name, revision=revision)
+    if revision is not None:
+        sources = _revision_test_sources(repo_root, revision)
+        return sources is not None and any(
+            _python_ast_has_symbol_content(content, test_ref, path) for path, content in sources
+        )
     tests_dir = repo_root / "tests"
     if not tests_dir.is_dir():
         return False
     return any(_python_ast_has_symbol(py_file, test_ref) for py_file in tests_dir.rglob("*.py"))
 
 
-def _verify_finding(finding: dict[str, Any], repo_root: Path) -> list[str]:
+def _verify_finding(finding: dict[str, Any], repo_root: Path, *, revision: str | None = None) -> list[str]:
     """Validates 100% finding adjudication (`VERIFIED`/`REJECTED`) and full remediation proof."""
     fid = finding.get("id", "unknown")
     adj = str(finding.get("adjudication") or "").upper()
@@ -207,7 +308,7 @@ def _verify_finding(finding: dict[str, Any], repo_root: Path) -> list[str]:
     if not pre_sha or not post_sha or pre_sha == post_sha:
         errors.append(f"VERIFIED finding {fid} lacks distinct pre/post fix SHA-256 diff proof")
     reg_test = str(finding.get("regression_test") or "").strip()
-    if reg_test and not _verify_regression_test(repo_root, reg_test):
+    if reg_test and not _verify_regression_test(repo_root, reg_test, revision=revision):
         errors.append(f"VERIFIED finding {fid} regression test not found in AST: {reg_test}")
     return errors
 
@@ -223,27 +324,36 @@ def _verify_criterion_claim(ac: dict[str, Any]) -> list[str]:
     return []
 
 
-def _verify_acceptance_criterion(ac: dict[str, Any], repo_root: Path) -> list[str]:
+def _verify_acceptance_criterion(ac: dict[str, Any], repo_root: Path, *, revision: str | None = None) -> list[str]:
     """Validates every acceptance criterion is IMPLEMENTED with fresh hash and existing AST symbols."""
     claim_errors = _verify_criterion_claim(ac)
     if claim_errors:
         return claim_errors
     ac_id = ac.get("id", "AC")
     rel_artifact = str(ac["artifact"]).strip()
-    artifact = (repo_root.resolve() / rel_artifact).resolve()
-    if not artifact.is_relative_to(repo_root.resolve()) or not artifact.is_file():
-        return [f"AC {ac_id} references missing artifact: {rel_artifact}"]
+    if revision is not None:
+        artifact_content = _read_revision_file(repo_root, revision, rel_artifact)
+        if artifact_content is None:
+            return [f"AC {ac_id} references missing or unreadable artifact at pinned PR head: {rel_artifact}"]
+    else:
+        artifact = (repo_root.resolve() / rel_artifact).resolve()
+        if not artifact.is_relative_to(repo_root.resolve()) or not artifact.is_file():
+            return [f"AC {ac_id} references missing artifact: {rel_artifact}"]
+        try:
+            artifact_content = artifact.read_bytes()
+        except OSError:
+            return [f"AC {ac_id} references unreadable artifact: {rel_artifact}"]
 
     errors: list[str] = []
     expected_sha = str(ac.get("artifact_sha256") or "").strip()
     if expected_sha:
-        actual_sha = hashlib.sha256(artifact.read_bytes()).hexdigest()
+        actual_sha = hashlib.sha256(artifact_content).hexdigest()
         if actual_sha != expected_sha:
             errors.append(
                 f"AC {ac_id} stale artifact_sha256 for {rel_artifact}: expected {actual_sha}, got {expected_sha}"
             )
     for sym in ac.get("symbols", []):
-        if not _symbol_exists_in_repo(repo_root, rel_artifact, str(sym)):
+        if not _symbol_exists_in_content(artifact_content, rel_artifact, str(sym)):
             errors.append(f"AC {ac_id} missing AST symbol `{sym}` in {rel_artifact}")
     return errors
 
@@ -270,16 +380,15 @@ def _validate_subagent_field(
 
 
 def _validate_ledger_entries(
-    ledger_name: str, data: dict[str, Any], repo_root: Path, *, claims_only: bool = False
+    ledger_name: str, data: dict[str, Any], repo_root: Path, *, revision: str | None = None
 ) -> list[str]:
-    """Validates findings and criteria; `claims_only` skips every check that reads repository files."""
+    """Validates findings and criteria against the checkout or one pinned commit."""
     errors: list[str] = []
     findings = data.get("findings", [])
     if isinstance(findings, list):
         for finding in findings:
             if isinstance(finding, dict):
-                checked = {**finding, "regression_test": ""} if claims_only else finding
-                errors.extend(_verify_finding(checked, repo_root))
+                errors.extend(_verify_finding(finding, repo_root, revision=revision))
 
     criteria = data.get("acceptance_criteria", [])
     if not isinstance(criteria, list) or not criteria:
@@ -287,9 +396,7 @@ def _validate_ledger_entries(
     else:
         for ac in criteria:
             if isinstance(ac, dict):
-                errors.extend(
-                    _verify_criterion_claim(ac) if claims_only else _verify_acceptance_criterion(ac, repo_root)
-                )
+                errors.extend(_verify_acceptance_criterion(ac, repo_root, revision=revision))
     return errors
 
 
@@ -310,31 +417,56 @@ def _load_ledger(name: str, text: str, *, allow_seeded: bool) -> tuple[dict[str,
     return data, []
 
 
-def _validate_committed_ledger(ledger_path: Path, repo_root: Path, pr_head: str | None) -> list[str]:
-    """Validates a ledger from `pr_head`, the head commit of a pull request.
-
-    The checkout does not hold the pull request's files, so the checks that read files or transcripts are left out.
-    """
+def _validate_ledger_at_pr_head(
+    ledger_path: Path,
+    repo_root: Path,
+    revision: str,
+    *,
+    verify_transcripts: bool,
+    parent_transcript: Path | None,
+) -> list[str]:
+    """Validates a ledger and its file-backed evidence from the pull request's pinned head commit."""
     rel = ledger_path.relative_to(repo_root).as_posix()
-    text = _git.run_git_stdout(repo_root, "show", f"{pr_head}:{rel}") if pr_head else None
-    if text is None:
-        return [f"Missing issue audit ledger: {rel}"]
+    raw_ledger = _read_revision_file(repo_root, revision, rel)
+    if raw_ledger is None:
+        return [f"Missing or unreadable issue audit ledger at pinned PR head: {rel}"]
+    try:
+        text = raw_ledger.decode("utf-8")
+    except UnicodeDecodeError:
+        return [f"Issue audit ledger at pinned PR head is not UTF-8: {rel}"]
     data, errors = _load_ledger(ledger_path.name, text, allow_seeded=False)
     if data is None:
         return errors
+    transcript_errors = _validate_subagent_field(ledger_path.name, data, verify_transcripts, parent_transcript)
+    if verify_transcripts and parent_transcript is None:
+        transcript_errors.append("Cannot corroborate issue-audit reviewer without a parent transcript.")
     return [
-        *_validate_subagent_field(ledger_path.name, data, False, None),
-        *_validate_ledger_entries(ledger_path.name, data, repo_root, claims_only=True),
+        *transcript_errors,
+        *_validate_ledger_entries(ledger_path.name, data, repo_root, revision=revision),
     ]
 
 
-def _pr_changed_ledgers(repo_root: Path, pr_head: str, rel: str = ".infigraph/reviews") -> set[str] | None:
-    """Returns ledger paths changed between the default merge-base and `pr_head`, or `None` if git cannot run."""
-    base = _find_default_merge_base(repo_root) or "HEAD"
-    diff = _git.run_git(repo_root, "diff", "--name-only", f"{base}...{pr_head}", "--", rel, timeout=5)
-    if diff is None:
-        return None
-    return set(diff.stdout.splitlines()) if diff.returncode == 0 else set()
+def _resolve_pr_head(repo_root: Path, pr_head: str | None) -> str:
+    """Requires the supplied full object ID to resolve to that exact commit."""
+    if not isinstance(pr_head, str) or not _COMMIT_SHA_RE.fullmatch(pr_head):
+        raise _IndeterminateAuditRevision("PR head is missing or is not a full commit SHA")
+    resolved = _git.run_git_stdout(
+        repo_root, "rev-parse", "--verify", "--end-of-options", f"{pr_head}^{{commit}}", timeout=5
+    )
+    if resolved is None or resolved.strip().lower() != pr_head.lower():
+        raise _IndeterminateAuditRevision(f"PR head {pr_head} is not available as a commit in this checkout")
+    return resolved.strip()
+
+
+def _pr_changed_ledgers(repo_root: Path, pr_head: str) -> set[str]:
+    """Returns ledger paths changed between the checkout's merge base and the pinned PR head."""
+    base = _find_default_merge_base(repo_root)
+    if base is None:
+        raise _IndeterminateAuditRevision("could not determine the checkout's merge base")
+    diff = _git.run_git(repo_root, "diff", "--name-only", f"{base}...{pr_head}", "--", ".infigraph/reviews", timeout=5)
+    if diff is None or diff.returncode != 0:
+        raise _IndeterminateAuditRevision("could not determine which issue audit ledgers the PR changed")
+    return set(diff.stdout.splitlines())
 
 
 def validate_audit_ledger(
@@ -347,15 +479,23 @@ def validate_audit_ledger(
     pr_head: str | None = None,
 ) -> list[str]:
     """Validates one `.infigraph/reviews/issue_<N>_audit.json` ledger file, or its copy in commit `pr_head`."""
-    if not ledger_path.is_file():
-        return _validate_committed_ledger(ledger_path, repo_root, pr_head)
-    local_text = ledger_path.read_text(encoding="utf-8")
     if pr_head is not None:
-        rel = ledger_path.relative_to(repo_root).as_posix()
-        if _pr_changed_ledgers(repo_root, pr_head, rel):
-            committed_text = _git.run_git_stdout(repo_root, "show", f"{pr_head}:{rel}")
-            if committed_text is not None and committed_text != local_text:
-                return _validate_committed_ledger(ledger_path, repo_root, pr_head)
+        try:
+            revision = _resolve_pr_head(repo_root, pr_head)
+        except _IndeterminateAuditRevision as exc:
+            return [f"Could not validate issue audit ledger at PR head: {exc}"]
+        parent_log = Path(parent_transcript).resolve() if parent_transcript else None
+        return _validate_ledger_at_pr_head(
+            ledger_path,
+            repo_root,
+            revision,
+            verify_transcripts=verify_transcripts,
+            parent_transcript=parent_log,
+        )
+
+    if not ledger_path.is_file():
+        return [f"Missing issue audit ledger: {ledger_path.relative_to(repo_root)}"]
+    local_text = ledger_path.read_text(encoding="utf-8")
     data, errors = _load_ledger(ledger_path.name, local_text, allow_seeded=allow_seeded)
     if data is None:
         return errors
@@ -412,19 +552,22 @@ def _is_active_ledger(repo_root: Path, ledger: Path) -> bool:
 
 
 def _ledgers_of_pr(
-    repo_root: Path, ledgers: list[Path], pr_head: str, closing_text: str, *, closes_issues: bool
+    repo_root: Path,
+    ledgers: list[Path],
+    changed_ledgers: set[str],
+    closing_text: str,
+    *,
+    closes_issues: bool,
 ) -> tuple[list[Path], list[Path]]:
-    """Returns `(local_candidates, pr_changed)` for the pull request with head commit `pr_head`.
+    """Returns `(local_candidates, pr_changed)` for a pull request with a determinate scope diff.
 
-    `pr_changed` are the ledgers that the PR's commits add or modify (even if absent or clean/`VERIFIED_COMPLETE` on
-    local disk). `local_candidates` are local open ledgers that can be the unfinished audit of this pull request: each
-    one if it closes no issue, else those whose issue number is in `closing_text`. A `pr_head` that is not in the
-    local object store changes no ledger here; a git call that cannot run keeps every local ledger.
+    `pr_changed` are the ledgers that the PR's commits add or modify. `local_candidates` are open local ledgers that
+    can be the unfinished audit of this pull request: each one if it closes no issue, else those whose issue number is
+    in `closing_text`.
     """
-    changed = _pr_changed_ledgers(repo_root, pr_head)
-    if changed is None:
-        return ledgers, []
-    pr_changed = [repo_root / rel for rel in sorted(changed) if re.fullmatch(r"issue_\d+_audit\.json", Path(rel).name)]
+    pr_changed = [
+        repo_root / rel for rel in sorted(changed_ledgers) if re.fullmatch(r"issue_\d+_audit\.json", Path(rel).name)
+    ]
     named = {f"issue_{num}_audit.json" for num in re.findall(r"\d+", closing_text)}
     local_candidates = [
         ledger
@@ -442,6 +585,7 @@ def _select_target_ledgers(
     mode: str = "commit",
     pr_head: str | None = None,
     closing_text: str = "",
+    pr_changed_ledgers: set[str] | None = None,
 ) -> list[Path]:
     """Picks ledgers to verify. Closing keywords add targets; in strict mode only `pr_head` narrows the full scan."""
     reviews_dir = repo_root / ".infigraph" / "reviews"
@@ -453,9 +597,58 @@ def _select_target_ledgers(
     ledgers = sorted(reviews_dir.glob("issue_*_audit.json"))
     pr_changed: list[Path] = []
     if pr_head is not None:
-        ledgers, pr_changed = _ledgers_of_pr(repo_root, ledgers, pr_head, closing_text, closes_issues=bool(closed))
+        if pr_changed_ledgers is None:
+            raise _IndeterminateAuditRevision("the PR ledger scope was not established")
+        ledgers, pr_changed = _ledgers_of_pr(
+            repo_root, ledgers, pr_changed_ledgers, closing_text, closes_issues=bool(closed)
+        )
     active = [ledger for ledger in ledgers if _is_active_ledger(repo_root, ledger)]
     return list(dict.fromkeys([*active, *pr_changed, *closed]))
+
+
+def _validate_selected_ledgers(
+    targets: list[Path],
+    repo_root: Path,
+    *,
+    allow_seeded: bool,
+    verify_transcripts: bool,
+    transcript_path: str | Path | None,
+    pr_head: str | None,
+) -> list[str]:
+    parent_log = Path(transcript_path).resolve() if transcript_path else None
+    errors: list[str] = []
+    for ledger in targets:
+        if pr_head is not None:
+            errors.extend(
+                _validate_ledger_at_pr_head(
+                    ledger,
+                    repo_root,
+                    pr_head,
+                    verify_transcripts=verify_transcripts,
+                    parent_transcript=parent_log,
+                )
+            )
+        else:
+            errors.extend(
+                validate_audit_ledger(
+                    ledger,
+                    repo_root,
+                    allow_seeded=allow_seeded,
+                    verify_transcripts=verify_transcripts,
+                    parent_transcript=parent_log,
+                )
+            )
+    return errors
+
+
+def _prepare_pr_scope(repo_root: Path, pr_head: str | None) -> tuple[str | None, set[str] | None, str | None]:
+    if pr_head is None:
+        return None, None, None
+    try:
+        resolved = _resolve_pr_head(repo_root, pr_head)
+        return resolved, _pr_changed_ledgers(repo_root, resolved), None
+    except _IndeterminateAuditRevision as exc:
+        return None, None, str(exc)
 
 
 @overload
@@ -500,13 +693,15 @@ def verify_issue_audits(
 
     `closing_text` is any text that may carry GitHub closing keywords (a commit message, a PR body, or both).
     Its `Closes|Fixes|Resolves #<N>` references add target ledgers, and in `commit` mode it also carries the
-    `Gate-3-Red: true` bootstrap marker. In `strict` mode it never narrows the full active-ledger scan.
+    `Gate-3-Red: true` bootstrap marker. In `strict` mode, `pr_head` narrows validation to the ledgers of that PR.
 
-    `pr_head` (`strict` mode only) is the head commit of one pull request whose text is in `closing_text`. It limits
-    the scan to the ledgers of that pull request: see `_ledgers_of_pr`. A closed issue's ledger that is not in the
-    checkout is then read from that commit.
+    `pr_head` (`strict` mode only) is the full head commit SHA of one pull request whose text is in `closing_text`.
+    The commit and ledger scope must be resolved. Each selected ledger and its file-backed evidence are read from that
+    commit; an indeterminate revision or missing file blocks verification.
     """
     repo_root = _resolve_repo_root(cwd)
+    if pr_head is not None and mode != "strict":
+        return False, "A pinned PR head can only be used for strict issue-audit verification."
     closed_ids = extract_closed_issue_numbers(closing_text)
     existing_ledgers = sorted((repo_root / ".infigraph" / "reviews").glob("issue_*_audit.json"))
 
@@ -523,28 +718,32 @@ def verify_issue_audits(
         return True, "Bootstrap / Gate-3-Red commit allowed without closing issue audits."
 
     allow_seeded = mode == "commit" and not closed_ids and issue_num is None
+    resolved_pr_head, pr_changed_ledgers, scope_error = _prepare_pr_scope(repo_root, pr_head)
+    if scope_error is not None:
+        return False, f"Could not establish the pinned PR head and issue-audit scope: {scope_error}"
+
     targets = _select_target_ledgers(
-        repo_root, issue_num, closed_ids, mode=mode, pr_head=pr_head, closing_text=closing_text
+        repo_root,
+        issue_num,
+        closed_ids,
+        mode=mode,
+        pr_head=resolved_pr_head,
+        closing_text=closing_text,
+        pr_changed_ledgers=pr_changed_ledgers,
     )
     if not targets:
         if existing_ledgers and issue_num is None and not closed_ids:
             return True, "All active issue audit ledgers verified (clean historical ledgers skipped)."
         return False, "Strict issue audit enabled, but no .infigraph/reviews/issue_<N>_audit.json files found."
 
-    parent_log = Path(transcript_path).resolve() if transcript_path else None
-    all_errors: list[str] = []
-    for ledger in targets:
-        all_errors.extend(
-            validate_audit_ledger(
-                ledger,
-                repo_root,
-                allow_seeded=allow_seeded,
-                verify_transcripts=verify_transcripts,
-                parent_transcript=parent_log,
-                pr_head=pr_head,
-            )
-        )
-
+    all_errors = _validate_selected_ledgers(
+        targets,
+        repo_root,
+        allow_seeded=allow_seeded,
+        verify_transcripts=verify_transcripts,
+        transcript_path=transcript_path,
+        pr_head=resolved_pr_head,
+    )
     if all_errors:
         return False, "Issue completion audit failed:\n" + "\n".join(f"  - {e}" for e in all_errors)
     return True, f"Verified {len(targets)} issue audit ledger(s) cleanly."

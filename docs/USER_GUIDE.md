@@ -53,8 +53,8 @@ When a PR or commit closes an issue (`Closes|Fixes|Resolves #N` and their `close
 When an agent merges a pull request, the `PreToolUse` merge guard checks only the ledgers of that pull request, so a stale ledger that another session left in the checkout does not block it. This applies once the checkout holds at least one ledger:
 
 - The guard reads closing keywords from the PR body, its commit messages, and the merge commit message in the merge call. It denies the merge when it cannot read the PR.
-- The ledger of each closed issue must pass. If the checkout does not hold that ledger, the guard reads it from the PR's head commit and checks everything that does not need the PR's files or the reviewer's transcript. `verify --verify-issue-audits` in CI checks the artifact hashes and symbols. A ledger in neither place denies the merge.
-- A ledger added or changed by the PR's commits must pass too (validated from the PR's head commit when it differs from or is absent in the checkout).
+- The PR head must resolve to a full commit SHA, and the guard must establish which ledgers the PR changed. It denies the merge if either check fails; it does not fall back to local ledger contents.
+- Each selected ledger and its artifact hashes, symbols, and regression-test references are checked against the same pinned PR head. Reviewer evidence must also be corroborated with the supplied parent transcript; missing ledger files, artifacts, or transcript context deny the merge.
 - If the PR closes no issue, open ledgers (`SEEDED_OPEN` or unreadable) still deny the merge, because one of them can be this PR's unfinished audit. If it closes an issue, only the open ledgers of issues that its text names do.
 - `git merge`, and a PR of a different repository than the checkout, still need every active ledger to pass.
 

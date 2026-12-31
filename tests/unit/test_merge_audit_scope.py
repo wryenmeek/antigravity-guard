@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import hashlib
 import io
 import json
+import subprocess
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
@@ -11,6 +13,7 @@ from unittest.mock import patch
 
 import pytest
 
+import antigravity_guard._git as git
 import antigravity_guard.cli as cli
 from tests.conftest import GitWorktreeFixture, _git
 
@@ -25,6 +28,32 @@ def _ledger(phase: str = "VERIFIED_COMPLETE", **overrides: Any) -> str:
     criterion = {"id": "AC-1", "status": "IMPLEMENTED", "artifact": "README.md", "artifact_sha256": "0" * 64}
     data = {"audit_phase": phase, "subagent_conversation_id": REVIEWER, "acceptance_criteria": [criterion]}
     return json.dumps({**data, **overrides})
+
+
+def _valid_ledger(
+    repo: Path,
+    *,
+    artifact_sha256: str | None = None,
+    acceptance_criteria: list[dict[str, Any]] | None = None,
+    findings: list[dict[str, Any]] | None = None,
+) -> str:
+    """A complete ledger whose artifact hash matches the selected checkout content."""
+    expected_sha = artifact_sha256 or hashlib.sha256((repo / "README.md").read_bytes()).hexdigest()
+    data = {
+        "audit_phase": "VERIFIED_COMPLETE",
+        "subagent_conversation_id": REVIEWER,
+        "acceptance_criteria": acceptance_criteria
+        or [
+            {
+                "id": "AC-1",
+                "status": "IMPLEMENTED",
+                "artifact": "README.md",
+                "artifact_sha256": expected_sha,
+            }
+        ],
+        "findings": findings or [],
+    }
+    return json.dumps(data)
 
 
 def _write(repo: Path, issue: int, text: str) -> Path:
@@ -52,7 +81,19 @@ def repo(git_worktree_env: GitWorktreeFixture) -> Path:
 @pytest.fixture
 def merge(repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Merge:
     """Sends one merge through the PreToolUse hook; GitHub answers with the given PR body, commits and head."""
-    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    home = tmp_path / "home"
+    monkeypatch.setenv("HOME", str(home))
+    child_log = (
+        home / ".gemini" / "antigravity" / "brain" / REVIEWER / ".system_generated" / "logs" / "transcript.jsonl"
+    )
+    child_log.parent.mkdir(parents=True)
+    child_log.write_text("{}\n", encoding="utf-8")
+    parent_log = tmp_path / "parent-transcript.jsonl"
+    parent_log.write_text(
+        json.dumps({"tool_calls": [{"name": "invoke_subagent", "args": {"conversation_id": REVIEWER}}]}) + "\n",
+        encoding="utf-8",
+    )
+    default_head = _git(repo, "rev-parse", "HEAD")
     for var in ("GITHUB_REPOSITORY", "GH_REPO", "GH_HOST"):
         monkeypatch.delenv(var, raising=False)
     monkeypatch.setattr(cli, "verify_pr_telemetry", lambda *_a, **_k: (True, "", None, None))
@@ -61,14 +102,15 @@ def merge(repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Merge:
         body: str = "",
         *,
         commit: str = "feat: x",
-        head: str | None = UNKNOWN_SHA,
+        head: str | None = default_head,
         cmd: str = "gh pr merge 99 --repo o/r",
         mcp: dict[str, Any] | None = None,
+        transcript_path: str | None = str(parent_log),
     ) -> dict[str, Any]:
         call = {"name": "merge_pull_request", "args": {}} if mcp else {"name": "run_command", "args": {}}
         if mcp is None:
             call["args"] = {"CommandLine": cmd}
-        payload = {"toolCall": call, "cwd": str(repo), "mcpInput": mcp}
+        payload = {"toolCall": call, "cwd": str(repo), "mcpInput": mcp, "transcriptPath": transcript_path}
         out = io.StringIO()
         commits = [{"messageHeadline": commit, "messageBody": ""}]
         with (
@@ -93,16 +135,16 @@ def test_unrelated_ledger_does_not_block_a_pr_whose_own_ledger_is_complete(
 ) -> None:
     _write(repo, 26, _ledger(phase))
     _git(repo, "checkout", "-q", "-b", "feat/pr-99")
-    head = _commit_ledger(repo, 98, _ledger())
+    head = _commit_ledger(repo, 98, _valid_ledger(repo))
     _git(repo, "checkout", "-q", "main")
     assert merge("Closes #98", head=head) == {"decision": "allow"}
 
 
 @pytest.mark.parametrize("mention", ["Part of #26", "https://github.com/o/r/issues/26"])
 def test_open_ledger_of_an_issue_that_the_pr_names_still_denies(merge: Merge, repo: Path, mention: str) -> None:
-    _write(repo, 26, _ledger("SEEDED_OPEN"))
+    _commit_ledger(repo, 26, _ledger("SEEDED_OPEN"))
     _git(repo, "checkout", "-q", "-b", "feat/pr-99")
-    head = _commit_ledger(repo, 98, _ledger())
+    head = _commit_ledger(repo, 98, _valid_ledger(repo))
     _git(repo, "checkout", "-q", "main")
     decision = merge(f"Closes #98\n\n{mention}", head=head)
     assert decision["decision"] == "deny"
@@ -110,32 +152,36 @@ def test_open_ledger_of_an_issue_that_the_pr_names_still_denies(merge: Merge, re
 
 
 @pytest.mark.parametrize("keyword", ["Closes", "Fixes", "Resolves"])
-def test_ledger_of_a_closed_issue_is_still_checked_in_full(merge: Merge, keyword: str) -> None:
-    decision = merge(f"{keyword} #26")
+def test_ledger_of_a_closed_issue_is_still_checked_in_full(merge: Merge, repo: Path, keyword: str) -> None:
+    head = _commit_ledger(repo, 26, _ledger())
+    decision = merge(f"{keyword} #26", head=head)
     assert decision["decision"] == "deny"
     assert "stale artifact_sha256" in decision["reason"]
 
 
-def test_closing_keyword_in_a_commit_message_is_read(merge: Merge) -> None:
-    assert "stale artifact_sha256" in merge(commit="fix: y, closes #26")["reason"]
+def test_closing_keyword_in_a_commit_message_is_read(merge: Merge, repo: Path) -> None:
+    head = _commit_ledger(repo, 26, _ledger())
+    assert "stale artifact_sha256" in merge(commit="fix: y, closes #26", head=head)["reason"]
 
 
 @pytest.mark.parametrize("cmd", ["gh pr merge 99 -R o/r -b 'Closes #26'", "gh pr merge 99 -R o/r -t 'x, fixes #26'"])
-def test_closing_keyword_in_the_merge_commit_message_is_read(merge: Merge, cmd: str) -> None:
-    assert "stale artifact_sha256" in merge(cmd=cmd)["reason"]
+def test_closing_keyword_in_the_merge_commit_message_is_read(merge: Merge, repo: Path, cmd: str) -> None:
+    head = _commit_ledger(repo, 26, _ledger())
+    assert "stale artifact_sha256" in merge(cmd=cmd, head=head)["reason"]
 
 
-def test_mcp_merge_uses_the_same_scope(merge: Merge) -> None:
+def test_mcp_merge_uses_the_same_scope(merge: Merge, repo: Path) -> None:
+    head = _commit_ledger(repo, 26, _ledger())
     call = {"owner": "o", "repo": "r", "pullNumber": 99}
-    assert merge(mcp=call) == {"decision": "allow"}
-    assert "stale artifact_sha256" in merge("Closes #26", mcp=call)["reason"]
-    assert "stale artifact_sha256" in merge(mcp={**call, "commit_message": "closes #26"})["reason"]
+    assert merge(mcp=call, head=head) == {"decision": "allow"}
+    assert "stale artifact_sha256" in merge("Closes #26", mcp=call, head=head)["reason"]
+    assert "stale artifact_sha256" in merge(mcp={**call, "commit_message": "closes #26"}, head=head)["reason"]
 
 
 def test_missing_ledger_of_a_closed_issue_denies(merge: Merge) -> None:
     decision = merge("Closes #98")
     assert decision["decision"] == "deny"
-    assert "Missing issue audit ledger" in decision["reason"]
+    assert "Missing or unreadable issue audit ledger" in decision["reason"]
     assert "issue_98_audit.json" in decision["reason"]
     assert "issue_26_audit.json" not in decision["reason"]
 
@@ -144,7 +190,7 @@ def test_missing_ledger_of_a_closed_issue_denies(merge: Merge) -> None:
     ("text", "error"),
     [
         (_ledger("SEEDED_OPEN"), "SEEDED_OPEN"),
-        (_ledger(subagent_conversation_id="me"), "invalid subagent_conversation_id"),
+        (_ledger(subagent_conversation_id="me"), "Invalid subagent_conversation_id"),
         (_ledger(acceptance_criteria=[]), "non-empty acceptance_criteria"),
         (_ledger(acceptance_criteria=[{"id": "AC-1", "status": "PENDING"}]), "AC-1 is not IMPLEMENTED"),
         (_ledger(acceptance_criteria=[{"id": "AC-1", "status": "IMPLEMENTED"}]), "names no artifact"),
@@ -180,8 +226,8 @@ def test_unreadable_pr_denies(repo: Path, monkeypatch: pytest.MonkeyPatch, call:
 
 @pytest.mark.parametrize("text", [_ledger("SEEDED_OPEN"), "{"])
 def test_open_ledger_still_denies_a_pr_that_closes_nothing(merge: Merge, repo: Path, text: str) -> None:
-    _write(repo, 26, text)
-    decision = merge("Refs #26")
+    head = _commit_ledger(repo, 26, text)
+    decision = merge("Refs #26", head=head)
     assert decision["decision"] == "deny"
     assert "issue_26_audit.json" in decision["reason"]
 
@@ -206,16 +252,144 @@ def test_pr_head_modifying_clean_local_ledger_to_seeded_open_denies(merge: Merge
     assert "SEEDED_OPEN" in decision["reason"]
 
 
-def test_ledgers_of_pr_fails_closed_when_git_diff_returns_none(merge: Merge) -> None:
-    """If git diff cannot run (returns None), the merge guard keeps all local ledgers."""
-    with patch("antigravity_guard.issue_audit._pr_changed_ledgers", return_value=None):
-        decision = merge(head=UNKNOWN_SHA)
+@pytest.mark.parametrize("failure", ["unavailable", "nonzero"])
+def test_indeterminate_pr_ledger_diff_denies(
+    merge: Merge, repo: Path, monkeypatch: pytest.MonkeyPatch, failure: str
+) -> None:
+    head = _commit_ledger(repo, 98, _valid_ledger(repo))
+    run_git = git.run_git
+
+    def fail_diff(repo_dir: str | Path, *args: str, **kwargs: Any) -> subprocess.CompletedProcess[str] | None:
+        if args and args[0] == "diff":
+            if failure == "unavailable":
+                return None
+            return subprocess.CompletedProcess(["git", "diff"], 128, "", "cannot resolve head")
+        return run_git(repo_dir, *args, **kwargs)
+
+    monkeypatch.setattr(git, "run_git", fail_diff)
+    decision = merge("Closes #98", head=head)
+    assert decision["decision"] == "deny"
+    assert "could not determine which issue audit ledgers the PR changed" in decision["reason"]
+
+
+def test_unresolvable_pr_head_does_not_fall_back_to_local_ledger(merge: Merge, repo: Path) -> None:
+    _write(repo, 98, _valid_ledger(repo))
+    decision = merge("Closes #98", head=UNKNOWN_SHA)
+    assert decision["decision"] == "deny"
+    assert "not available as a commit" in decision["reason"]
+
+
+def test_non_commit_pr_head_denies(merge: Merge, repo: Path) -> None:
+    tree_sha = _git(repo, "rev-parse", "HEAD^{tree}")
+    decision = merge(head=tree_sha)
+    assert decision["decision"] == "deny"
+    assert "not available as a commit" in decision["reason"]
+
+
+def test_missing_pr_head_denies(merge: Merge) -> None:
+    decision = merge(head=None)
+    assert decision["decision"] == "deny"
+    assert "Could not resolve the head commit" in decision["reason"]
+
+
+def test_pr_head_without_parent_transcript_denies(merge: Merge, repo: Path) -> None:
+    _git(repo, "checkout", "-q", "-b", "feat/pr-99")
+    head = _commit_ledger(repo, 98, _valid_ledger(repo))
+    _git(repo, "checkout", "-q", "main")
+
+    decision = merge("Closes #98", head=head, transcript_path=None)
+    assert decision["decision"] == "deny"
+    assert "without a parent transcript" in decision["reason"]
+
+
+def test_pr_head_artifact_hash_is_checked_against_pr_head(merge: Merge, repo: Path) -> None:
+    _commit_ledger(repo, 98, _valid_ledger(repo))
+    _git(repo, "checkout", "-q", "-b", "feat/pr-99")
+    (repo / "README.md").write_text("# PR revision\n", encoding="utf-8")
+    _git(repo, "add", "README.md")
+    _git(repo, "commit", "-m", "docs: change PR artifact")
+    head = _git(repo, "rev-parse", "HEAD")
+    _git(repo, "checkout", "-q", "main")
+
+    decision = merge("Closes #98", head=head)
     assert decision["decision"] == "deny"
     assert "stale artifact_sha256" in decision["reason"]
 
 
-def test_unknown_pr_head_keeps_the_full_scan(merge: Merge) -> None:
-    assert "stale artifact_sha256" in merge(head=None)["reason"]
+def test_unchanged_local_ledger_uses_pr_head_artifact(merge: Merge, repo: Path) -> None:
+    main_head = _commit_ledger(repo, 98, _valid_ledger(repo))
+    _git(repo, "checkout", "-q", "-b", "feat/pr-99", main_head)
+    (repo / "README.md").write_text("# PR revision\n", encoding="utf-8")
+    _git(repo, "add", "README.md")
+    _git(repo, "commit", "-m", "docs: change PR artifact")
+    head = _git(repo, "rev-parse", "HEAD")
+    _git(repo, "checkout", "-q", "main")
+
+    decision = merge("Closes #98", head=head)
+    assert decision["decision"] == "deny"
+    assert "stale artifact_sha256" in decision["reason"]
+
+
+def test_pr_head_rejects_symlink_artifact(merge: Merge, repo: Path) -> None:
+    _git(repo, "checkout", "-q", "-b", "feat/pr-99")
+    (repo / "artifact.md").symlink_to("README.md")
+    _git(repo, "add", "artifact.md")
+    _git(repo, "commit", "-m", "docs: add artifact symlink")
+    criteria = [
+        {
+            "id": "AC-1",
+            "status": "IMPLEMENTED",
+            "artifact": "artifact.md",
+            "artifact_sha256": hashlib.sha256(b"README.md").hexdigest(),
+        }
+    ]
+    head = _commit_ledger(repo, 98, _valid_ledger(repo, acceptance_criteria=criteria))
+    _git(repo, "checkout", "-q", "main")
+
+    decision = merge("Closes #98", head=head)
+    assert decision["decision"] == "deny"
+    assert "missing or unreadable artifact at pinned PR head" in decision["reason"]
+
+
+@pytest.mark.parametrize(
+    ("criteria", "findings", "error"),
+    [
+        (
+            [{"id": "AC-1", "status": "IMPLEMENTED", "artifact": "README.md", "symbols": ["missing_symbol"]}],
+            [],
+            "missing AST symbol",
+        ),
+        (
+            None,
+            [
+                {
+                    "id": "F-1",
+                    "adjudication": "VERIFIED",
+                    "status": "REMEDIATED",
+                    "evidence": "verified",
+                    "pre_fix_sha256": "a",
+                    "post_fix_sha256": "b",
+                    "regression_test": "test_not_in_pr_head",
+                }
+            ],
+            "regression test not found in AST",
+        ),
+    ],
+)
+def test_pr_head_file_evidence_is_checked(
+    merge: Merge,
+    repo: Path,
+    criteria: list[dict[str, Any]] | None,
+    findings: list[dict[str, Any]],
+    error: str,
+) -> None:
+    _git(repo, "checkout", "-q", "-b", "feat/pr-99")
+    head = _commit_ledger(repo, 98, _valid_ledger(repo, acceptance_criteria=criteria, findings=findings))
+    _git(repo, "checkout", "-q", "main")
+
+    decision = merge("Closes #98", head=head)
+    assert decision["decision"] == "deny"
+    assert error in decision["reason"]
 
 
 @pytest.mark.parametrize("cmd", ["gh pr merge 99 -R other/r", "git merge feat/worktree-test"])
