@@ -107,3 +107,25 @@ _Avoid_: red commit, setup commit, wip commit
 **HITL Override**:
 An explicit annotation acknowledging that a human-in-the-loop prerequisite is intentional on an issue otherwise evaluated for autonomous agent readiness.
 _Avoid_: manual bypass, lint skip
+
+### Product Feedback
+
+**Product Feedback Flywheel**:
+The optional, local-first loop beside the governance lifecycle where **Feedback Entries** and **Friction Events** stay on the user's machine until a retrospective triages them into a **Retro Proof** and only user-confirmed findings are filed as GitHub issues or **Recurrence Comments**.
+_Avoid_: telemetry pipeline, auto-filing, feedback stage
+
+**Feedback Entry**:
+A note about friction with Antigravity Guard itself that a user or agent deliberately records and that stays local until someone reviews it.
+_Avoid_: bug report, feedback issue, survey response
+
+**Friction Event**:
+A passively recorded occurrence of Antigravity Guard getting in the way, such as a Lifecycle Guard denial or an unexpected Harness payload, described only by fixed categories and never by free text.
+_Avoid_: error log, telemetry event, crash report
+
+**Recurrence Comment**:
+A comment on an already filed feedback issue recording that the same friction was seen again, so repeat sightings add weight instead of duplicate issues.
+_Avoid_: duplicate report, +1 comment, bump
+
+**Retro Proof**:
+The local record of one retrospective: which Feedback Entries and Friction Events it considered, what it concluded, and what it filed.
+_Avoid_: retro report, retro notes, bare proof

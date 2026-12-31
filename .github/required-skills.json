@@ -26,7 +26,7 @@
       "enforcement": "advisory"
     },
     {
-      "pattern": "plugin/{plugin.json,hooks.json,rules/**,skills/**/SKILL.md}",
+      "pattern": "plugin/{plugin.json,hooks.json,rules/**,skills/**}",
       "required_skills": ["agy-customizations", "plugin", "write-a-skill"],
       "enforcement": "advisory"
     },
