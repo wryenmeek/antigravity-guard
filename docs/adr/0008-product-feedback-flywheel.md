@@ -1,5 +1,5 @@
 ---
-status: proposed
+status: accepted
 ---
 
 # Product Feedback Flywheel as an Optional, Local-First Companion
