@@ -27,6 +27,8 @@ Every pull request gets an automated telemetry report posted as a PR comment, ca
 
 - **True billed-cost math:** Accounts for Antigravity's 75% cached prompt discount (`Uncached + 0.25 * Cached + Output`) and shows your cache hit percentage.
 - **100% commit accountability:** Every commit carries an `Antigravity-Session-ID:` (or `Claude-Session-ID:` / `External-Session-ID:` for mixed-tool teams). Before a PR can merge, `antigravity-guard verify` confirms every commit's session is accounted for and all review threads are resolved.
+- **One report per head commit:** Running `post` again without new commits does nothing. Use `--force` to refresh the token counts.
+- **Refresh after a rebase:** A rebase or force-push can add commits from a new session. Run `antigravity-guard post --pr <N>` again after the push, or the merge guard denies the merge.
 - **No red check on a brand-new PR (opt-in):** CI runs before anyone can post the report, so a new PR used to fail the guard first. With `--pending-when-missing-report` (Action input `pending-when-missing-report`, requires `post-status`), the Pre-Merge Guard status stays **pending** until the report is posted, then turns green. An incomplete report, unresolved threads, a failed audit gate, or a status that cannot be posted still fail. See the [README](../README.md#pending-status-for-a-missing-telemetry-report-opt-in).
 
 ### 2. Proof That Required Skills & Reviews Actually Ran
@@ -54,6 +56,7 @@ When a PR or commit closes an issue (`Closes|Fixes|Resolves #N` and their `close
 Even in repositories with **no** extra configuration files, installing the Antigravity Guard plugin gives you immediate protection:
 - Blocks `git commit --no-verify` (`-n`).
 - Blocks direct `git push` to `main` or `master`.
+- Blocks `gh pr create` when its body closes an issue (`Closes #N`) that a commit on the base branch already closes, so an agent does not open a duplicate PR.
 - Blocks `git merge` / `gh pr merge` from inside any linked git worktree (while still allowing `git merge --abort`).
 - Cleans up clean local branches that are merged into the default branch or whose upstream is gone, plus unlocked worktrees, in one command (`antigravity-guard prune`; also run automatically after a merge command). Branches whose upstream is gone are deleted with `git branch -D` without a merge check, which fits squash-merged pull requests, and untracked `VERIFIED_COMPLETE` issue audit ledgers are removed. It skips the main and invoking worktrees' checked-out branches, dirty/staged/untracked checkouts, locked worktrees, and worktrees with unreadable status.
 
@@ -80,6 +83,7 @@ Antigravity Guard is designed to work out of the box with minimal setup, but it 
 | :--- | :--- | :--- | :--- |
 | **`git`** | All local hooks, receipts, worktree pruning | Required | Needs `git` on `PATH`. |
 | **`gh` (GitHub CLI)** | `post`, `verify`, `lint-issue` (`--issue` / `--issues` / `--all-ready`) | Required for GitHub features | Must be authenticated (`gh auth status`) with repo + `blocked_by` API access. Local-only commands (`verify-skills`, `audit-skills`, `discover-skills`, `lint-issue --file`) work without `gh`. |
+| **`ruff`** | Automatic `ruff format --check .` pre-check in `issue-implement` for Python changes | **Optional** | Runs only when the target repository configures ruff and already passes the check. Uses the ruff in the worktree's `.venv`, or the one pinned in `uv.lock` through `uv run`, or else `ruff` on `PATH`; without any of them, the check is skipped. |
 | **`infigraph`** | Blast-radius analysis (`index`, `file-deps`, `impact`) referenced in `AGENTS.md` | **Optional** | `antigravity-guard` **never shells out to `infigraph`**. `.infigraph/` is simply the directory convention used to store `reviews/issue_<N>_audit.json` ledgers and opt repos into `lint-issue`. Without `infigraph`, you still write blast-radius notes in issues and `.infigraph/reviews/issue_<N>_audit.json` when closing issues (`Closes #N`). |
 
 ### 2. Local Antigravity State & Skill Roots
@@ -95,11 +99,12 @@ Antigravity Guard is designed to work out of the box with minimal setup, but it 
 - **Issue closure & triage conventions:** `Closes|Fixes|Resolves #<N>` (and the `close[sd]`/`fix(e[sd])`/`resolve[sd]` forms, in a commit message or the PR body) triggers `.infigraph/reviews/issue_<N>_audit.json` validation. `lint-issue` and `AGENTS.md` are designed to pair with Matt Pocock's triage & engineering skills (configured per-repo via `/setup-matt-pocock-skills`): they assume the default triage label vocabulary (`ready-for-agent`, `ready-for-human`), GitHub Issues via `gh`, single-context domain docs (`GLOSSARY.md`, `docs/adr/`), and `## Blocked by` and `## Acceptance Criteria` headings (as produced by Pocock's `to-tickets`). `### Skill Review Criteria` is this repo's own convention, not a Pocock heading. Note that `lint-issue` currently checks the default `ready-for-agent` / `ready-for-human` label strings directly rather than reading custom label mappings from `docs/agents/triage-labels.md`, and `/setup-matt-pocock-skills` itself is optional if your repo already uses those default labels.
 
 ### 4. Always-On vs. Opt-In Boundaries
-- **Always-on (with plugin/action):** `--no-verify` block, `main`/`master` push block, linked-worktree merge block, session ID trailers, and PR telemetry.
+- **Always-on (with plugin/action):** `--no-verify` block, `main`/`master` push block, linked-worktree merge block, duplicate-PR block, session ID trailers, and PR telemetry.
 - **Opt-in per repository:**
   - `verify-skills` & `audit-skills` activate only when `.github/required-skills.json` exists. With `--trusted-base-ref`, `verify-skills` also activates when only the base ref has the file.
   - The pending Pre-Merge Guard status for a missing Telemetry Report activates only with `--pending-when-missing-report` together with `--post-status`; without it, a missing report fails `verify`.
   - `lint-issue` activates only when `.github/required-skills.json` or `.infigraph/` exists.
+  - `issue-implement` runs a worktree setup command only when the target repository has an `install` entry in `.agents/environment.json` (see [Bundled Workflows](#bundled-workflows-in-both-harnesses)).
   - `verify-issue` activates when a commit message or PR body closes an issue (`Closes #N` or another closing keyword) or when an active `.infigraph/reviews/issue_<N>_audit.json` ledger is present.
 
 ---
@@ -133,6 +138,7 @@ Antigravity Guard is designed to work out of the box with minimal setup, but it 
 | `gh pr merge` after `cd` or `env -C` into a linked worktree, or into a directory that the guard cannot read from the command, for example `cd "$DIR"` | Denied, also with `--repo`; run the merge from the primary repository root |
 | Commands inside `eval` and `bash -c` | Checked like direct commands; denied when they are nested more than 4 levels deep |
 | `git push` to `main` / `master`; `git merge` / `gh pr merge` in a linked worktree (except `git merge --abort`) | Denied |
+| `gh pr create` whose `--body` or `--body-file` closes an issue that a commit on the base branch already closes | Denied; if work remains or the issue was reopened, write `Refs #<N>` or `Part of #<N>` instead. Reads only the local `origin/<base>` ref, so run `git fetch` first. A commit that only mentions the issue, or that was reverted, does not count. A body or directory that the guard cannot read is allowed |
 | A merge whose checks take longer than 45 seconds in total, for example several `gh pr merge` commands in one line | Denied; run each merge as a separate command |
 | Unparseable or unrecognised payload, or an internal error while evaluating | Denied (fail closed, exit code 0 with a deny decision) |
 | A missing `antigravity-guard` binary | Denied (the manifest converts the failure to exit 2) |
@@ -157,7 +163,10 @@ Antigravity Guard is designed to work out of the box with minimal setup, but it 
 The four Bundled Workflows (`pr-triage`, `issue-readiness-audit`, `pre-commit-review`, `issue-implement`) run in Antigravity via `run_workflow` and in Claude Code via the `/antigravity-guard:<workflow>` commands (shared runner protocol in [workflow-runner.md](workflow-runner.md)). `pr-triage` drives `WorkflowSession` on both harnesses; migrating the remaining three Antigravity scripts onto `WorkflowSession` is tracked as a follow-up. Run `antigravity-guard workflow matrix` for the support matrix.
 
 - **Fail closed:** a missing capability (for example `host.git_mutation` in Claude `noninteractive` mode, unless `--grant host.git_mutation` attests that your permission allowlist covers it) stops the run with a diagnostic; nothing falls back to a weaker check.
+- **CI checks that did not start:** when a GitHub Actions job fails before its first step, `pr-triage` puts the message from its check-run annotations in the Blockers column, for example a budget limit.
 - **Recovery:** active run state lives under the repository's shared Git directory (`antigravity-guard/workflow-runs/`), outside tracked files. Resume with `antigravity-guard workflow next <run_id>` from any linked worktree or either Harness. Commit, push, and PR steps are flagged `verify_prior_outcome` and are never repeated without verifying the prior effect.
+- **Landed work (`issue-implement`):** before it creates a worktree or starts an agent, the workflow fetches the base branch and stops with status `already_landed` when a commit there closes the issue or GitHub confirms a merged PR in the target repository closes it on that base. A reopened issue continues. Reference-only PRs and PRs merged into another base do not count. Commit mentions are logged as possible prior work before the worktree starts; a mention alone is not proof of completion. If GitHub cannot verify PR closures, the workflow logs a warning and continues with local commit evidence.
+- **Worktree setup (`issue-implement`):** the workflow runs the `install` shell command from the target repository's `.agents/environment.json` in the new worktree before any agent starts, for example `{"install": "uv sync --locked"}`. It is code from that repository, with your user permissions and a 10-minute limit; pass `bootstrap_env: false` to skip it. A failed install stops the run and keeps the worktree. Without the file, nothing runs.
 - **Certification:** capability declarations are not host certification; certified Claude modes are tracked in issue #75.
 
 ## Common Questions

@@ -15,7 +15,12 @@ from pathlib import Path
 from typing import Any
 
 from antigravity_guard.git_worktree import resolve_git_context, resolve_trusted_cwd
-from antigravity_guard.issue_audit import handle_stop_hook, verify_issue_audits
+from antigravity_guard.issue_audit import (
+    extract_closed_issue_numbers,
+    find_closing_commits,
+    handle_stop_hook,
+    verify_issue_audits,
+)
 from antigravity_guard.skill_receipts import (
     CLAUDE_SHELL_TOOLS,
     SESSION_ID_SAFE_RE,
@@ -27,6 +32,7 @@ from antigravity_guard.skill_receipts import (
     payload_is_claude,
     verify_skills,
 )
+from antigravity_guard.workflows import detect_default_branch, detect_origin_slug
 
 _NO_VERIFY_RE = re.compile(r"(?:^|\s)(?:--no-verify|-n)(?:\s|$)")
 _DASH_F_RE = re.compile(r"(?:^|\s)-F\s+(?:\"([^\"]+)\"|'([^']+)'|([^\s]+))")
@@ -99,17 +105,21 @@ def _lex_segments(cmd_line: str) -> list[list[str]]:
     return segments
 
 
-def _split_command_prefix(tokens: list[str]) -> tuple[list[str], list[str]]:
-    """Splits a segment into `(directories, command)`.
+def _parse_command_prefix(tokens: list[str]) -> tuple[list[str], list[str], str | None]:
+    """Splits a segment into `(directories, command, gh_repo)`.
 
     Leading reserved words (`{`, `then`), `VAR=value` assignments and wrapper commands (`sudo`, `env`, ...) are dropped.
     `directories` holds the values of wrapper options that change the directory, such as `env -C <dir>`.
+    `gh_repo` is the last inline `GH_REPO=...` value (or `""` if cleared with `env -u GH_REPO`), or None if unset.
     """
     dirs: list[str] = []
+    gh_repo: str | None = None
     idx = 0
     while idx < len(tokens):
         tok = tokens[idx].strip("`")
         if tok in _RESERVED_PREFIXES or _ENV_ASSIGN_RE.match(tok):
+            if tok.startswith("GH_REPO="):
+                gh_repo = tok.split("=", 1)[1]
             idx += 1
             continue
         wrapper = Path(tok).name
@@ -125,7 +135,14 @@ def _split_command_prefix(tokens: list[str]) -> tuple[list[str], list[str]]:
                 idx += 1
             if name in _WRAPPER_CHDIR_FLAGS.get(wrapper, ()):
                 dirs.append(value)
-    return dirs, [t.strip("`") for t in tokens[idx:]]
+            elif wrapper == "env" and name == "-u" and value == "GH_REPO":
+                gh_repo = ""
+    return dirs, [t.strip("`") for t in tokens[idx:]], gh_repo
+
+
+def _split_command_prefix(tokens: list[str]) -> tuple[list[str], list[str]]:
+    """Drops leading reserved words, `VAR=value` assignments and wrapper commands, returning `(directories, command)`."""
+    return _parse_command_prefix(tokens)[:2]
 
 
 def _strip_command_prefix(tokens: list[str]) -> list[str]:
@@ -636,13 +653,141 @@ def _handle_push_hook(cmd_line: str, raw_cwd: str | None) -> dict[str, Any] | No
     }
 
 
-def _iter_gh_merge_tokens(raw_tokens: list[str]) -> Iterator[tuple[str, str, bool]]:
+# Every value flag of `gh pr create` is listed, so `-dt<title>` splits like `gh` and `--title -b` skips `-b`.
+_GH_CREATE_VALUE_FLAGS = _GH_ARG_FLAGS | {
+    "--assignee",
+    "--base",
+    "--body",
+    "--body-file",
+    "--head",
+    "--label",
+    "--milestone",
+    "--project",
+    "--recover",
+    "--reviewer",
+    "--template",
+    "--title",
+    *(f"-{c}" for c in "aBbFHlmprTt"),
+}
+_GH_CREATE_OPTION_ALIASES = {
+    "-R": "repo",
+    "--repo": "repo",
+    "-B": "base",
+    "--base": "base",
+    "-b": "body",
+    "--body": "body",
+    "-F": "body-file",
+    "--body-file": "body-file",
+}
+
+
+def _gh_create_options(args: list[str]) -> dict[str, str]:
+    """Returns the last value of relevant `gh pr create` flags, normalized across short and long aliases."""
+    return {
+        _GH_CREATE_OPTION_ALIASES[name]: value
+        for name, value, _ in _iter_gh_tokens(args, _GH_CREATE_VALUE_FLAGS)
+        if name in _GH_CREATE_OPTION_ALIASES
+    }
+
+
+def _read_pr_body(options: dict[str, str], run_dir: str) -> str:
+    """Returns the PR body text from `--body` and `--body-file`; stdin and unreadable files give no text."""
+    texts = [options.get("body", "")]
+    body_file = options.get("body-file", "")
+    if body_file and body_file != "-":
+        path = Path(run_dir, os.path.expanduser(body_file))
+        with contextlib.suppress(OSError):
+            if path.is_file():
+                texts.append(path.read_text(encoding="utf-8", errors="ignore"))
+    return "\n".join(texts)
+
+
+def _exported_gh_repo(seg: list[str], current: str | None) -> str | None:
+    if seg[:1] == ["export"]:
+        return next((tok.split("=", 1)[1] for tok in reversed(seg[1:]) if tok.startswith("GH_REPO=")), current)
+    if seg[:1] == ["unset"] and "GH_REPO" in seg[1:]:
+        return ""
+    return current
+
+
+def _pr_create_env_repos(cmd_line: str, _depth: int = 0, inherited: str | None = None) -> list[str | None]:
+    """Returns the inline or exported `GH_REPO` override (or None) for each `gh pr create`/`new` segment in order."""
+    out: list[str | None] = []
+    exported = inherited
+    for raw in _lex_segments(cmd_line):
+        _, seg, local_repo = _parse_command_prefix(raw)
+        seg_repo = exported if local_repo is None else local_repo
+        if seg[:1] in (["export"], ["unset"]):
+            exported = _exported_gh_repo(seg, exported)
+            continue
+        script = _nested_script(seg)
+        if script is not None:
+            if _depth < _MAX_UNWRAP_DEPTH:
+                out.extend(_pr_create_env_repos(script, _depth + 1, seg_repo))
+            continue
+        gh = _gh_subcommand(seg)
+        if gh is not None and gh[0] == "pr" and gh[1] in {"create", "new"}:
+            out.append(seg_repo)
+    return out
+
+
+def _duplicate_pr_denial(create_args: list[str], run_dir: str, env_repo: str | None = None) -> dict[str, Any] | None:
+    """Denies a PR that closes an issue which a commit on the PR's base branch already closes.
+
+    Reads only the local `origin/<base>` ref (ADR-0005: no network calls). It saves work and protects nothing, so
+    every case that it cannot read is allowed.
+    """
+    options = _gh_create_options(create_args)
+    issues = extract_closed_issue_numbers(_read_pr_body(options, run_dir))
+    if not issues:
+        return None
+    env_gh_repo = os.getenv("GH_REPO") if env_repo is None else env_repo
+    repo = options.get("repo") or env_gh_repo
+    if repo and repo.lower() != (detect_origin_slug(Path(run_dir)) or "").lower():
+        return None
+    base = options.get("base") or detect_default_branch(Path(run_dir), timeout_sec=5)
+    landed = find_closing_commits(run_dir, issues, f"origin/{base}")
+    if not landed:
+        return None
+    commits = "\n".join(f"- #{num}: {commit}" for num, commit in landed.items())
+    return {
+        "decision": "deny",
+        "reason": (
+            f"[ANTIGRAVITY DUPLICATE PR GUARD BLOCKED]\n"
+            f"`origin/{base}` already has a commit that closes the issue this pull request closes:\n{commits}\n\n"
+            f"Action Required: read that commit and stop if it already does this work. If work remains or the issue "
+            f"was reopened, write `Refs #<N>` or `Part of #<N>` in the PR body instead of a closing keyword."
+        ),
+    }
+
+
+def _handle_pr_create_hook(segments: list[list[str]], raw_cwd: str | None, cmd_line: str = "") -> dict[str, Any] | None:
+    """Applies the duplicate-PR check to every `gh pr create` segment."""
+    env_repos = iter(_pr_create_env_repos(cmd_line)) if cmd_line else iter(())
+    for seg in segments:
+        gh = _gh_subcommand(seg)
+        if gh is None or gh[0] != "pr" or gh[1] not in {"create", "new"}:
+            continue
+        env_repo = next(env_repos, None)
+        dirs = _merge_dirs(segments, seg, raw_cwd or "")
+        run_dir = resolve_trusted_cwd(dirs[-1]) if dirs else None
+        denial = _duplicate_pr_denial(gh[2], run_dir, env_repo=env_repo) if run_dir else None
+        if denial is not None:
+            return denial
+    return None
+
+
+def _push_or_pr_create_denial(cmd_line: str, raw_cwd: str | None, segments: list[list[str]]) -> dict[str, Any] | None:
+    denial = _handle_push_hook(cmd_line, raw_cwd) if _has_push_segment(segments) else None
+    return denial or _handle_pr_create_hook(segments, raw_cwd, cmd_line)
+
+
+def _iter_gh_tokens(raw_tokens: list[str], value_flags: frozenset[str]) -> Iterator[tuple[str, str, bool]]:
     """Yields `(flag_name, value, after_hash)` for each flag or positional token using `_split_flag` and `--`.
 
     For positional tokens (including any token after `--`), `flag_name` is `""` and `value` is the token itself.
     For value-taking flags, `value` is the attached or following token (or `""` if missing).
     """
-    value_flags = _GH_ARG_FLAGS | _GH_MERGE_VALUE_FLAGS
     after_hash = False
     after_double_dash = False
     tokens = iter(raw_tokens)
@@ -660,6 +805,10 @@ def _iter_gh_merge_tokens(raw_tokens: list[str]) -> Iterator[tuple[str, str, boo
                     yield name, value, after_hash
                 continue
         yield "", tok, after_hash
+
+
+def _iter_gh_merge_tokens(raw_tokens: list[str]) -> Iterator[tuple[str, str, bool]]:
+    return _iter_gh_tokens(raw_tokens, _GH_ARG_FLAGS | _GH_MERGE_VALUE_FLAGS)
 
 
 def _gh_merge_repo_flag(merge_seg: list[str]) -> tuple[str | None, bool]:
@@ -1027,10 +1176,9 @@ def _evaluate_pre_tool_payload(payload: dict[str, Any]) -> dict[str, Any]:
             return decision
         # A trailer rewrite must not short-circuit the push/merge gates for the rest of a chained command.
         rewrite = decision
-    if _has_push_segment(segments):
-        decision = _handle_push_hook(cmd_line, raw_cwd)
-        if decision is not None:
-            return decision
+    decision = _push_or_pr_create_denial(cmd_line, raw_cwd, segments)
+    if decision is not None:
+        return decision
     # Every merge in a chained command must pass its gates, not only the first.
     for merge_seg in _find_merge_segments(segments):
         decision = _handle_merge_hook(cmd_line, raw_cwd, payload, merge_seg, segments)

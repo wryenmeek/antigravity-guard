@@ -756,6 +756,7 @@ _ISSUE_IMPLEMENT_ARGUMENTS = frozenset(
         "draft",
         "post_telemetry",
         "cleanup_worktree",
+        "bootstrap_env",
         "dry_run",
     }
 )
@@ -853,6 +854,7 @@ def normalize_issue_implement_arguments(value: Any) -> dict[str, Any]:
         "draft": _boolean(raw.get("draft", False), "draft"),
         "post_telemetry": _boolean(raw.get("post_telemetry", True), "post_telemetry"),
         "cleanup_worktree": _boolean(raw.get("cleanup_worktree", True), "cleanup_worktree"),
+        "bootstrap_env": _boolean(raw.get("bootstrap_env", True), "bootstrap_env"),
         "dry_run": _boolean(raw.get("dry_run", False), "dry_run"),
     }
 

@@ -44,6 +44,43 @@ def extract_closed_issue_numbers(text: str) -> list[int]:
     return nums
 
 
+_COMMIT_SEP, _FIELD_SEP = "\x1e", "\x1f"
+_SQUASH_PR_RE = re.compile(r"\(#(\d+)\)$")
+
+
+def _is_reverted(repo_dir: str | Path, ref: str, sha: str, subject: str, timeout: int) -> bool:
+    """True when a commit on `ref` reverts `sha`, or reverts the PR that `subject` names as `(#<PR>)`."""
+    patterns = [f"This reverts commit {sha}"]
+    pr = _SQUASH_PR_RE.search(subject)
+    if pr:
+        patterns.append(f"Reverts [^ ]*#{pr.group(1)}([^0-9]|$)")
+    args = ["--extended-regexp", f"--grep={'|'.join(patterns)}", "-n", "1", "--format=%H", f"{sha}..{ref}", "--"]
+    return bool((_git.run_git_stdout(repo_dir, "log", *args, timeout=timeout) or "").strip())
+
+
+def find_closing_commits(repo_dir: str | Path, issue_nums: list[int], ref: str, *, timeout: int = 5) -> dict[int, str]:
+    """Maps issue numbers to the newest commit on the local `ref` that closes them, as `<short sha> <subject>`.
+
+    Only a Closing Keyword counts, so `Refs #<N>` and `Part of #<N>` do not match. Reverted commits do not count.
+    Reads local history only. An unknown `ref` or a failed git call gives no matches.
+    """
+    found: dict[int, str] = {}
+    if not issue_nums:
+        return found
+    numbers = "|".join(str(int(num)) for num in issue_nums)
+    grep = f"--grep=#({numbers})([^0-9]|$)"
+    fmt = f"--format=%H{_FIELD_SEP}%s{_FIELD_SEP}%B{_COMMIT_SEP}"
+    args = ("log", "--extended-regexp", grep, fmt, ref, "--")
+    log = _git.run_git_stdout(repo_dir, *args, timeout=timeout, errors="replace")
+    for entry in (log or "").split(_COMMIT_SEP):
+        sha, _, rest = entry.strip().partition(_FIELD_SEP)
+        subject, _, message = rest.partition(_FIELD_SEP)
+        closed = [n for n in extract_closed_issue_numbers(message) if n in issue_nums and n not in found]
+        if closed and not subject.startswith('Revert "') and not _is_reverted(repo_dir, ref, sha, subject, timeout):
+            found.update(dict.fromkeys(closed, f"{sha[:8]} {subject}"))
+    return found
+
+
 def is_bootstrap_only_paths(paths: list[str]) -> bool:
     """Returns True when every path is test, audit ledger, config metadata, or Markdown docs."""
     if not paths:

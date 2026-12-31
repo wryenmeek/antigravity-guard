@@ -8,6 +8,7 @@ import json
 import os
 import re
 import subprocess
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -433,6 +434,133 @@ def run_gh_json(cmd: list[str], *, cwd: Path | None = None, timeout: int = 15) -
         return json.loads(res.stdout)
     except json.JSONDecodeError as exc:
         raise RuntimeError(f"Invalid JSON from {' '.join(cmd[:3])}: {exc}") from exc
+
+
+def _issue_closing_pr_nodes(data: Any) -> list[Any]:
+    if not isinstance(data, dict) or data.get("errors"):
+        raise RuntimeError("GitHub did not return valid issue closure data")
+    try:
+        nodes = data["data"]["repository"]["issue"]["closedByPullRequestsReferences"]["nodes"]
+    except (KeyError, TypeError) as exc:
+        raise RuntimeError("GitHub did not return issue closure data") from exc
+    if not isinstance(nodes, list):
+        raise RuntimeError("GitHub returned invalid issue closure data")
+    return nodes
+
+
+def _is_merged_closing_pr_for_base(pr: Any, repo_slug: str, base_branch: str) -> bool:
+    repository = pr.get("repository") if isinstance(pr, dict) else None
+    pr_repo = repository.get("nameWithOwner") if isinstance(repository, dict) else None
+    return (
+        isinstance(pr, dict)
+        and isinstance(pr_repo, str)
+        and pr_repo.casefold() == repo_slug.casefold()
+        and pr.get("baseRefName") == base_branch
+        and pr.get("mergedAt") is not None
+        and isinstance(pr.get("number"), int)
+        and not isinstance(pr.get("number"), bool)
+    )
+
+
+def find_merged_pr_closing_issue(repo_slug: str, issue_num: int, base_branch: str, *, timeout: int = 15) -> str | None:
+    """Find a GitHub-verified merged PR that closes the issue on the selected base branch."""
+    owner, separator, repo_name = repo_slug.partition("/")
+    if not separator or not owner or not repo_name:
+        raise RuntimeError("Cannot check merged PR closures without an owner/repository slug")
+    query = """
+    query($owner: String!, $repo: String!, $issue: Int!) {
+      repository(owner: $owner, name: $repo) {
+        issue(number: $issue) {
+          closedByPullRequestsReferences(first: 100) {
+            nodes {
+              number
+              title
+              baseRefName
+              mergedAt
+              repository {
+                nameWithOwner
+              }
+            }
+          }
+        }
+      }
+    }
+    """
+    data = run_gh_json(
+        [
+            "gh",
+            "api",
+            "graphql",
+            "-F",
+            f"owner={owner}",
+            "-F",
+            f"repo={repo_name}",
+            "-F",
+            f"issue={int(issue_num)}",
+            "-f",
+            f"query={query}",
+        ],
+        timeout=timeout,
+    )
+    matches = [pr for pr in _issue_closing_pr_nodes(data) if _is_merged_closing_pr_for_base(pr, repo_slug, base_branch)]
+    if not matches:
+        return None
+    pr = max(matches, key=lambda item: str(item.get("mergedAt") or ""))
+    title = str(pr.get("title") or "").strip()
+    return f"merged PR #{pr['number']}" + (f": {title}" if title else "")
+
+
+_ACTIONS_JOB_URL_RE = re.compile(r"/actions/runs/\d+/job/(\d+)")
+
+
+@dataclass(frozen=True)
+class NotStartedCheck:
+    """A failed GitHub Actions check run that ran no step, with the reasons from its annotations."""
+
+    name: str
+    check_run_id: int
+    url: str
+    messages: tuple[str, ...]
+
+    @property
+    def summary(self) -> str:
+        return f"{self.name} did not start: {' '.join(self.messages) or 'GitHub gives no reason'}"
+
+
+def _annotation_messages(repo_slug: str, check_run_id: int, timeout: int) -> tuple[str, ...]:
+    items = run_gh_json(["gh", "api", f"repos/{repo_slug}/check-runs/{check_run_id}/annotations"], timeout=timeout)
+    messages = [str(i.get("message") or "") for i in items if isinstance(i, dict)] if isinstance(items, list) else []
+    return tuple(dict.fromkeys(" ".join(m.split())[:300] for m in messages if m.strip()))
+
+
+def _not_started_check(repo_slug: str, check: dict[str, Any], timeout: int) -> NotStartedCheck | None:
+    url = str(check.get("detailsUrl") or "")
+    match = _ACTIONS_JOB_URL_RE.search(url)
+    if match is None:
+        return None
+    check_run_id = int(match.group(1))  # an Actions job and its check run have the same id
+    job = run_gh_json(["gh", "api", f"repos/{repo_slug}/actions/jobs/{check_run_id}"], timeout=timeout)
+    if not isinstance(job, dict) or job.get("steps"):
+        return None
+    messages = _annotation_messages(repo_slug, check_run_id, timeout)
+    return NotStartedCheck(str(check.get("name") or "check"), check_run_id, url, messages)
+
+
+def find_not_started_checks(
+    repo_slug: str, failed_checks: list[dict[str, Any]], *, limit: int = 5, timeout: int = 15
+) -> list[NotStartedCheck]:
+    """Find the failed checks (`statusCheckRollup` items) that ran no step, such as a job stopped by a budget limit.
+
+    Such a job has no log, so its check-run annotations are the only place that gives the reason. Checks that cannot
+    be read are left out: the result explains failures and must not decide a gate.
+    """
+    found: list[NotStartedCheck] = []
+    for check in failed_checks[:limit]:
+        with contextlib.suppress(RuntimeError):
+            item = _not_started_check(repo_slug, check, timeout)
+            if item is not None:
+                found.append(item)
+    return found
 
 
 def fetch_issue_via_gh(
