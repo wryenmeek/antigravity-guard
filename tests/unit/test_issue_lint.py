@@ -533,6 +533,13 @@ def test_existing_test_that_is_only_run_requires_no_skill_criteria(tmp_path: Pat
             )
         ),
         "`pytest --snapshot-update tests/test_release.py` passes.",
+        "`pytest --junitxml tests/test_release.py` passes.",
+        "`pytest --junitxml=tests/test_release.py` passes.",
+        "`pytest --junit-xml=tests/test_release.py` passes.",
+        "`pytest --log-file tests/test_release.py` passes.",
+        "`pytest --log-file=tests/test_release.py` passes.",
+        "`pytest --result-log tests/test_release.py` passes.",
+        "`pytest --basetemp tests/test_release.py` passes.",
         "`pytest -q > tests/test_release.py`",
         "`pytest -q; rm tests/test_release.py`",
         "`ruff format tests/test_release.py` is clean.",

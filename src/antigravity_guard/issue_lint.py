@@ -22,7 +22,7 @@ from antigravity_guard.skill_receipts import (
 )
 
 _PATH_TOKEN_RE = re.compile(
-    r"(?:^|[\s`\"'(])([a-zA-Z0-9_.\-]+(?:/[a-zA-Z0-9_.\-*{}]+)+(?:\.[a-zA-Z0-9]+)?|[a-zA-Z0-9_.\-]+\.[a-zA-Z0-9]{1,6})(?=$|[\s`\"'),:;])"
+    r"(?:^|[\s`\"'(=])([a-zA-Z0-9_.\-]+(?:/[a-zA-Z0-9_.\-*{}]+)+(?:\.[a-zA-Z0-9]+)?|[a-zA-Z0-9_.\-]+\.[a-zA-Z0-9]{1,6})(?=$|[\s`\"'),:;])"
 )
 # The bounded target-versus-reference convention (#58). A path counts as a deliverable unless every mention of it is
 # excluded here, so an undeclared or ambiguous path still enforces its required skills.
@@ -33,7 +33,10 @@ _HTML_COMMENT_RE = re.compile(r"<!--.*?(?:-->|\Z)", re.DOTALL)
 _FENCE_RE = re.compile(r"^\s*(`{3,}|~{3,})(.*)$")
 _CODE_SPAN_RE = re.compile(r"(?<!`)`([^`\n]+)`(?!`)")
 _PYTEST_COMMAND_RE = re.compile(r"^(?:(?:uv|poetry)\s+run\s+(?:-\S+\s+)*)?(?:python3?\s+-m\s+)?pytest\s[^|&;<>$()]*$")
-_WRITING_OPTION_RE = re.compile(r"\s-\S*(?:update|regen|overwrite|fix|create|writ)", re.IGNORECASE)
+_WRITING_OPTION_RE = re.compile(
+    r"\s-\S*(?:update|regen|overwrite|fix|create|writ|junitxml|junit-xml|log-file|result-log|basetemp)",
+    re.IGNORECASE,
+)
 _EDIT_WORD_RE = re.compile(
     r"\b(?:(?:add|writ|rewrit|creat|extend|expand|updat|modif|chang|edit|adjust|refactor|fix|remov|delet|renam|replac"
     r"|introduc|implement|migrat|mov|need|includ)\w*"
