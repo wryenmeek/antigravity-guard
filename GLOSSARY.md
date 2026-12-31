@@ -82,6 +82,14 @@ _Avoid_: bare audit, skill check, receipt check
 The maturity state of an Advisory Obligation that has met sustained adoption, zero-override, and narrow-scope criteria to become an Enforcement Gate.
 _Avoid_: ready-to-enforce, graduated rule
 
+**Model Tier**:
+A model paired with an effort level, such as `gemini-4-carbon:high`, that a skill or agent ran on.
+_Avoid_: model config, model level
+
+**First-Pass Success**:
+A completed Issue Audit Ledger in which every acceptance criterion is implemented and no finding needed a fix. It is the quality measure of a Model Tier.
+_Avoid_: pass rate, clean run
+
 ### Issue Lifecycle
 
 **Lifecycle Guard**:

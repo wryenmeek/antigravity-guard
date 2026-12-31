@@ -161,6 +161,7 @@ def get_session_telemetry(cid: str, conv_dirs: tuple[str, ...] | None = None) ->
 
     uncached = cached = thoughts = candidates = 0
     model_name = "gemini-3.8-flash-tiered"
+    models: set[str] = set()
     for _idx, data in rows:
         if not isinstance(data, bytes):
             continue
@@ -171,6 +172,7 @@ def get_session_telemetry(cid: str, conv_dirs: tuple[str, ...] | None = None) ->
         candidates += ca
         if row_model:
             model_name = row_model
+            models.add(row_model)
 
     output_total = thoughts + candidates
     gross_context = uncached + cached + output_total
@@ -179,6 +181,7 @@ def get_session_telemetry(cid: str, conv_dirs: tuple[str, ...] | None = None) ->
         "cid": cid,
         "turns": len(rows),
         "model": model_name,
+        "models": sorted(models),
         "uncached_prompt": uncached,
         "cached_prompt": cached,
         "thoughts": thoughts,
@@ -646,6 +649,62 @@ def _discover_child_sessions(
                 discovered.update(skill_receipts._extract_child_subagent_ids(transcript))
                 break
     return sorted(discovered - direct_lower)
+
+
+def _discover_child_session_epochs(
+    direct_session_ids: set[str],
+    brain_dirs: tuple[str, ...] | None = None,
+) -> dict[str, float | None]:
+    """Finds timestamps on transcript entries that directly record child creation."""
+    env_dir = os.getenv("ANTIGRAVITY_BRAIN_DIR", "").strip()
+    roots = brain_dirs or ((env_dir,) if env_dir else _DEFAULT_BRAIN_DIRS)
+    direct_lower = {cid.lower() for cid in direct_session_ids}
+    epochs: dict[str, float | None] = {}
+    for cid in sorted(direct_lower):
+        if not _UUID_SAFE_RE.match(cid):
+            continue
+        for root in roots:
+            transcript = Path(os.path.expanduser(root)) / cid / ".system_generated" / "logs" / "transcript.jsonl"
+            if transcript.is_file():
+                epochs.update(_read_child_creation_epochs(transcript, direct_lower))
+                break
+    return epochs
+
+
+def _read_child_creation_epochs(transcript: Path, direct_lower: set[str]) -> dict[str, float | None]:
+    """Reads only explicit child-creation records; a timestamp is optional."""
+    epochs: dict[str, float | None] = {}
+    with contextlib.suppress(OSError), transcript.open(encoding="utf-8", errors="ignore") as fh:
+        for line in fh:
+            if "created the following subagent:" not in line.lower():
+                continue
+            with contextlib.suppress(json.JSONDecodeError):
+                entry = json.loads(line)
+                for child_id, epoch in _child_creation_epochs(entry, direct_lower).items():
+                    previous = epochs.get(child_id)
+                    if child_id not in epochs or previous is None or (epoch is not None and epoch < previous):
+                        epochs[child_id] = epoch
+    return epochs
+
+
+def _child_creation_epochs(entry: Any, direct_lower: set[str]) -> dict[str, float | None]:
+    """Extracts child IDs and the timestamp from one valid creation record."""
+    if not isinstance(entry, dict) or str(entry.get("status", "")).upper() == "ERROR":
+        return {}
+    marker = "created the following subagent:"
+    creation_text = ""
+    for key in ("content", "result"):
+        value = entry.get(key)
+        if isinstance(value, str) and (marker_index := value.lower().find(marker)) >= 0:
+            creation_text = value[marker_index + len(marker) :]
+            break
+    child_ids = skill_receipts._UUID4_RE.findall(creation_text)
+    if not child_ids or (child_id := child_ids[0].lower()) in direct_lower:
+        return {}
+    epoch = skill_receipts._parse_row_epoch(entry)
+    if epoch is None:
+        epoch = skill_receipts._parse_iso_epoch(str(entry.get("timestamp") or ""))
+    return {child_id: epoch}
 
 
 def generate_and_post_telemetry(

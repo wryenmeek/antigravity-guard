@@ -143,6 +143,7 @@ antigravity-guard verify --pr <PR_NUMBER> [--post-status] [--pending-when-missin
 antigravity-guard verify-skills [--cwd PATH] [--staged-only] [--session-id UUID] [--trusted-base-ref REF]
 antigravity-guard discover-skills [--cwd PATH] [--link-missing] [--json]
 antigravity-guard audit-skills [--cwd PATH] [--limit 30] [--check-promotion] [--strict] [--json]
+antigravity-guard eval-models [--cwd PATH] [--skill NAME] [--min-quality 0.95] [--compare BASELINE CANDIDATE] [--routes PATH] [--strict] [--json]
 antigravity-guard init-skills [--cwd PATH] [--force] [--auto]
 antigravity-guard verify-issue [--cwd PATH] [--issue N] [--mode commit|strict] [--commit-msg MSG] [--transcript-path PATH] [--no-verify-transcripts]
 antigravity-guard lint-issue [--cwd PATH] (--issue N | --issues SPEC | --all-ready | --file PATH) [--repo owner/repo] [--strict] [--json]
@@ -191,6 +192,44 @@ Schema:
   - `broad_wildcards`: root-level catch-alls (`*`, `**`, `**/*`, `**/*.*`), or a pattern matching `>= 80%` of tracked files in a repository with `>= 10` tracked files.
   - `overlapping_rules`: two rules that require the same skill on an identical pattern or on at least one common tracked file. Separate `"gate"` and `"advisory"` rules on one glob with disjoint skill lists are fine.
   - `uncovered_groups`: file types that no rule covers.
+
+---
+
+## Model & Effort Scorecard (`eval-models`)
+
+`eval-models` compares the `(model, effort)` tiers that your sessions already used for each skill and agent, and suggests a cheaper tier when the records show that quality holds. It reads local files only, runs no model, and gives the same output for the same files.
+
+```bash
+antigravity-guard eval-models --json
+antigravity-guard eval-models --skill ce-code-review --min-quality 0.9
+antigravity-guard eval-models --compare gemini-4-carbon:high gemini-4-hydrogen:medium   # two tiers
+antigravity-guard eval-models --compare ..2026-12-01 2026-12-01..                       # before and after an update
+```
+
+**Sources, joined by session ID**
+
+| Source | Gives | When missing |
+| :--- | :--- | :--- |
+| Skill Receipts (`skill-receipts.jsonl`) | Which session used which skill, or delegated to which agent | Nothing to score |
+| Antigravity conversation databases | Model, turns, Billed Tokens, cache hit % | The session is not scored |
+| Issue Audit Ledgers (`issue_<N>_audit.json`) | First-pass result | First-pass rate is `unknown` |
+| Router request log (`--routes PATH`, `$CODEX_GATEWAY_REQUEST_LOG_PATH`, or `~/.claude/model-gateway/logs/request-routes.jsonl`, optional) | Effort, profile, router cache and reasoning tokens | Effort is `unknown` |
+
+**What the numbers mean**
+
+- **Run:** for a skill, one session that recorded a receipt for it. The tokens and turns are those of the whole session, because receipts do not split a session by skill. For an agent (`subagent:<type>` or `workflow:<name>`), one child session. Receipts do not name the child, so children are scored only when their parent session delegated to one kind of agent; the others are counted in `unattributed_delegations`.
+- **First-pass success:** a completed ledger in which every acceptance criterion is `IMPLEMENTED` and no finding was `VERIFIED`, so the audit found nothing to fix. A ledger belongs to the auditor session that it names and to the session whose transcript shows that it launched that auditor. When both are runs of the same tier, it counts once. Open ledgers do not count. The ledger does not record fixes made before the audit. For a skill that performs the audit, a low rate can also mean a strict reviewer.
+- **Retry:** each further receipt of the same skill in the same session, for example a second read of `SKILL.md` after more edits. A `SKILL.md` that is read in several parts also counts more than once. Agents have no retry count, because parallel children look the same as retries.
+- **Billed tokens:** `Uncached + 0.25 * Cached + Output`, averaged per run, so the cost of every retry in a session is included. Claude Code and other external sessions have no Billed Tokens. They are counted in `external_sessions` and never scored or mixed in. Router token counts are shown under `routes` and never added.
+- **`unknown` and `mixed`:** the records hold no value, or hold several values for one session. An `unknown` or `mixed` model and a `mixed` effort are never ranked. A tier with an `unknown` effort is ranked, but the recommendation can then only be a change of model. Check the effort yourself before you change it.
+
+**Tier-down recommendation:** the baseline is the tier with the highest first-pass rate (the most expensive one on a tie). The recommendation is the cheapest tier that keeps at least `--min-quality` (default `0.95`) of that rate with fewer billed tokens and no more turns. Fewer retries decide a tie. There is no recommendation when the baseline never passed an audit at once. `pareto_optimal` marks tiers that no other tier beats on first-pass rate, billed tokens and turns together. Look at `outcomes` first: a rate from one or two audits proves little.
+
+**`--compare`** takes two `MODEL[:EFFORT]` tiers or two `START..END` windows (ISO dates in UTC, end not included). A metric is a regression when it is worse than the baseline by more than the quality tolerance.
+
+**Exit codes:** `0` when the evaluation runs, also when it finds a regression (read `compare.regressed`). With `--strict`, `1` when a required input is missing or invalid: no receipts, no measured session, no linked completed ledger, an unreadable ledger or named route log, or a `--compare` side that matches no run. Without `--strict` these are warnings and are listed in `problems`. `2` for an invalid option.
+
+`antigravity-guard prune` removes untracked completed ledgers and the receipt log keeps its newest entries only, so old results can disappear from the scorecard.
 
 ---
 
