@@ -33,8 +33,9 @@ antigravity-guard lint-issue [--cwd PATH] (--issue N | --issues SPEC | --all-rea
 1. Run formatters, static exports, and code edits *before* the final skill review pass.
 2. For staged multi-skill reviews, prefer the `pre-commit-review` Bundled Workflow (`run_workflow`, see Section 6); for ad-hoc single-skill reviews, delegate via `invoke_subagent` (Claude Code: the `Agent`/`Task` tool). Both record corroborated receipts without bloating parent context.
 3. Evaluate both `gate` and `advisory` rules in `.github/required-skills.json` plus any issue `### Skill Review Criteria`, validate findings, and remediate 100% of verified defects before committing.
-4. Before marking an issue `ready-for-agent` in opted-in repos, verify blast radius with `infigraph` and run `antigravity-guard lint-issue --issue <N>` (or `--issues` / `--all-ready --strict` for batches; use `<!-- lint-issue: allow-hitl -->` only for intentional HITL overrides).
-5. **Mixed-Tool Provenance:** Commits carrying `Claude-Session-ID:` or `External-Session-ID:` are attested alongside `Antigravity-Session-ID:` during `post` and `verify`.
+4. Before publishing a new issue in opted-in repos, write the body to a file and run `antigravity-guard lint-issue --file <draft.md> --strict`; run `gh issue create --body-file <draft.md>` once it passes. List files the issue cites but will not edit under `### Reference-only paths`, and write real targets in backticks: `lint-issue` requires skill criteria for every other path, skipping only whole double-quoted literals and existing test paths invoked solely in read-only inline `` `pytest <path>` `` commands when no line mentions editing tests.
+5. Before marking an issue `ready-for-agent` in opted-in repos, verify blast radius with `infigraph` and run `antigravity-guard lint-issue --issue <N>` (or `--issues` / `--all-ready --strict` for batches; use `<!-- lint-issue: allow-hitl -->` only for intentional HITL overrides).
+6. **Mixed-Tool Provenance:** Commits carrying `Claude-Session-ID:` or `External-Session-ID:` are attested alongside `Antigravity-Session-ID:` during `post` and `verify`.
 
 ### 4. Prune, Validate & Sync Local Plugin
 ```bash
@@ -49,7 +50,7 @@ antigravity-guard version
 - **Setup & Discovery (`.github/required-skills.json`):** Run `antigravity-guard discover-skills --link-missing` to inventory local roots and symlink `~/.agents/skills/` clusters, then `antigravity-guard init-skills --auto` to generate repo-tailored rules (`"gate"` or `"advisory"`). Run `audit-skills --strict` to catch dead globs, missing skills, missing transitive deps, overly broad wildcards (root catch-alls or `>= 80%` of tracked files), and overlapping same-skill rules.
 - **Advisory → Gate Promotion (`audit-skills --check-promotion`):** Promote an `advisory` rule to `gate` only after $\ge 80\%$ adoption across $\ge 3$ commits/PRs, `0` manual overrides, clean CI runs, and tight globs.
 - **Glob Sizing:** Balance *co-change coupling* (avoid missing related files) against *relevance dilution* (avoid unbounded `**/*` wildcards that cause context thrashing). Prefer scoped brace globs like `src/**/*.{js,ts}`.
-- **Husky v9 Integration:** In Node/TS repos using Husky v9 (`npm install` resets `core.hooksPath` to `.husky/`), enforce `Antigravity-Session-ID:` UUIDv4 trailers inside `.husky/commit-msg` rather than `git config core.hooksPath .githooks`.
+- **Husky v9 Integration:** In Node/TS repos using Husky v9 (`npm install` resets `core.hooksPath` to `.husky/`), put the Commit Receipt check in `.husky/commit-msg` rather than running `git config core.hooksPath .githooks`. Accept any of `Antigravity-Session-ID:`, `Claude-Session-ID:`, or `External-Session-ID:`, and reject a message that has none of them.
 
 ### 6. Bundled Workflows (`run_workflow`)
 Read the target workflow's `workflow.json` under `~/.gemini/config/plugins/antigravity-guard/workflows/<name>/` for the authoritative `Args` schema, then invoke `run_workflow(ScriptPath=..., Args=...)` to keep heavy fan-out work out of parent context:

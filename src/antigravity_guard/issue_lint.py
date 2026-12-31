@@ -4,13 +4,11 @@ from __future__ import annotations
 
 import json
 import re
-import subprocess
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
 
-from antigravity_guard import _git
 from antigravity_guard.github import (
     fetch_all_ready_issue_numbers,
     fetch_blocked_by_via_gh,
@@ -24,8 +22,28 @@ from antigravity_guard.skill_receipts import (
 )
 
 _PATH_TOKEN_RE = re.compile(
-    r"(?:^|[\s`\"'(])([a-zA-Z0-9_.\-]+(?:/[a-zA-Z0-9_.\-*{}]+)+(?:\.[a-zA-Z0-9]+)?|[a-zA-Z0-9_.\-]+\.[a-zA-Z0-9]{1,6})(?=$|[\s`\"'),:;])"
+    r"(?:^|[\s`\"'(=])([a-zA-Z0-9_.\-]+(?:/[a-zA-Z0-9_.\-*{}]+)+(?:\.[a-zA-Z0-9]+)?|[a-zA-Z0-9_.\-]+\.[a-zA-Z0-9]{1,6})(?=$|[\s`\"'),:;])"
 )
+# The bounded target-versus-reference convention (#58). A path counts as a deliverable unless every mention of it is
+# excluded here, so an undeclared or ambiguous path still enforces its required skills.
+_REFERENCE_ONLY_HEADING_RE = re.compile(r"^#{2,6}\s+reference[- ]only\s+paths\s*:?\s*$", re.IGNORECASE)
+# A heading, a horizontal rule (or heading underline), or a checklist item.
+_SECTION_END_RE = re.compile(r"^(?:\s*#{1,6}\s|\s*(?:[-*+]|\d+[.)])\s+\[[ xX]\]|\s*[-=*_]{3,}\s*$)")
+_HTML_COMMENT_RE = re.compile(r"<!--.*?(?:-->|\Z)", re.DOTALL)
+_FENCE_RE = re.compile(r"^\s*(`{3,}|~{3,})(.*)$")
+_CODE_SPAN_RE = re.compile(r"(?<!`)`([^`\n]+)`(?!`)")
+_PYTEST_COMMAND_RE = re.compile(r"^(?:(?:uv|poetry)\s+run\s+(?:-\S+\s+)*)?(?:python3?\s+-m\s+)?pytest\s[^|&;<>$()]*$")
+_WRITING_OPTION_RE = re.compile(
+    r"\s-\S*(?:update|regen|overwrite|fix|create|writ|junitxml|junit-xml|log-file|result-log|basetemp)",
+    re.IGNORECASE,
+)
+_EDIT_WORD_RE = re.compile(
+    r"\b(?:(?:add|writ|rewrit|creat|extend|expand|updat|modif|chang|edit|adjust|refactor|fix|remov|delet|renam|replac"
+    r"|introduc|implement|migrat|mov|need|includ)\w*"
+    r"|covers?|new|positive|negative|regression)\b",
+    re.IGNORECASE,
+)
+_TEST_WORD_RE = re.compile(r"\b(?:(?:py)?test\w*|coverage)\b", re.IGNORECASE)
 _VERSION_RE = re.compile(r"^v?\d+(?:\.\d+)+$")
 _BLAST_RADIUS_RE = re.compile(
     r"\b(?:blast[\s\-_]?radius|infigraph|file-deps|ripple\s+effects?|impact)\b", re.IGNORECASE
@@ -62,17 +80,74 @@ def _normalize_skill(name: str) -> str:
 
 
 def _extract_referenced_paths(text: str) -> list[str]:
-    """Extracts plausible repository-relative file paths or filenames from issue text."""
+    """Extracts plausible repository-relative file paths or filenames from issue text.
+
+    Skips a path that is the whole of a double-quoted literal (`"README.md"`), which is usually a fixture value.
+    """
     seen: set[str] = set()
     paths: list[str] = []
-    for raw in _PATH_TOKEN_RE.findall(text):
-        cleaned = raw.removeprefix("./").lstrip("/")
+    for match in _PATH_TOKEN_RE.finditer(text):
+        if match.group(0).startswith('"') and text[match.end() : match.end() + 1] == '"':
+            continue
+        cleaned = match.group(1).removeprefix("./").lstrip("/")
         if not cleaned or _VERSION_RE.match(cleaned) or cleaned.startswith("http"):
             continue
         if cleaned not in seen:
             seen.add(cleaned)
             paths.append(cleaned)
     return paths
+
+
+def _drop_hidden_reference_only_headings(comment: re.Match[str]) -> str:
+    """Returns an HTML comment without the reference-only headings in it; every path in the comment stays."""
+    return "\n".join(line for line in comment.group(0).splitlines() if not _REFERENCE_ONLY_HEADING_RE.match(line))
+
+
+def _drop_reference_only_sections(body: str) -> str:
+    """Removes each `### Reference-only paths` section, up to the next heading, horizontal rule, or checklist item.
+
+    A heading inside a code fence or an HTML comment never opens a section, so a quoted example of the convention or an
+    issue-template hint hides nothing.
+    """
+    body = _HTML_COMMENT_RE.sub(_drop_hidden_reference_only_headings, body)
+    kept: list[str] = []
+    fence = ""
+    in_section = False
+    for line in body.splitlines():
+        marker = _FENCE_RE.match(line)
+        if marker and not fence:
+            fence = marker.group(1)
+        elif marker and marker.group(1).startswith(fence) and not marker.group(2).strip():
+            fence = ""
+        if _SECTION_END_RE.match(line):
+            in_section = not fence and _REFERENCE_ONLY_HEADING_RE.match(line) is not None
+        if not in_section:
+            kept.append(line)
+    return "\n".join(kept)
+
+
+def _only_runs_existing_tests(command: str, repo_root: Path) -> bool:
+    """True for a plain `pytest` command that names existing files and has no option that rewrites them."""
+    if not _PYTEST_COMMAND_RE.match(command.strip()) or _WRITING_OPTION_RE.search(command):
+        return False
+    return all((repo_root / path).exists() for path in _extract_referenced_paths(command))
+
+
+def _mentions_test_edits(text: str) -> bool:
+    """True when any single line pairs an editing word with a word for tests."""
+    return any(_EDIT_WORD_RE.search(line) and _TEST_WORD_RE.search(line) for line in text.splitlines())
+
+
+def _extract_deliverable_paths(body: str, repo_root: Path) -> list[str]:
+    """Extracts the paths an issue may edit: all referenced paths minus the ones it only reads or runs.
+
+    Fails closed: a path mentioned anywhere else counts, and `pytest` arguments count when any line of the issue
+    talks about adding or changing tests.
+    """
+    text = _drop_reference_only_sections(body)
+    if not _mentions_test_edits(text):
+        text = _CODE_SPAN_RE.sub(lambda m: "" if _only_runs_existing_tests(m.group(1), repo_root) else m.group(0), text)
+    return _extract_referenced_paths(text)
 
 
 def _matching_required_skills(repo_root: Path, paths: list[str]) -> list[str]:
@@ -169,52 +244,6 @@ def _skill_mentioned_in_body(skill: str, body_lower: str) -> bool:
     return skill.lower() in body_lower or norm in body_lower.replace("-", "_")
 
 
-def _fetch_issue_via_gh(issue_num: int, repo_root: Path, repo: str | None) -> dict[str, Any]:
-    """Fetches issue title, body, and labels via `gh issue view`."""
-    cmd = ["gh", "issue", "view", str(issue_num), "--json", "title,body,labels"]
-    if repo:
-        cmd.extend(["-R", repo])
-    res = subprocess.run(
-        cmd,
-        cwd=str(repo_root),
-        capture_output=True,
-        text=True,
-        timeout=15,
-        check=False,
-        env=_git.clean_env(),
-    )
-    if res.returncode != 0:
-        raise RuntimeError(res.stderr.strip() or f"gh issue view #{issue_num} failed with exit {res.returncode}")
-    data = json.loads(res.stdout)
-    if not isinstance(data, dict):
-        raise RuntimeError(f"Unexpected gh issue view payload for #{issue_num}")
-    return data
-
-
-def _fetch_blocked_by_via_gh(issue_num: int, repo_root: Path, repo_slug: str | None) -> set[int] | None:
-    """Fetches native GitHub `blocked_by` issue numbers via `gh api`, returning None if unavailable."""
-    if not repo_slug:
-        return None
-    res = subprocess.run(
-        ["gh", "api", f"repos/{repo_slug}/issues/{issue_num}/dependencies/blocked_by?per_page=100"],
-        cwd=str(repo_root),
-        capture_output=True,
-        text=True,
-        timeout=15,
-        check=False,
-        env=_git.clean_env(),
-    )
-    if res.returncode != 0:
-        return None
-    try:
-        items = json.loads(res.stdout)
-    except json.JSONDecodeError:
-        return None
-    if not isinstance(items, list):
-        return None
-    return {int(item["number"]) for item in items if isinstance(item, dict) and "number" in item}
-
-
 def _detect_single_cycle(start_num: int, direct_blockers: set[int], repo_root: Path, repo_slug: str | None) -> bool:
     """Bounded BFS (`depth <= 10`) to detect a `blocked_by` cycle back to `start_num`."""
     if not direct_blockers or not repo_slug:
@@ -297,8 +326,7 @@ def lint_issue_body(
     if not _BLAST_RADIUS_RE.search(body):
         errors.append("Missing blast-radius / `infigraph` verification section or note.")
 
-    ref_paths = _extract_referenced_paths(body)
-    matched_skills = _matching_required_skills(repo_root, ref_paths)
+    matched_skills = _matching_required_skills(repo_root, _extract_deliverable_paths(body, repo_root))
     body_lower = body.lower()
     missing_skills = [s for s in matched_skills if not _skill_mentioned_in_body(s, body_lower)]
     if missing_skills:

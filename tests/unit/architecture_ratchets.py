@@ -9,7 +9,7 @@ Ratchets, by name:
   `_run_git` / `_clean_env` / `_cli_mod` helpers (`find_architecture_violations`).
 - `commit-message-join`: only `telemetry.commit_message_text` joins `messageHeadline` and `messageBody`.
 - `untrusted-wording`: the untrusted-data framing lives only in `workflows._untrusted_note`.
-- `subprocess-json`: `json.loads` of subprocess output routes through `github.run_gh_json` (remaining sites budgeted).
+- `subprocess-json`: `json.loads` of subprocess output routes through `github.run_gh_json` (no legacy sites left).
 - `workflow-args`: Bundled Workflow `args` keys are declared in `workflow.json`.
 - `issue-comment-blocks`: workflow scripts embed issue comments through the shared `wf.*_block` helpers.
 - `private-helper-test-calls`: direct test calls to `antigravity_guard` private helpers.
@@ -47,8 +47,8 @@ SUBPROCESS_JSON_OWNER: Owner = ("github.py", "run_gh_json")
 
 # Pre-existing violations, counted per file. These only shrink (see `check_budget`).
 CLI_MOD_BUDGET: dict[str, int] = {"github.py": 1, "hooks.py": 1, "telemetry.py": 1}
-GH_SUBPROCESS_BUDGET: dict[str, int] = {"github.py": 2, "issue_lint.py": 1}
-SUBPROCESS_JSON_BUDGET: dict[str, int] = {"github.py": 6, "workflows.py": 5, "issue_lint.py": 2}
+GH_SUBPROCESS_BUDGET: dict[str, int] = {"github.py": 1}
+SUBPROCESS_JSON_BUDGET: dict[str, int] = {}
 
 _ARGS_NAMES = frozenset({"args", "workflow_args"})
 _COMMIT_KEYS = frozenset({"messageHeadline", "messageBody"})

@@ -408,7 +408,7 @@ def test_lint_issues_batch_all_ready_non_empty_uses_github_adapter(tmp_path: Pat
 def test_github_gh_adapter_enforces_timeout_15_and_strips_git_hook_env(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Positive test: github._run_gh_json passes timeout=15 and strips _GIT_HOOK_ENV_VARS."""
+    """Positive test: github.run_gh_json passes timeout=15 and strips _GIT_HOOK_ENV_VARS."""
     monkeypatch.setenv("GIT_DIR", "/tmp/fake-git-dir")
     monkeypatch.setenv("GIT_WORK_TREE", "/tmp/fake-work-tree")
     captured: dict[str, object] = {}
@@ -427,3 +427,147 @@ def test_github_gh_adapter_enforces_timeout_15_and_strips_git_hook_env(
     assert isinstance(env, dict)
     assert "GIT_DIR" not in env
     assert "GIT_WORK_TREE" not in env
+
+
+_FOOTER = "\n## Blast Radius\ninfigraph checked.\n## Acceptance Criteria\n- [ ] Documentation: N/A — no doc changes.\n"
+_SRC_SKILLS = ("tdd", "code-review")
+
+
+def _missing_skills(repo: Path, body: str) -> set[str]:
+    """Skills that `lint_issue_body` reports as missing for `body`, which names no skill itself."""
+    _write_required_skills(repo)
+    _, msg = issue_lint.lint_issue_body(body + _FOOTER, repo)
+    return {skill for skill in (*_SRC_SKILLS, "writing-for-agents") if skill in msg}
+
+
+@pytest.mark.parametrize(
+    "heading", ["## Reference-only paths", "### reference only paths:", "###### Reference-Only Paths"]
+)
+def test_reference_only_section_requires_no_skill_criteria(tmp_path: Path, heading: str) -> None:
+    """A docs ticket can cite source files as context without their skill criteria (#58)."""
+    body = f"Write the ADR.\n\n{heading}\n- `src/app/handler.py`\n- src/app/other.py\n"
+    assert _missing_skills(tmp_path, body) == set()
+    assert _missing_skills(tmp_path, body.replace("\n", "\r\n")) == set()
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        "Change `src/app/handler.py`.",
+        "Change src/app/handler.py now.",
+        # Context wording and near-miss headings do not declare anything.
+        "For context only, see `src/app/handler.py` (read-only).",
+        "## Context\n- `src/app/handler.py`",
+        "## Reference-only paths and targets\n- `src/app/handler.py`",
+        # A second mention outside the section wins.
+        "### Reference-only paths\n- `src/app/handler.py`\n### Plan\nEdit `src/app/handler.py`.",
+        # The section ends at the next heading or horizontal rule and at a checklist item.
+        "### Reference-only paths\n- `docs/a.md`\n\n---\nEdit `src/app/handler.py`.",
+        "### Reference-only paths\n- `docs/a.md`\n1. [ ] Refactor `src/app/handler.py`",
+        "### Reference-only paths\n- `docs/a.md`\n#### Targets\n- `src/app/handler.py`",
+        "### Reference-only paths\n- `docs/a.md`\n- [ ] Refactor\n  `src/app/handler.py`",
+        # A heading inside a code fence is an example, and an unclosed fence hides nothing after a heading.
+        "```md\n### Reference-only paths\n```\n- `src/app/handler.py`",
+        "````md\n```\n### Reference-only paths\n```\n- `src/app/handler.py`\n````",
+        "### Reference-only paths\n```\nx\n## Plan\n- `src/app/handler.py`",
+        "### Reference-only paths\n- `docs/a.md`\n\n ## Plan\nEdit `src/app/handler.py`.",
+        "<!--\n### Reference-only paths\nList context files.\n-->\nEdit `src/app/handler.py`.",
+        "<!--\n### Reference-only paths\n- `src/app/handler.py`\n-->",
+        "<!-- never closed\n### Reference-only paths\n- `src/app/handler.py`",
+    ],
+)
+def test_undeclared_or_ambiguous_source_paths_still_require_skills(tmp_path: Path, body: str) -> None:
+    """Every path without an unambiguous reference-only declaration enforces the matching rules (#58)."""
+    assert _missing_skills(tmp_path, body) == set(_SRC_SKILLS)
+
+
+def test_double_quoted_literal_is_not_a_referenced_path(tmp_path: Path) -> None:
+    """Only a path that is the whole quoted literal is skipped, and only where it is quoted (#58)."""
+    assert _missing_skills(tmp_path, 'Use the fixtures "README.md" and `{"pattern": "src/a.py"}`.') == set()
+    assert _missing_skills(tmp_path, 'Set "README.md" in the fixture, then edit `README.md`.') == {"writing-for-agents"}
+    assert _missing_skills(tmp_path, 'Rename the "old name" in src/a.py to "new name".') == set(_SRC_SKILLS)
+    assert _missing_skills(tmp_path, 'Do "edit src/a.py today".') == set(_SRC_SKILLS)
+
+
+def _write_test_rule(repo: Path) -> None:
+    (repo / ".github").mkdir()
+    rule = {"pattern": "tests/**/*.py", "required_skills": ["tdd"], "enforcement": "gate"}
+    (repo / ".github" / "required-skills.json").write_text(json.dumps({"rules": [rule]}), encoding="utf-8")
+    (repo / "tests").mkdir()
+    (repo / "tests" / "test_release.py").write_text("", encoding="utf-8")
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "pytest tests/test_release.py",
+        "uv run --locked pytest -q tests/test_release.py::test_tag",
+        "python -m pytest tests/test_release.py -k tag",
+    ],
+)
+def test_existing_test_that_is_only_run_requires_no_skill_criteria(tmp_path: Path, command: str) -> None:
+    """A verification command does not make an existing test file a deliverable (#58, seen in #162)."""
+    _write_test_rule(tmp_path)
+    ok, msg = issue_lint.lint_issue_body(f"Bind the variable.\n- [ ] `{command}` passes.\n{_FOOTER}", tmp_path)
+    assert ok, msg
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        "`pytest tests/test_new.py` passes.",  # must be created first
+        "`pytest tests/test_release.py` passes. Then see `tests/test_release.py`.",
+        "Add a regression case, then run `pytest tests/test_release.py`.",
+        "- [ ] Extend the unit tests.\n- [ ] `pytest tests/test_release.py` passes.",
+        "**Negative test:** a bad tag fails.\n`pytest tests/test_release.py` passes.",
+        *(
+            f"- [ ] {line}\n- [ ] `pytest tests/test_release.py` passes."
+            for line in (
+                "Rewrite the tag tests.",
+                "Replace the flaky test.",
+                "Introduce a test for a bad tag.",
+                "This needs a test for a bad tag.",
+                "Add coverage for a bad tag.",
+                "Add a case to `test_tag`.",
+                "Move the tag tests.",
+            )
+        ),
+        "`pytest --snapshot-update tests/test_release.py` passes.",
+        "`pytest --junitxml tests/test_release.py` passes.",
+        "`pytest --junitxml=tests/test_release.py` passes.",
+        "`pytest --junit-xml=tests/test_release.py` passes.",
+        "`pytest --log-file tests/test_release.py` passes.",
+        "`pytest --log-file=tests/test_release.py` passes.",
+        "`pytest --result-log tests/test_release.py` passes.",
+        "`pytest --basetemp tests/test_release.py` passes.",
+        "`pytest -q > tests/test_release.py`",
+        "`pytest -q; rm tests/test_release.py`",
+        "`ruff format tests/test_release.py` is clean.",
+        "Run pytest tests/test_release.py by hand.",
+        "```bash\npytest tests/test_release.py\n```",
+    ],
+)
+def test_test_path_that_could_change_still_requires_skills(tmp_path: Path, body: str) -> None:
+    """`pytest` arguments stay deliverables whenever the issue could edit them (#58)."""
+    _write_test_rule(tmp_path)
+    ok, msg = issue_lint.lint_issue_body(body + "\n" + _FOOTER, tmp_path)
+    assert not ok
+    assert "required skill(s): tdd" in msg
+
+
+def test_reference_only_paths_are_still_checked_for_existence(tmp_path: Path) -> None:
+    """The readiness audit keeps reporting a cited file that does not exist (#58)."""
+    from antigravity_guard import workflows
+
+    checked = workflows.check_issue_referenced_paths(tmp_path, "### Reference-only paths\n- `src/gone.py`\n")
+    assert checked["missing"] == ["src/gone.py"]
+
+
+def test_strict_file_lint_rejects_draft_that_only_cites_reference_paths(tmp_path: Path) -> None:
+    """Moving every path to the reference-only section cannot satisfy `--strict` vacuously (#58)."""
+    _write_required_skills(tmp_path)
+    draft = tmp_path / "draft.md"
+    draft.write_text("### Reference-only paths\n- `src/app/handler.py`\n" + _FOOTER, encoding="utf-8")
+    ok, msg = issue_lint.lint_issue(tmp_path, file_path=draft, strict=True)
+    assert not ok
+    assert "Strict mode requires at least one matched required skill" in msg

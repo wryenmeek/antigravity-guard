@@ -26,7 +26,7 @@ def run_gh(
     cwd: Path | str | None = None,
     timeout: int = DEFAULT_TIMEOUT_SEC,
 ) -> subprocess.CompletedProcess[str]:
-    """Run a `gh` CLI command with captured text output and an explicit timeout."""
+    """Run a `gh` CLI command with captured text output, git hook env stripped, and an explicit timeout."""
     return subprocess.run(
         ["gh", *args],
         cwd=str(cwd) if cwd is not None else None,
@@ -34,7 +34,36 @@ def run_gh(
         text=True,
         timeout=timeout,
         check=False,
+        env=clean_hook_env(),
     )
+
+
+class GhTimeoutError(RuntimeError):
+    """A `gh` call did not finish within its timeout."""
+
+
+class GhJsonError(RuntimeError):
+    """A `gh` call succeeded but did not print one JSON document."""
+
+
+def run_gh_json(cmd: list[str], *, cwd: Path | str | None = None, timeout: int = 15) -> Any:
+    """Runs a `gh` command (`cmd[0]` is `"gh"`) through `run_gh` and parses its stdout as JSON, failing closed.
+
+    Every failure raises `RuntimeError`; a timeout raises `GhTimeoutError` and unparseable output `GhJsonError`.
+    """
+    label = " ".join(cmd[:3])
+    try:
+        res = run_gh(cmd[1:], cwd=cwd, timeout=timeout)
+    except subprocess.TimeoutExpired as exc:
+        raise GhTimeoutError(f"{label} timed out after {timeout}s") from exc
+    except (OSError, ValueError) as exc:  # gh missing, or output that is not valid text
+        raise RuntimeError(f"{label} failed: {exc}") from exc
+    if res.returncode != 0:
+        raise RuntimeError(res.stderr.strip() or f"{label} failed with exit {res.returncode}")
+    try:
+        return json.loads(res.stdout)
+    except json.JSONDecodeError as exc:
+        raise GhJsonError(f"{label} returned invalid JSON: {exc}") from exc
 
 
 _REVIEW_THREADS_QUERY = """
@@ -111,17 +140,9 @@ def _git_origin_slug(target_dir: str) -> tuple[str | None, str | None]:
 
 
 def _gh_repo_slug(cwd: str | None, timeout: int) -> tuple[str | None, str | None]:
-    kwargs: dict[str, Any] = {"timeout": timeout, "capture_output": True, "text": True, "check": False}
-    if cwd and os.path.isdir(cwd):
-        kwargs["cwd"] = cwd
-    try:
-        res = subprocess.run(["gh", "repo", "view", "--json", "owner,name"], **kwargs)
-    except Exception:
-        return None, None
-    if res.returncode != 0:
-        return None, None
-    with contextlib.suppress(json.JSONDecodeError, TypeError):
-        data = json.loads(res.stdout)
+    run_dir = cwd if cwd and os.path.isdir(cwd) else None
+    with contextlib.suppress(RuntimeError, AttributeError):
+        data = run_gh_json(["gh", "repo", "view", "--json", "owner,name"], cwd=run_dir, timeout=timeout)
         return data.get("owner", {}).get("login"), data.get("name")
     return None, None
 
@@ -162,45 +183,12 @@ def resolve_pr_number(
     if repo:
         cmd += ["--repo", repo]
     cmd += ["--json", "number"]
-    kwargs: dict[str, Any] = {"timeout": timeout, "capture_output": True, "text": True, "check": False}
-    if cwd and os.path.isdir(cwd):
-        kwargs["cwd"] = cwd
-    try:
-        res = subprocess.run(cmd, **kwargs)
-    except Exception:
-        return None
-    if res.returncode != 0:
-        return None
-    with contextlib.suppress(json.JSONDecodeError, TypeError, ValueError):
-        number = json.loads(res.stdout).get("number")
+    run_dir = cwd if cwd and os.path.isdir(cwd) else None
+    with contextlib.suppress(RuntimeError, AttributeError):
+        number = run_gh_json(cmd, cwd=run_dir, timeout=timeout).get("number")
         if isinstance(number, int) and not isinstance(number, bool):
             return number
     return None
-
-
-def _decode_graphql_json(
-    res: subprocess.CompletedProcess[str],
-    pr_num: int,
-    cursor: str | None,
-    label: str,
-) -> dict[str, Any] | None:
-    """Validates HTTP/CLI exit status and parses GraphQL JSON, failing closed after page 1."""
-    if res.returncode != 0:
-        if cursor is None:
-            return None
-        prefix = (
-            "GraphQL pagination failed" if label == "commits" else f"GraphQL pagination failed on PR #{pr_num} {label}"
-        )
-        detail = f"on PR #{pr_num} (cursor {cursor})" if label == "commits" else f"(cursor {cursor})"
-        raise RuntimeError(f"{prefix} {detail}: {res.stderr.strip()}")
-    try:
-        parsed = json.loads(res.stdout)
-        return parsed if isinstance(parsed, dict) else None
-    except json.JSONDecodeError as exc:
-        if cursor is None:
-            return None
-        scope = f"on PR #{pr_num}" if label == "commits" else f"on PR #{pr_num} {label}"
-        raise RuntimeError(f"Malformed GraphQL response {scope} (cursor {cursor}): {exc}") from exc
 
 
 def _run_graphql_page(
@@ -212,18 +200,24 @@ def _run_graphql_page(
     timeout: int,
     label: str,
 ) -> dict[str, Any] | None:
-    """Executes one paginated GraphQL call via `gh api graphql`, failing closed on mid-page errors."""
+    """Executes one paginated GraphQL call via `gh api graphql`; only a failed first page returns None."""
     cmd = ["gh", "api", "graphql", "-F", f"owner={owner}", "-F", f"repo={repo_name}", "-F", f"pr={pr_num}"]
     if cursor:
         cmd.extend(["-F", f"cursor={cursor}"])
     cmd.extend(["-f", f"query={query}"])
     try:
-        res = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, check=False)
-    except subprocess.TimeoutExpired as exc:
+        parsed = run_gh_json(cmd, timeout=timeout)
+    except GhTimeoutError as exc:
         raise RuntimeError(
             f"GitHub CLI timed out after {timeout}s fetching PR #{pr_num} {label} (cursor: {cursor})"
         ) from exc
-    return _decode_graphql_json(res, pr_num, cursor, label)
+    except RuntimeError as exc:
+        if cursor is None:
+            return None
+        problem = "Malformed GraphQL response" if isinstance(exc, GhJsonError) else "GraphQL pagination failed"
+        scope = f"PR #{pr_num}" if label == "commits" else f"PR #{pr_num} {label}"
+        raise RuntimeError(f"{problem} on {scope} (cursor {cursor}): {exc}") from exc
+    return parsed if isinstance(parsed, dict) else None
 
 
 def _extract_unresolved_from_nodes(nodes: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -315,6 +309,22 @@ def _fetch_commits_via_graphql(
             return commits, head_sha
 
 
+def _view_pr_json(pr_num: int, fields: str, label: str, repo: str | None, timeout: int) -> dict[str, Any]:
+    """Reads `gh pr view --json <fields>`, raising `RuntimeError` that names the PR and `label` on any failure."""
+    cmd = ["gh", "pr", "view", str(pr_num), "--json", fields]
+    if repo:
+        cmd.extend(["-R", repo])
+    try:
+        data = run_gh_json(cmd, timeout=timeout)
+    except GhTimeoutError as exc:
+        raise RuntimeError(f"GitHub CLI timed out after {timeout}s fetching PR #{pr_num} {label}") from exc
+    except RuntimeError as exc:
+        raise RuntimeError(f"Failed to fetch PR #{pr_num} {label}: {exc}") from exc
+    if not isinstance(data, dict):
+        raise RuntimeError(f"Unexpected gh pr view payload for PR #{pr_num} {label}")
+    return data
+
+
 def get_all_pr_commits_and_head(
     pr_num: int,
     repo: str | None = None,
@@ -327,16 +337,7 @@ def get_all_pr_commits_and_head(
         if gql is not None:
             return gql
 
-    cmd = ["gh", "pr", "view", str(pr_num), "--json", "commits,headRefOid,headRefName"]
-    if repo:
-        cmd.extend(["-R", repo])
-    try:
-        res = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, check=False)
-    except subprocess.TimeoutExpired as exc:
-        raise RuntimeError(f"GitHub CLI timed out after {timeout}s fetching PR #{pr_num} commits") from exc
-    if res.returncode != 0:
-        raise RuntimeError(f"Failed to fetch PR #{pr_num} commits: {res.stderr.strip()}")
-    data = json.loads(res.stdout)
+    data = _view_pr_json(pr_num, "commits,headRefOid,headRefName", "commits", repo, timeout)
     return data.get("commits", []), data.get("headRefOid")
 
 
@@ -348,32 +349,12 @@ def get_pr_commits(pr_num: int, repo: str | None = None, timeout: int = DEFAULT_
 
 def get_pr_comments(pr_num: int, repo: str | None = None, timeout: int = DEFAULT_TIMEOUT_SEC) -> list[dict[str, Any]]:
     """Fetches all comments on a PR via `gh pr view`."""
-    cmd = ["gh", "pr", "view", str(pr_num), "--json", "comments"]
-    if repo:
-        cmd.extend(["-R", repo])
-    try:
-        res = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, check=False)
-    except subprocess.TimeoutExpired as exc:
-        raise RuntimeError(f"GitHub CLI timed out after {timeout}s fetching PR #{pr_num} comments") from exc
-    if res.returncode != 0:
-        raise RuntimeError(f"Failed to fetch PR #{pr_num} comments: {res.stderr.strip()}")
-    data = json.loads(res.stdout)
-    return data.get("comments", [])
+    return _view_pr_json(pr_num, "comments", "comments", repo, timeout).get("comments", [])
 
 
 def get_pr_body(pr_num: int, repo: str | None = None, timeout: int = DEFAULT_TIMEOUT_SEC) -> str:
     """Fetches the body markdown of a PR via `gh pr view`."""
-    cmd = ["gh", "pr", "view", str(pr_num), "--json", "body"]
-    if repo:
-        cmd.extend(["-R", repo])
-    try:
-        res = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, check=False)
-    except subprocess.TimeoutExpired as exc:
-        raise RuntimeError(f"GitHub CLI timed out after {timeout}s fetching PR #{pr_num} body") from exc
-    if res.returncode != 0:
-        raise RuntimeError(f"Failed to fetch PR #{pr_num} body: {res.stderr.strip()}")
-    data = json.loads(res.stdout)
-    return str(data.get("body") or "")
+    return str(_view_pr_json(pr_num, "body", "body", repo, timeout).get("body") or "")
 
 
 def post_commit_status(
@@ -413,28 +394,6 @@ def post_commit_status(
     return True, "Commit status posted successfully."
 
 
-def run_gh_json(cmd: list[str], *, cwd: Path | None = None, timeout: int = 15) -> Any:
-    """Runs a `gh` CLI command with hook-env stripping and fail-closed JSON parsing."""
-    try:
-        res = subprocess.run(
-            cmd,
-            cwd=str(cwd) if cwd is not None else None,
-            capture_output=True,
-            text=True,
-            timeout=timeout,
-            check=False,
-            env=clean_hook_env(),
-        )
-    except (OSError, subprocess.TimeoutExpired) as exc:
-        raise RuntimeError(f"{' '.join(cmd[:3])} failed: {exc}") from exc
-    if res.returncode != 0:
-        raise RuntimeError(res.stderr.strip() or f"{' '.join(cmd[:3])} failed with exit {res.returncode}")
-    try:
-        return json.loads(res.stdout)
-    except json.JSONDecodeError as exc:
-        raise RuntimeError(f"Invalid JSON from {' '.join(cmd[:3])}: {exc}") from exc
-
-
 def fetch_issue_via_gh(
     issue_num: int,
     repo_root: Path,
@@ -464,7 +423,7 @@ def fetch_blocked_by_via_gh(
         return None
     try:
         items = run_gh_json(
-            ["gh", "api", f"repos/{repo_slug}/issues/{issue_num}/dependencies/blocked_by"],
+            ["gh", "api", f"repos/{repo_slug}/issues/{issue_num}/dependencies/blocked_by?per_page=100"],
             cwd=repo_root,
             timeout=timeout,
         )

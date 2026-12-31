@@ -6,6 +6,7 @@ Use the gh CLI with --repo wryenmeek/antigravity-guard.
 - Read: gh issue view <number> --comments
 - List: gh issue list --state open
 - Create: gh issue create --title "..." --body-file <file>
+  (for `ready-for-agent` implementation issue drafts—not `needs-triage` or `ready-for-human` discovery drafts—first run `antigravity-guard lint-issue --file <file> --strict` until it passes)
 - Comment: gh issue comment <number> --body-file <file>
 - Labels: gh issue edit <number> --add-label "..." --remove-label "..."
 - Close: gh issue close <number>
