@@ -213,7 +213,7 @@ else:
     lint_by_issue = wf.lint_issue_batch_inproc(repo_path, [num], repo_slug=repo_slug)
     lint_info = lint_by_issue.get(num) or {}
     path_check = wf.check_issue_referenced_paths(repo_path, body)
-    issue_skills = wf.extract_issue_review_skills(body)
+    issue_skills = wf.extract_issue_review_skills(body, repo_root=repo_path)
     combined_extra_skills = list(dict.fromkeys([*extra_skills_arg, *issue_skills]))
     branch_name = wf.make_issue_branch_name(issue, prefix=branch_prefix)
     resolved_base = base_branch_arg or wf.detect_default_branch(repo_path)

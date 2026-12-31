@@ -16,12 +16,13 @@
 
 ## 3. Worktree Merge Discipline & Protected Branch Push Prohibition
 
-- Never run `gh pr merge` or `git merge` from inside a linked git worktree (e.g. `.worktrees/` or `.claude/worktrees/`) or push directly to `main`/`master`. Always pass `--repo <owner>/<repo>` on `gh pr merge`.
+- Merge from the primary checkout, pass `--repo <owner>/<repo>` on every `gh pr merge`, and land changes on `main`/`master` through a pull request. Do not run `gh pr merge` or `git merge` from inside a linked git worktree (e.g. `.worktrees/` or `.claude/worktrees/`), and do not push directly to `main`/`master`.
 
 ## 4. Pre-`ready-for-agent` Governance Gate
 
 - Applies to opted-in repositories (containing `.github/required-skills.json` and/or `.infigraph/`).
-- **Blast-Radius & Assumption Verification (`infigraph`):** Before transitioning an issue to `ready-for-agent` or publishing specs/tickets, run `infigraph` (`index`, `file-deps`, `search-code`, `impact`) on implicated files and symbols to validate assumptions, detect already-landed fixes, and document ripple effects.
+- **Lint Before Publishing:** Write a new issue body to a file, run `antigravity-guard lint-issue --file <draft.md> --strict` until it passes, then run `gh issue create --body-file <draft.md>`. List files the issue cites as context and will not edit under `### Reference-only paths`. A path without that declaration counts as a deliverable.
+- **Blast-Radius & Assumption Verification (`infigraph`):** Before transitioning an issue to `ready-for-agent` or publishing specs/tickets, run `infigraph` (`index`, `file-deps`, `search-code`, `impact`) on implicated files and symbols to validate assumptions, detect already-landed fixes, and document ripple effects. Pair `file-deps` / `find-refs` / `impact` with `search-code` before claiming 0 callers in CommonJS (`require()`) or `sys.path.insert` codebases, because the import graph can miss those callers.
 - **Skill Best-Practice Review:** Map implicated file patterns against `.github/required-skills.json`, read each matching `SKILL.md`, and remediate alignment gaps before marking `ready-for-agent`.
 - **Explicit Skill & Documentation Acceptance Criteria:** Every `ready-for-agent` issue/ticket must include acceptance criteria covering all matching required skills from `.github/required-skills.json`, any `### Skill Review Criteria`, and impacted documentation updates (e.g., `CODING_STANDARDS.md`, `GLOSSARY.md`, `docs/`, `README.md`, or explicit `N/A — no doc/standard/glossary changes`). Use `antigravity-guard lint-issue --issue <N>` (or `--issues` / `--all-ready --strict`) to validate before labeling, and annotate intentional HITL mentions only with `<!-- lint-issue: allow-hitl -->`.
 

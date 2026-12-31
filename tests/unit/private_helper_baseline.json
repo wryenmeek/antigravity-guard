@@ -38,7 +38,6 @@
   "unit/test_merge_repo_resolution.py::hooks._split_shell_segments": 2,
   "unit/test_p2_remediations.py::hooks._collect_commit_trailers": 3,
   "unit/test_p2_remediations.py::issue_audit._verify_claude_subagent": 1,
-  "unit/test_p2_remediations.py::issue_lint._fetch_blocked_by_via_gh": 1,
   "unit/test_p2_remediations.py::skill_receipts._append_footer_line": 1,
   "unit/test_p2_remediations.py::skill_receipts._extract_receipt_event": 1,
   "unit/test_p2_remediations.py::skill_receipts._normalize_skill_name": 2,

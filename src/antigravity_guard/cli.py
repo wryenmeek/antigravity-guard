@@ -168,7 +168,12 @@ def _add_gate_commands(subparsers: argparse._SubParsersAction[argparse.ArgumentP
     p_lint.add_argument("--all-ready", action="store_true", help="Lint all open ready-for-agent/human issues")
     p_lint.add_argument("--file", type=Path, default=None, help="Local issue markdown file")
     p_lint.add_argument("--repo", type=str, default=None, help="Optional owner/repo")
-    p_lint.add_argument("--strict", action="store_true", help="Fail closed on HITL warnings")
+    p_lint.add_argument("--strict", action="store_true", help="Fail closed on HITL and 0-caller warnings")
+    p_lint.add_argument(
+        "--sync-blockers",
+        action="store_true",
+        help="Write to GitHub: create missing native blocked_by edges for `## Blocked by` references, then lint",
+    )
     p_lint.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON output")
 
     p_audit = subparsers.add_parser(
@@ -368,10 +373,21 @@ def _run_lint_issue(args: argparse.Namespace) -> int:
     as_json = getattr(args, "as_json", False)
     issues_spec = getattr(args, "issues", None)
     all_ready = getattr(args, "all_ready", False)
+    sync_blockers = getattr(args, "sync_blockers", False)
+    if getattr(args, "file", None) is not None and sync_blockers:
+        msg = "`--sync-blockers` needs a published issue; it cannot be used with `--file`."
+        if as_json:
+            print(json.dumps({"passed": False, "issue": getattr(args, "issue", None), "message": msg}, indent=2))
+        else:
+            sys.stderr.write(f"ERROR: {msg}\n")
+        return 1
+
     if issues_spec or all_ready:
         return _run_lint_batch(args, issues_spec=issues_spec, all_ready=all_ready, strict=strict, as_json=as_json)
 
-    ok, msg = lint_issue(args.cwd, issue_num=args.issue, file_path=args.file, repo=args.repo, strict=strict)
+    ok, msg = lint_issue(
+        args.cwd, issue_num=args.issue, file_path=args.file, repo=args.repo, strict=strict, sync_blockers=sync_blockers
+    )
     if as_json:
         print(json.dumps({"passed": ok, "issue": args.issue, "message": msg}, indent=2))
     else:
@@ -386,7 +402,14 @@ def _run_lint_batch(
 
     try:
         nums = parse_issue_spec(issues_spec) if issues_spec else None
-        ok, payload = lint_issues_batch(args.cwd, issue_nums=nums, all_ready=all_ready, repo=args.repo, strict=strict)
+        ok, payload = lint_issues_batch(
+            args.cwd,
+            issue_nums=nums,
+            all_ready=all_ready,
+            repo=args.repo,
+            strict=strict,
+            sync_blockers=getattr(args, "sync_blockers", False),
+        )
     except Exception as exc:
         if as_json:
             print(json.dumps({"passed": False, "error": str(exc)}, indent=2))
