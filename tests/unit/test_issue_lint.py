@@ -536,6 +536,13 @@ def test_existing_test_that_is_only_run_requires_no_skill_criteria(tmp_path: Pat
             )
         ),
         "`pytest --snapshot-update tests/test_release.py` passes.",
+        "`pytest --junitxml tests/test_release.py` passes.",
+        "`pytest --junitxml=tests/test_release.py` passes.",
+        "`pytest --junit-xml=tests/test_release.py` passes.",
+        "`pytest --log-file tests/test_release.py` passes.",
+        "`pytest --log-file=tests/test_release.py` passes.",
+        "`pytest --result-log tests/test_release.py` passes.",
+        "`pytest --basetemp tests/test_release.py` passes.",
         "`pytest -q > tests/test_release.py`",
         "`pytest -q; rm tests/test_release.py`",
         "`ruff format tests/test_release.py` is clean.",
@@ -649,6 +656,9 @@ def test_zero_caller_claim_needs_search_code_where_imports_are_hidden(tmp_path: 
         "Do not run `infigraph search-code`.",
         "`infigraph search-code` was not run.",
         "`infigraph search-code` did not find any callers.",
+        "The result was verified without `infigraph search-code`.",
+        "`infigraph search-code` will confirm this.",
+        "If `infigraph search-code` confirms this, there are no callers.",
         "The documentation mentions `infigraph search-code`.",
         "\n\n## Acceptance Criteria\n- [ ] `infigraph search-code` confirms the result.\n",
         "<!-- `infigraph search-code` confirms the result -->",
@@ -661,6 +671,37 @@ def test_zero_caller_claim_needs_affirmative_search_code_evidence(tmp_path: Path
     note = f"`infigraph file-deps`: 0 callers. {mention}{_FOOTER}"
     _, msg = issue_lint.lint_issue_body(note, tmp_path)
     assert "Warning: Blast-radius note claims 0 callers" in msg
+
+
+def test_each_visible_zero_caller_paragraph_needs_its_own_evidence(tmp_path: Path) -> None:
+    _write_import_style(tmp_path, "{}")
+    body = (
+        "`infigraph file-deps`: 0 callers; `infigraph search-code` confirms no callers.\n\n"
+        "`infigraph impact`: zero direct callers." + _FOOTER
+    )
+
+    ok, msg = issue_lint.lint_issue_body(body, tmp_path)
+    assert ok
+    assert "Warning: Blast-radius note claims 0 callers" in msg
+
+    ok_strict, msg_strict = issue_lint.lint_issue_body(body, tmp_path, strict=True)
+    assert not ok_strict
+    assert "  - Blast-radius note claims 0 callers" in msg_strict
+
+
+@pytest.mark.parametrize(
+    "hidden_claim",
+    [
+        "<!-- `infigraph file-deps`: 0 callers. -->",
+        "<!-- `infigraph file-deps`: 0 callers.",
+        "```text\n`infigraph file-deps`: 0 callers.\n```",
+        "\n    `infigraph file-deps`: 0 callers.",
+    ],
+)
+def test_hidden_zero_caller_claims_do_not_trigger_the_guard(tmp_path: Path, hidden_claim: str) -> None:
+    _write_import_style(tmp_path, "{}")
+    _, msg = issue_lint.lint_issue_body(_FOOTER + "\n\n" + hidden_claim, tmp_path, strict=True)
+    assert "Blast-radius note claims 0 callers" not in msg
 
 
 @pytest.mark.parametrize(
@@ -773,7 +814,6 @@ def test_lint_never_writes_without_the_flag(tmp_path: Path) -> None:
         "[#9](https://github.com/other/repo/issues/9)",
         "<!-- for example #9 -->",
         "<!-- never closed #9",
-        "```\n#9\n```",
         "repo#9",
     ],
 )
@@ -804,6 +844,36 @@ def test_sync_blockers_reads_only_the_section_that_a_reader_sees(tmp_path: Path,
     ok, msg = _lint_with(fake, tmp_path)
     assert ok, msg
     assert fake.writes == [(5, 7)]
+
+
+@pytest.mark.parametrize(
+    "example",
+    [
+        "\n    #9\n",
+        "\n\t#9\n",
+        "\n1. ```md\n   - #9\n   ```\n",
+        "\n> ```md\n> - #9\n> ```\n",
+    ],
+)
+def test_sync_blockers_ignores_indented_and_container_fenced_examples(tmp_path: Path, example: str) -> None:
+    fake = _FakeGitHub({5: f"## Blocked by\n{example}- #7\n"})
+    ok, msg = _lint_with(fake, tmp_path)
+    assert ok, msg
+    assert fake.writes == [(5, 7)]
+
+
+def test_sync_blockers_ignores_unclosed_fenced_code_to_end_of_body(tmp_path: Path) -> None:
+    fake = _FakeGitHub({5: "## Blocked by\n- #7\n\n```md\n- #9\n"})
+    ok, msg = _lint_with(fake, tmp_path)
+    assert ok, msg
+    assert fake.writes == [(5, 7)]
+
+
+def test_sync_blockers_preserves_nested_list_references(tmp_path: Path) -> None:
+    fake = _FakeGitHub({5: "## Blocked by\n- #6\n  - #7\n"})
+    ok, msg = _lint_with(fake, tmp_path)
+    assert ok, msg
+    assert fake.writes == [(5, 6), (5, 7)]
 
 
 def test_commented_example_section_lists_no_blockers(tmp_path: Path) -> None:

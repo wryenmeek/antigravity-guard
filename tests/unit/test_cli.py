@@ -421,6 +421,29 @@ class TestAntigravityTelemetryCli(unittest.TestCase):
                 self.assertEqual([args[3] for args in writes], expected)
                 self.assertEqual(ctx.exception.code, 0 if flag else 1)
 
+    def test_lint_issue_rejects_file_sync_before_batch_dispatch(self):
+        from antigravity_guard import cli as guard_cli
+        from antigravity_guard import github
+
+        argv = ["antigravity-guard", "lint-issue", "--file", "draft.md", "--all-ready", "--sync-blockers"]
+        stderr = io.StringIO()
+        with (
+            patch.object(guard_cli, "_run_lint_batch") as run_batch,
+            patch.object(guard_cli, "lint_issue") as lint_one,
+            patch.object(github, "run_gh") as run_gh,
+            patch("sys.argv", argv),
+            patch("sys.stderr", stderr),
+            self.assertRaises(SystemExit) as ctx,
+        ):
+            guard_cli.main()
+
+        self.assertEqual(ctx.exception.code, 1)
+        self.assertIn("--file", stderr.getvalue())
+        self.assertIn("--sync-blockers", stderr.getvalue())
+        run_batch.assert_not_called()
+        lint_one.assert_not_called()
+        run_gh.assert_not_called()
+
 
 if __name__ == "__main__":
     unittest.main()

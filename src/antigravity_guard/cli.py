@@ -373,10 +373,18 @@ def _run_lint_issue(args: argparse.Namespace) -> int:
     as_json = getattr(args, "as_json", False)
     issues_spec = getattr(args, "issues", None)
     all_ready = getattr(args, "all_ready", False)
+    sync_blockers = getattr(args, "sync_blockers", False)
+    if getattr(args, "file", None) is not None and sync_blockers:
+        msg = "`--sync-blockers` needs a published issue; it cannot be used with `--file`."
+        if as_json:
+            print(json.dumps({"passed": False, "issue": getattr(args, "issue", None), "message": msg}, indent=2))
+        else:
+            sys.stderr.write(f"ERROR: {msg}\n")
+        return 1
+
     if issues_spec or all_ready:
         return _run_lint_batch(args, issues_spec=issues_spec, all_ready=all_ready, strict=strict, as_json=as_json)
 
-    sync_blockers = getattr(args, "sync_blockers", False)
     ok, msg = lint_issue(
         args.cwd, issue_num=args.issue, file_path=args.file, repo=args.repo, strict=strict, sync_blockers=sync_blockers
     )

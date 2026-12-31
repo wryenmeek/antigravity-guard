@@ -26,7 +26,7 @@ from antigravity_guard.skill_receipts import (
 )
 
 _PATH_TOKEN_RE = re.compile(
-    r"(?:^|[\s`\"'(])([a-zA-Z0-9_.\-]+(?:/[a-zA-Z0-9_.\-*{}]+)+(?:\.[a-zA-Z0-9]+)?|[a-zA-Z0-9_.\-]+\.[a-zA-Z0-9]{1,6})(?=$|[\s`\"'),:;])"
+    r"(?:^|[\s`\"'(=])([a-zA-Z0-9_.\-]+(?:/[a-zA-Z0-9_.\-*{}]+)+(?:\.[a-zA-Z0-9]+)?|[a-zA-Z0-9_.\-]+\.[a-zA-Z0-9]{1,6})(?=$|[\s`\"'),:;])"
 )
 # The bounded target-versus-reference convention (#58). A path counts as a deliverable unless every mention of it is
 # excluded here, so an undeclared or ambiguous path still enforces its required skills.
@@ -37,7 +37,9 @@ _HTML_COMMENT_RE = re.compile(r"<!--.*?(?:-->|\Z)", re.DOTALL)
 _FENCE_RE = re.compile(r"^\s*(`{3,}|~{3,})(.*)$")
 _CODE_SPAN_RE = re.compile(r"(?<!`)`([^`\n]+)`(?!`)")
 _PYTEST_COMMAND_RE = re.compile(r"^(?:(?:uv|poetry)\s+run\s+(?:-\S+\s+)*)?(?:python3?\s+-m\s+)?pytest\s[^|&;<>$()]*$")
-_WRITING_OPTION_RE = re.compile(r"\s-\S*(?:update|regen|overwrite|fix|create|writ)", re.IGNORECASE)
+_WRITING_OPTION_RE = re.compile(
+    r"\s-\S*(?:update|regen|overwrite|fix|create|writ|junitxml|junit-xml|log-file|result-log|basetemp)", re.IGNORECASE
+)
 _EDIT_WORD_RE = re.compile(
     r"\b(?:(?:add|writ|rewrit|creat|extend|expand|updat|modif|chang|edit|adjust|refactor|fix|remov|delet|renam|replac"
     r"|introduc|implement|migrat|mov|need|includ)\w*"
@@ -57,12 +59,19 @@ _BLOCKED_BY_SECTION_RE = re.compile(
     r"(?im)^#{2,3}\s+blocked\s+by\b.*?(?=^#{1,3}\s+|\Z)",
     re.DOTALL,
 )
-# Text that a reader of the rendered issue does not take as its content: a fenced block or an HTML comment. An inline
-# code span matches first, as `span`, so that a quoted `<!--` does not start a comment.
+# Mask fenced examples in Markdown containers and indented code blocks.
+_CODE_BLOCK_RE = re.compile(
+    r"^(?:[ \t]{0,3}(?:>[ \t]?|(?:[-+*]|\d{1,9}[.)])[ \t]+))*[ \t]*"
+    r"(?P<fence>`{3,}(?=[^`\n]*$)|~{3,})[^\n]*$.*?(?:"
+    r"^(?:[ \t]{0,3}(?:>[ \t]?|(?:[-+*]|\d{1,9}[.)])[ \t]+))*[ \t]*(?P=fence)[`~]*[ \t]*$|\Z)"
+    r"|^(?:[ \t]{0,3}>[ \t]?)*(?: {4,}|[ \t]*\t[ \t]*)"
+    r"(?![-+*][ \t]+|\d{1,9}[.)][ \t]+)[^\n]+",
+    re.DOTALL | re.MULTILINE,
+)
+# Inline code spans are visible; match them first so comment-like text inside them stays visible.
 _HIDDEN_MARKDOWN_RE = re.compile(
-    r"^[ \t]*(?:[-*+][ \t]+)?(?P<fence>`{3,}(?=[^`\n]*$)|~{3,})[^\n]*$.*?(?:^[ \t]*(?P=fence)[`~]*[ \t]*$|\Z)"
-    r"|(?P<span>(?<!`)(?P<ticks>`+)(?!`)[^\n]*?(?<!`)(?P=ticks)(?!`))"
-    r"|<!--.*?-->|^[ \t]*(?:[-*+][ \t]+)?<!--(?!.*?-->).*\Z",
+    r"(?P<span>(?<!`)(?P<ticks>`+)(?!`)[^\n]*?(?<!`)(?P=ticks)(?!`))"
+    r"|<!--.*?-->|<!--(?!.*?-->).*?\Z",
     re.DOTALL | re.MULTILINE,
 )
 _ISSUE_REF_RE = re.compile(r"(?:#|/issues/)(\d+)\b")
@@ -89,8 +98,8 @@ _IMPORT_GRAPH_TOOL_RE = re.compile(
 )
 _SEARCH_CODE_EVIDENCE_RE = re.compile(
     r"\b(?:ran|used|checked|searched|queried|verified|confirmed|reviewed)\b[^.!?\n]{0,80}\bsearch[-_]code\b"
-    r"|\bsearch[-_]code\b[^.!?\n]{0,80}\b(?:agrees?|confirms?|shows?|reports?|finds?|found|returns?|returned|"
-    r"identifies?|identified)\b"
+    r"|\bsearch[-_]code\b[^.!?\n]{0,80}\b(?:agrees|confirms|shows|reports|finds|found|returns|returned|"
+    r"identifies|identified)\b"
     r"|\bsearch[-_]code\b[^.!?\n]{0,30}\b(?:was|were|has been|have been)\s+"
     r"(?:run|used|checked|searched|queried|verified|confirmed|reviewed)\b",
     re.IGNORECASE,
@@ -103,7 +112,19 @@ _SEARCH_CODE_NEGATION_RE = re.compile(
     r"|\bsearch[-_]code\b[^.!?\n]{0,40}\b(?:not|never|without|fail(?:s|ed)?\s+to|"
     r"(?:did|does|is|was|has|have|will|can)\s+not|\w+n['’]t|cannot)\b"
     r"[^.!?\n]{0,40}\b(?:run|use|check|search|query|verify|confirm|review|agree|show|report|find|return|identify)"
-    r"\w*\b",
+    r"\w*\b"
+    r"|\bwithout\b[^.!?\n]{0,40}\bsearch[-_]code\b",
+    re.IGNORECASE,
+)
+_SEARCH_CODE_HYPOTHETICAL_RE = re.compile(
+    r"\b(?:will|shall|would|could|might|may|should)\b[^.!?\n]{0,80}"
+    r"\b(?:run|use|check|search|query|verify|confirm|review|agree|show|report|find|return|identify)\w*\b"
+    r"[^.!?\n]{0,40}\bsearch[-_]code\b"
+    r"|\bsearch[-_]code\b[^.!?\n]{0,40}\b(?:will|shall|would|could|might|may|should)\b"
+    r"[^.!?\n]{0,40}\b(?:run|use|check|search|query|verify|confirm|review|agree|show|report|find|return|identify)"
+    r"\w*\b"
+    r"|\b(?:if|when|unless|assuming)\b[^.!?\n]{0,80}\bsearch[-_]code\b[^.!?\n]{0,80}"
+    r"\b(?:run|use|check|search|query|verify|confirm|review|agree|show|report|find|return|identify)\w*\b",
     re.IGNORECASE,
 )
 _HITL_INDICATOR_RE = re.compile(
@@ -210,21 +231,30 @@ def _matching_required_skills(repo_root: Path, paths: list[str]) -> list[str]:
     return sorted(matched)
 
 
-def _blocked_by_section(body: str) -> tuple[str, str]:
-    """Returns the `## Blocked by` section as `(raw, visible)`; `visible` has blanks for fenced blocks and comments.
-
-    A heading inside a fenced block or an HTML comment neither starts nor ends the section.
-    """
-    visible = _HIDDEN_MARKDOWN_RE.sub(
+def _visible_markdown(body: str) -> str:
+    """Returns rendered issue text with comments and Markdown code blocks blanked out."""
+    without_code = _CODE_BLOCK_RE.sub(lambda m: re.sub(r"[^\n]", " ", m.group(0)), body)
+    return _HIDDEN_MARKDOWN_RE.sub(
         lambda m: m.group(0) if m["span"] else re.sub(r"[^\n]", " ", m.group(0)),
-        body,
+        without_code,
     )
+
+
+def _blocked_by_section(body: str) -> tuple[str, str]:
+    """Returns reference and visible text for the `## Blocked by` section.
+
+    Code blocks are blanked in both. HTML comments remain in the first value so they can be reported as un-linkable.
+    """
+    visible = _visible_markdown(body)
     match = _BLOCKED_BY_SECTION_RE.search(visible)
-    return (body[match.start() : match.end()], match.group(0)) if match else ("", "")
+    if not match:
+        return "", ""
+    without_code = _CODE_BLOCK_RE.sub(lambda m: re.sub(r"[^\n]", " ", m.group(0)), body)
+    return without_code[match.start() : match.end()], match.group(0)
 
 
 def _extract_markdown_blocked_by(body: str) -> set[int]:
-    """Extracts issue numbers referenced under a `## Blocked by` heading, also the ones in a comment or fenced block."""
+    """Extracts references outside code blocks; references in comments are reported but never linked."""
     return {int(n) for n in _ISSUE_REF_RE.findall(_blocked_by_section(body)[0])}
 
 
@@ -300,26 +330,24 @@ def _hidden_import_style(repo_root: Path) -> str | None:
     return "`sys.path`-based Python" if res is not None and res.returncode == 0 else None
 
 
-def _has_search_code_evidence(body: str) -> bool:
-    """True when a visible caller note reports affirmative `search-code` verification."""
-    visible = _HIDDEN_MARKDOWN_RE.sub(
-        lambda m: m.group(0) if m["span"] else re.sub(r"[^\n]", " ", m.group(0)),
-        body,
+def _has_search_code_evidence(paragraph: str) -> bool:
+    """True when a visible caller paragraph reports completed, affirmative `search-code` verification."""
+    return bool(
+        _SEARCH_CODE_EVIDENCE_RE.search(paragraph)
+        and not _SEARCH_CODE_NEGATION_RE.search(paragraph)
+        and not _SEARCH_CODE_HYPOTHETICAL_RE.search(paragraph)
     )
-    for paragraph in re.split(r"\n[ \t]*\n", visible):
-        if (
-            _ZERO_CALLERS_RE.search(paragraph)
-            and _IMPORT_GRAPH_TOOL_RE.search(paragraph)
-            and _SEARCH_CODE_EVIDENCE_RE.search(paragraph)
-            and not _SEARCH_CODE_NEGATION_RE.search(paragraph)
-        ):
-            return True
-    return False
 
 
 def _check_zero_caller_claim(body: str, repo_root: Path, *, strict: bool) -> tuple[list[str], list[str]]:
     """Flags a "0 callers" claim that cites only import-graph commands where they miss some imports."""
-    if not (_ZERO_CALLERS_RE.search(body) and _IMPORT_GRAPH_TOOL_RE.search(body)) or _has_search_code_evidence(body):
+    visible = _visible_markdown(body)
+    claim_paragraphs = [
+        paragraph
+        for paragraph in re.split(r"\n[ \t]*\n", visible)
+        if _ZERO_CALLERS_RE.search(paragraph) and _IMPORT_GRAPH_TOOL_RE.search(paragraph)
+    ]
+    if not claim_paragraphs or all(_has_search_code_evidence(p) for p in claim_paragraphs):
         return [], []
     style = _hidden_import_style(repo_root)
     if style is None:
