@@ -136,7 +136,7 @@ Each step is one PR and leaves the tests green.
 5. Add `session_issues.py` with #61.
 6. Optional: let `issue_audit.handle_stop_hook` use the decoder too. It reads standard input itself, so a second `Stop` step in `handle_stop_hook_cli` must read the input once and pass it as `stdin_text`.
 
-For step 5, use the shared `$PLUGIN_DATA` store that #43 asks for, when it exists. It does not exist on `main`. Repository state files are read from the active worktree and the primary checkout only. A `post --issue` run in the primary checkout would not see issues that a session touched from a linked worktree.
+For step 5, use `$PLUGIN_DATA` when configured, but write touched-issue state to its own file. Skill Receipts already write to and read from `$PLUGIN_DATA/skill-receipts.jsonl` (using `CLAUDE_PLUGIN_DATA` as the Claude Code fallback). What does not exist on `main` is the issue-specific store or a generic session-state storage module; sharing the directory does not require combining records or changing Skill Receipt storage. Repository state files are read from the active worktree and the primary checkout only. A `post --issue` run in the primary checkout would not see issues that a session touched from a linked worktree.
 
 For the skill labels, call `load_skill_receipts(..., use_time_fallback=False)` with the parent ID and the child IDs from the transcript. The default can also return rows with another session ID, because it falls back to a time window when it looks for child agents. A label needs an exact match.
 
@@ -145,7 +145,7 @@ For the skill labels, call `load_skill_receipts(..., use_time_fallback=False)` w
 - `Stop` or another hook gets a real need for Skill Receipts, children, and issues together, with one failure rule. Then option B gains depth.
 - Conversation databases remain on a machine but transcripts are deleted. Then the hook must record child IDs.
 - A third Harness arrives with payloads that `ToolEvent` cannot express without extra fields for that Harness.
-- #43 moves Skill Receipts into the shared `$PLUGIN_DATA` store as well. Then one storage module below both recorders is useful. The recorders stay separate.
+- #43 introduces a generic storage module below both the Skill Receipt and issue recorders. That module could be useful; the existing `$PLUGIN_DATA` path alone is not that abstraction. The recorders stay separate.
 
 ## Not verified
 
