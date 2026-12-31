@@ -197,10 +197,10 @@ class TestVerifyPrTelemetry(unittest.TestCase):
         )
         mock_comments.return_value = [{"body": receipt_json, "authorAssociation": "OWNER"}]
 
-        # Should not raise TypeError: 'NoneType' object is not iterable
+        # Null coverage is invalid receipt evidence and must not pass verification.
         passed, msg, receipt, head_sha = vpr.verify_pr_telemetry(99)
         self.assertFalse(passed)
-        self.assertIn("INCOMPLETE SESSION PROVENANCE", msg)
+        self.assertIn("INVALID TELEMETRY RECEIPT", msg)
 
     @patch.object(vpr, "get_all_pr_commits_and_head")
     @patch.object(vpr, "get_pr_comments")

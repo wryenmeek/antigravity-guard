@@ -151,8 +151,12 @@ else:
                 "title": pr["title"],
                 "branch": f"{pr['head']} -> {pr['base']}",
                 "is_draft": pr["is_draft"],
+                "head_sha": pr.get("head_sha", ""),
                 "ci_status": pr["ci_status"],
                 "failed_checks": pr.get("failed_checks") or [],
+                "not_started_checks": pr.get("not_started_checks") or [],
+                "check_run_history": pr.get("check_run_history") or [],
+                "check_run_history_error": pr.get("check_run_history_error") or "",
                 "review_decision": pr["review_decision"],
                 "merge_state": pr["merge_state"],
                 "files": pr.get("files") or [],
@@ -190,6 +194,11 @@ else:
                         },
                     )
             validated["ok"] = True
+            validated["head_sha"] = snapshot["head_sha"]
+            validated["ci_status"] = snapshot["ci_status"]
+            validated["check_run_history"] = snapshot["check_run_history"]
+            validated["check_run_history_error"] = snapshot["check_run_history_error"]
+            validated["not_started_checks"] = snapshot["not_started_checks"]
             return validated
         except Exception as exc:
             return {"ok": False, "repo": pr["repo"], "number": pr["number"], "error": str(exc)[:200]}

@@ -214,6 +214,12 @@ def build_pr_triage_prompt(pr: Mapping[str, Any]) -> str:
     return (
         f"Triage {repo}#{number} from this pre-fetched PR snapshot.\n"
         "Do NOT call any tools—all required data is below. Immediately call `finish` with a structured result matching the schema.\n\n"
+        "For CI, use only check runs whose head SHA matches `head_sha`. In `check_run_history`, "
+        "`latest: true` is the current result for that check name and app; retain older runs as history "
+        "and mark them superseded. Keep cancelled, superseded, runner/budget, and failures after steps "
+        "distinct. A zero-step failure is not evidence of a code defect: report its annotation and do not "
+        "recommend code debugging or rerunning a superseded run. Do not treat an older failure as a blocker "
+        "when its latest applicable result passed. If exact-head history is unavailable, state that limit.\n\n"
         f"```json\n{rendered}\n```"
     )
 
@@ -756,6 +762,7 @@ _ISSUE_IMPLEMENT_ARGUMENTS = frozenset(
         "draft",
         "post_telemetry",
         "cleanup_worktree",
+        "bootstrap_env",
         "dry_run",
     }
 )
@@ -853,6 +860,7 @@ def normalize_issue_implement_arguments(value: Any) -> dict[str, Any]:
         "draft": _boolean(raw.get("draft", False), "draft"),
         "post_telemetry": _boolean(raw.get("post_telemetry", True), "post_telemetry"),
         "cleanup_worktree": _boolean(raw.get("cleanup_worktree", True), "cleanup_worktree"),
+        "bootstrap_env": _boolean(raw.get("bootstrap_env", True), "bootstrap_env"),
         "dry_run": _boolean(raw.get("dry_run", False), "dry_run"),
     }
 

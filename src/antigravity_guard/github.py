@@ -8,8 +8,10 @@ import json
 import os
 import re
 import subprocess
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 from antigravity_guard import _git
 from antigravity_guard._git import clean_env as clean_hook_env
@@ -433,6 +435,151 @@ def run_gh_json(cmd: list[str], *, cwd: Path | None = None, timeout: int = 15) -
         return json.loads(res.stdout)
     except json.JSONDecodeError as exc:
         raise RuntimeError(f"Invalid JSON from {' '.join(cmd[:3])}: {exc}") from exc
+
+
+_ACTIONS_JOB_URL_RE = re.compile(r"/actions/runs/\d+/job/(\d+)")
+_CHECK_RUN_URL_RE = re.compile(r"/check-runs/(\d+)/?$")
+_FULL_SHA_RE = re.compile(r"^(?:[0-9a-fA-F]{40}|[0-9a-fA-F]{64})$")
+
+
+@dataclass(frozen=True)
+class NotStartedCheck:
+    """A failed GitHub Actions check run that ran no step, with the reasons from its annotations."""
+
+    name: str
+    check_run_id: int
+    url: str
+    messages: tuple[str, ...]
+
+    @property
+    def summary(self) -> str:
+        return f"{self.name} did not start: {' '.join(self.messages) or 'GitHub gives no reason'}"
+
+
+@dataclass(frozen=True)
+class ActionsJobInspection:
+    """Runner, step, and zero-step annotation evidence for one Actions check run."""
+
+    check_run_id: int
+    runner: str
+    steps: tuple[str, ...]
+    annotations: tuple[str, ...]
+    annotation_error: str = ""
+
+
+def _annotation_messages(repo_slug: str, check_run_id: int, timeout: int) -> tuple[str, ...]:
+    items = run_gh_json(["gh", "api", f"repos/{repo_slug}/check-runs/{check_run_id}/annotations"], timeout=timeout)
+    messages = [str(i.get("message") or "") for i in items if isinstance(i, dict)] if isinstance(items, list) else []
+    return tuple(dict.fromkeys(" ".join(m.split())[:300] for m in messages if m.strip()))
+
+
+def _actions_check_run_id(check_run_url: str) -> int:
+    try:
+        check_run_path = urlsplit(check_run_url).path
+    except ValueError as exc:
+        raise RuntimeError("Actions job response has no valid check_run_url") from exc
+    check_run_match = _CHECK_RUN_URL_RE.search(check_run_path)
+    if check_run_match is None:
+        raise RuntimeError("Actions job response has no valid check_run_url")
+    return int(check_run_match.group(1))
+
+
+def inspect_actions_job(
+    repo_slug: str, details_url: str, *, timeout: int = DEFAULT_TIMEOUT_SEC
+) -> ActionsJobInspection | None:
+    """Inspect an Actions job and read annotations only when it ran no step."""
+    url = str(details_url or "")
+    match = _ACTIONS_JOB_URL_RE.search(url)
+    if match is None:
+        return None
+    job_id = int(match.group(1))
+    job = run_gh_json(["gh", "api", f"repos/{repo_slug}/actions/jobs/{job_id}"], timeout=timeout)
+    if not isinstance(job, dict):
+        return None
+    check_run_id = _actions_check_run_id(str(job.get("check_run_url") or ""))
+    raw_steps = job.get("steps")
+    steps = (
+        tuple(
+            f"{step.get('name') or 'step'}: {step.get('conclusion') or step.get('status') or 'unknown'}"
+            for step in raw_steps
+            if isinstance(step, dict)
+        )
+        if isinstance(raw_steps, list)
+        else ()
+    )
+    runner_id = job.get("runner_id")
+    runner_name = job.get("runner_name")
+    runner = str(runner_name) if runner_name else (f"allocated (id {runner_id})" if runner_id else "not allocated")
+    annotations: tuple[str, ...] = ()
+    annotation_error = ""
+    if not steps:
+        try:
+            annotations = _annotation_messages(repo_slug, check_run_id, timeout)
+        except RuntimeError as exc:
+            annotation_error = str(exc)
+    return ActionsJobInspection(check_run_id, runner, steps, annotations, annotation_error)
+
+
+def _not_started_check(repo_slug: str, check: dict[str, Any], timeout: int) -> NotStartedCheck | None:
+    url = str(check.get("detailsUrl") or "")
+    inspection = inspect_actions_job(repo_slug, url, timeout=timeout)
+    if inspection is None or inspection.steps:
+        return None
+    return NotStartedCheck(
+        str(check.get("name") or "check"),
+        inspection.check_run_id,
+        url,
+        inspection.annotations,
+    )
+
+
+def get_check_runs_for_sha(
+    repo_slug: str, head_sha: str, *, timeout: int = DEFAULT_TIMEOUT_SEC
+) -> list[dict[str, Any]]:
+    """Fetch check runs for one exact commit SHA, excluding any records for other commits."""
+    if not _FULL_SHA_RE.fullmatch(head_sha):
+        raise ValueError("head_sha must be a full 40- or 64-character commit SHA")
+    head_sha = head_sha.lower()
+    pages = run_gh_json(
+        [
+            "gh",
+            "api",
+            "--paginate",
+            "--slurp",
+            f"repos/{repo_slug}/commits/{head_sha}/check-runs?per_page=100",
+        ],
+        timeout=timeout,
+    )
+    if not isinstance(pages, list):
+        raise RuntimeError("GitHub returned an invalid check-run page list")
+    runs: list[dict[str, Any]] = []
+    for page in pages:
+        if not isinstance(page, dict):
+            continue
+        items = page.get("check_runs")
+        if not isinstance(items, list):
+            continue
+        runs.extend(
+            run for run in items if isinstance(run, dict) and str(run.get("head_sha") or "").lower() == head_sha
+        )
+    return runs
+
+
+def find_not_started_checks(
+    repo_slug: str, failed_checks: list[dict[str, Any]], *, limit: int = 5, timeout: int = 15
+) -> list[NotStartedCheck]:
+    """Find the failed checks (`statusCheckRollup` items) that ran no step, such as a job stopped by a budget limit.
+
+    Such a job has no log, so its check-run annotations are the only place that gives the reason. Checks that cannot
+    be read are left out: the result explains failures and must not decide a gate.
+    """
+    found: list[NotStartedCheck] = []
+    for check in failed_checks[:limit]:
+        with contextlib.suppress(RuntimeError):
+            item = _not_started_check(repo_slug, check, timeout)
+            if item is not None:
+                found.append(item)
+    return found
 
 
 def fetch_issue_via_gh(

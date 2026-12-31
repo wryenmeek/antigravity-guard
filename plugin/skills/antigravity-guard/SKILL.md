@@ -11,8 +11,9 @@ Use this skill to compute cached token expenditure, record/verify skill executio
 
 ### 1. Post or Refresh PR Telemetry Report
 ```bash
-antigravity-guard post --pr <PR_NUMBER> [--repo owner/repo] [--timeout 60]
+antigravity-guard post --pr <PR_NUMBER> [--force] [--repo owner/repo] [--timeout 60]
 ```
+Post once, after the last commit is pushed. When the latest report already covers the PR head commit, `post` does nothing; use `--force` to refresh the token counts for the same head. After a rebase, a force-push, or any push from another session, run `post --pr <PR_NUMBER>` again. The new commits can carry a session that the posted report does not list, and the merge guard then denies the merge.
 
 ### 2. Verify PR Pre-Merge Guard & CI Audits
 ```bash
@@ -31,7 +32,7 @@ antigravity-guard lint-issue [--cwd PATH] (--issue N | --issues SPEC | --all-rea
 
 #### Substantive Review & Findings Validation Lifecycle
 1. Run formatters, static exports, and code edits *before* the final skill review pass.
-2. For staged multi-skill reviews, prefer the `pre-commit-review` Bundled Workflow (`run_workflow`, see Section 6); for ad-hoc single-skill reviews, delegate via `invoke_subagent` (Claude Code: the `Agent`/`Task` tool). Both record corroborated receipts without bloating parent context.
+2. For staged multi-skill reviews, prefer the `pre-commit-review` Bundled Workflow (`run_workflow`, see Section 7); for ad-hoc single-skill reviews, delegate via `invoke_subagent` (Claude Code: the `Agent`/`Task` tool). Both record corroborated receipts without bloating parent context.
 3. Evaluate both `gate` and `advisory` rules in `.github/required-skills.json` plus any issue `### Skill Review Criteria`, validate findings, and remediate 100% of verified defects before committing.
 4. Before marking an issue `ready-for-agent` in opted-in repos, verify blast radius with `infigraph` and run `antigravity-guard lint-issue --issue <N>` (or `--issues` / `--all-ready --strict` for batches; use `<!-- lint-issue: allow-hitl -->` only for intentional HITL overrides).
 5. **Mixed-Tool Provenance:** Commits carrying `Claude-Session-ID:` or `External-Session-ID:` are attested alongside `Antigravity-Session-ID:` during `post` and `verify`.
@@ -51,12 +52,18 @@ antigravity-guard version
 - **Glob Sizing:** Balance *co-change coupling* (avoid missing related files) against *relevance dilution* (avoid unbounded `**/*` wildcards that cause context thrashing). Prefer scoped brace globs like `src/**/*.{js,ts}`.
 - **Husky v9 Integration:** In Node/TS repos using Husky v9 (`npm install` resets `core.hooksPath` to `.husky/`), enforce `Antigravity-Session-ID:` UUIDv4 trailers inside `.husky/commit-msg` rather than `git config core.hooksPath .githooks`.
 
-### 6. Bundled Workflows (`run_workflow`)
+### 6. Exact-Head CI Review
+1. Read the PR's current `headRefOid`, then list check runs for only that SHA with `gh api --paginate --slurp repos/<owner>/<repo>/commits/<head-sha>/check-runs?per_page=100`. Ignore any result whose `head_sha` does not match.
+2. Group runs by check name and app. Compare `completed_at` (or `started_at` when incomplete). Report older results as history and mark the newest result for each group as the latest applicable result.
+3. For a failed Actions run, inspect its job by the job ID in `details_url`, including runner allocation and steps. If it ran no step, read annotations by the check-run ID and report that reason. Keep cancelled, superseded, runner/budget, and step/test failures distinct. A zero-step failure is not evidence of a code defect. Do not recommend code debugging or rerunning a failure superseded by a later result for the same check and SHA.
+
+### 7. Bundled Workflows (`run_workflow`)
 Read the target workflow's `workflow.json` under `~/.gemini/config/plugins/antigravity-guard/workflows/<name>/` for the authoritative `Args` schema, then invoke `run_workflow(ScriptPath=..., Args=...)` to keep heavy fan-out work out of parent context:
-- **Multi-PR Triage** (`pr-triage/workflow.py`): Concurrently pre-fetches open PRs across repos, short-circuits clean drafts, and fans out 1-turn `flash` `research` agents. (Read-only discovery; to review an open PR's diff against standards and spec, use `/code-review <PR>` or `ce-code-review`.)
+- **Multi-PR Triage** (`pr-triage/workflow.py`): Concurrently pre-fetches open PRs across repos, short-circuits clean drafts, and fans out 1-turn `flash` `research` agents. For exact-head CI diagnosis, follow Section 6. To review an open PR's diff against standards and spec, use `/code-review <PR>` or `ce-code-review`.
 - **Pre-Commit Multi-Skill Review** (`pre-commit-review/workflow.py`): Runs fail-fast pre-checks, matches staged files via `.github/required-skills.json`, pre-slices diffs, and fans out stateful model-tiered reviewers. Pass `issue: <N>` to give reviewers the originating issue body and comments.
 - **Batch Issue Readiness Audit** (`issue-readiness-audit/workflow.py`): Runs in-process `lint-issue` + referenced-path checks, then fans out parallel `flash` `research` agents that also see each issue's comments (untrusted data).
-- **Ready-for-Agent Issue Implementation** (`issue-implement/workflow.py`): Selects an explicit or top unblocked `ready-for-agent` issue, implements acceptance criteria in an isolated worktree via a stateful implementer, runs parallel model-tiered skill reviews + adversarial AC audit with warm-cache re-verification, writes a validated audit ledger, and opens a PR. The implementer and the adversarial AC auditor both receive the issue body and comments (untrusted data; the auditor reports any violated comment constraint).
-  - Pass the repo's formatter/linter/typecheck commands in `Args.pre_checks` so issues are caught before LLM reviews, and on manual worktree recovery put `Closes #<N>` in the PR body rather than the commit message (since `PreToolUse` resolves `.infigraph/reviews/` from the parent `cwd`).
+- **Ready-for-Agent Issue Implementation** (`issue-implement/workflow.py`): Selects an explicit or top unblocked `ready-for-agent` issue, implements acceptance criteria in an isolated worktree via a stateful implementer, runs parallel model-tiered skill reviews + adversarial AC audit with warm-cache re-verification, writes a validated audit ledger, and opens a PR. The PR says `Closes #<N>` only when the audit shows that the whole issue is done; otherwise it says `Part of #<N>`, lists the remaining work, and carries no audit ledger. The implementer and the adversarial AC auditor both receive the issue body and comments (untrusted data; the auditor reports any violated comment constraint).
+  - Before any agent starts, the workflow runs the `install` command from the target repo's `.agents/environment.json` in the worktree. Pre-checks then find the worktree's `.venv/bin` first on `PATH`. Pass `bootstrap_env: false` to skip the install command.
+  - Pass the repo's linter/typecheck/test commands (and any formatter other than ruff) in `Args.pre_checks` so issues are caught before LLM reviews. `ruff format --check .` runs by itself for Python changes when the repo configures ruff and its base branch passes the check. On manual worktree recovery put `Closes #<N>` in the PR body rather than the commit message (since `PreToolUse` resolves `.infigraph/reviews/` from the parent `cwd`).
 
 *(Backwards-compatible alias `antigravity-telemetry` supports all commands and flags.)*
