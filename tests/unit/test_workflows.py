@@ -256,6 +256,25 @@ def test_get_scoped_staged_diff_inline_and_truncated(tmp_path: Path) -> None:
     assert "a.py | 500" in out
 
 
+def test_get_scoped_staged_diff_survives_undecodable_files(tmp_path: Path) -> None:
+    _git(tmp_path, "init", "-q")
+    # No NUL byte, so git diffs it as text; 0xe2 followed by an ASCII byte is not valid UTF-8.
+    (tmp_path / "sample.pdf").write_bytes(b"%PDF-1.7\n\xe2(\xcf\xd3\nendobj\n")
+    (tmp_path / "sample.docx").write_bytes(b"PK\x03\x04\x00\x00\xe2(\x00")
+    (tmp_path / "notes.md").write_text("caf\u00e9 notes\n", encoding="utf-8")
+    _git(tmp_path, "add", ".")
+
+    files = ["notes.md", "sample.docx", "sample.pdf"]
+    diff = wf.get_scoped_staged_diff(tmp_path, files)
+    assert "+caf\u00e9 notes" in diff
+    assert "Binary files /dev/null and b/sample.docx differ" in diff
+    assert "+\ufffd(" in diff and "+endobj" in diff
+
+    truncated = wf.get_scoped_staged_diff(tmp_path, files, max_chars=40)
+    assert "Diff truncated" in truncated
+    assert all(name in truncated for name in files)
+
+
 def test_run_pre_review_checks_fail_fast(tmp_path: Path) -> None:
     results = wf.run_pre_review_checks(
         tmp_path,
@@ -648,6 +667,7 @@ def test_commit_push_and_open_pr_and_formatter(tmp_path: Path) -> None:
             summary_bullets=["Added workflow"],
             skill_sessions={"ce-code-review": reviewer_sid},
             ledger_rel=".infigraph/reviews/issue_42_audit.json",
+            remaining_work=[],
             draft=True,
             post_telemetry=True,
         )
@@ -676,6 +696,7 @@ def test_commit_push_and_open_pr_and_formatter(tmp_path: Path) -> None:
     assert "--draft" in pr_cmd
     pr_body = pr_cmd[pr_cmd.index("--body") + 1]
     assert "**Issue audit ledger:** `.infigraph/reviews/issue_42_audit.json`" in pr_body
+    assert "Closes #42" in pr_body
 
     md = wf.format_issue_implement_markdown(
         {
@@ -693,6 +714,68 @@ def test_commit_push_and_open_pr_and_formatter(tmp_path: Path) -> None:
     assert "Issue Implementation Report (#42)" in md
     assert "https://github.com/o/r/pull/321" in md
     assert "`abcdef123456`" in md
+
+
+@pytest.mark.parametrize(
+    ("remaining_work", "expected", "last_item"),
+    [
+        (None, 1, "did not state whether the issue is complete."),
+        ([f"slice {n}\nsecond line" for n in range(15)], 13, "... and 3 more"),
+    ],
+)
+def test_commit_push_and_open_pr_partial_or_unknown_work_is_part_of(
+    tmp_path: Path, remaining_work: list[str] | None, expected: int, last_item: str
+) -> None:
+    sent: list[str] = []
+
+    def fake_run(cmd: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
+        sent.extend(cmd[cmd.index(flag) + 1] for flag in ("-m", "--body") if flag in cmd)
+        return _completed(stdout="https://github.com/o/r/pull/1\n")
+
+    with patch("subprocess.run", side_effect=fake_run):
+        wf.commit_push_and_open_pr(
+            tmp_path,
+            repo_slug="o/r",
+            issue={"number": 42, "title": "t"},
+            branch="feat/issue-42-t",
+            base_branch="main",
+            session_id="aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee",
+            validated_skills=[],
+            summary_bullets=["Fixes: o/r#42", "Resolves https://github.com/o/r/issues/42"],
+            remaining_work=remaining_work,
+            post_telemetry=False,
+        )
+    commit_msg, pr_body = sent
+    for text in (commit_msg, pr_body):
+        assert "\nPart of #42\n" in text
+        assert "- Fixes: issue o/r#42\n- Resolves issue https://github.com/o/r/issues/42\n" in text
+    note = pr_body.split("(this PR does not close the issue):\n", 1)[1].strip().splitlines()
+    assert len(note) == expected
+    assert note[-1].endswith(last_item)
+
+
+@pytest.mark.parametrize("remaining_work", [None, ["unfinished work"], ["  "]])
+def test_commit_push_and_open_pr_rejects_ledger_for_incomplete_issue(
+    tmp_path: Path, remaining_work: list[str] | None
+) -> None:
+    with (
+        patch("subprocess.run") as run,
+        pytest.raises(RuntimeError, match="audit ledger.*incomplete or unspecified"),
+    ):
+        wf.commit_push_and_open_pr(
+            tmp_path,
+            repo_slug="o/r",
+            issue={"number": 42, "title": "t"},
+            branch="feat/issue-42-t",
+            base_branch="main",
+            session_id="aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee",
+            validated_skills=[],
+            summary_bullets=[],
+            ledger_rel=".infigraph/reviews/issue_42_audit.json",
+            remaining_work=remaining_work,
+            post_telemetry=False,
+        )
+    run.assert_not_called()
 
 
 def test_commit_push_and_open_pr_skips_gitignored_ledger_in_real_repo(tmp_path: Path) -> None:
@@ -750,6 +833,7 @@ def test_commit_push_and_open_pr_skips_gitignored_ledger_in_real_repo(tmp_path: 
             validated_skills=["ce-code-review"],
             summary_bullets=["Updated run()"],
             ledger_rel=ledger_rel,
+            remaining_work=[],
             post_telemetry=True,
         )
 
@@ -797,6 +881,7 @@ def test_commit_push_and_open_pr_fail_closed_and_telemetry_fallback(
             validated_skills=["tdd"],
             summary_bullets=["Changed"],
             ledger_rel=".infigraph/reviews/issue_42_audit.json",
+            remaining_work=[],
         )
 
 

@@ -47,7 +47,7 @@ SUBPROCESS_JSON_OWNER: Owner = ("github.py", "run_gh_json")
 
 # Pre-existing violations, counted per file. These only shrink (see `check_budget`).
 CLI_MOD_BUDGET: dict[str, int] = {"github.py": 1, "hooks.py": 1, "telemetry.py": 1}
-GH_SUBPROCESS_BUDGET: dict[str, int] = {"github.py": 2, "issue_lint.py": 1}
+GH_SUBPROCESS_BUDGET: dict[str, int] = {"github.py": 2}
 SUBPROCESS_JSON_BUDGET: dict[str, int] = {"github.py": 6, "workflows.py": 5, "issue_lint.py": 2}
 
 _ARGS_NAMES = frozenset({"args", "workflow_args"})
