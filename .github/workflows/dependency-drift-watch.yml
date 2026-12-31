@@ -1,0 +1,45 @@
+# Checks once a week that the tools and GitHub interfaces the guard depends on
+# still work: gh, the GraphQL and REST fields it reads, uv, and the locked ruff,
+# ty and actionlint. The logic and its tests are in
+# src/antigravity_guard/drift_watch.py and tests/unit/test_drift_watch.py.
+#
+# On drift it opens one tracking issue, or updates the one it opened before. It
+# never closes, labels or assigns an issue. The run fails when a check could not
+# run (for example, GitHub was not reachable) or the issue could not be written.
+name: Dependency drift watch
+
+on:
+  schedule:
+    - cron: "30 13 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  issues: write
+
+concurrency:
+  group: dependency-drift-watch
+  cancel-in-progress: false
+
+jobs:
+  watch:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install uv and set up Python 3.11
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          python-version: "3.11"
+
+      # The guard has no runtime dependencies, so the runner's Python can run it
+      # even when uv itself is what broke.
+      - name: Check compatibility and update the tracking issue
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PYTHONPATH: src
+        run: python3 -m antigravity_guard.drift_watch --update-issue

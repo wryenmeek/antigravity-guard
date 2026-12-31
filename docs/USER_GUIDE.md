@@ -80,12 +80,14 @@ Antigravity Guard is designed to work out of the box with minimal setup, but it 
 | :--- | :--- | :--- | :--- |
 | **`git`** | All local hooks, receipts, worktree pruning | Required | Needs `git` on `PATH`. |
 | **`gh` (GitHub CLI)** | `post`, `verify`, `lint-issue` (`--issue` / `--issues` / `--all-ready`) | Required for GitHub features | Must be authenticated (`gh auth status`) with repo + `blocked_by` API access. Local-only commands (`verify-skills`, `audit-skills`, `discover-skills`, `lint-issue --file`) work without `gh`. |
-| **`infigraph`** | Blast-radius analysis (`index`, `file-deps`, `impact`) referenced in `AGENTS.md` | **Optional** | `antigravity-guard` **never shells out to `infigraph`**. `.infigraph/` is simply the directory convention used to store `reviews/issue_<N>_audit.json` ledgers and opt repos into `lint-issue`. Without `infigraph`, you still write blast-radius notes in issues and `.infigraph/reviews/issue_<N>_audit.json` when closing issues (`Closes #N`). |
+| **`agy` (Antigravity CLI)** | `validate-plugin --strict`, `doctor` | Required where you use Antigravity | Found on `PATH` or through `AGY_BIN`. `validate-plugin --strict --skip-agy` works without it. |
+| **`infigraph`** | Blast-radius analysis (`index`, `file-deps`, `impact`) referenced in `AGENTS.md` | **Optional** | `antigravity-guard` **never needs `infigraph`**: only `doctor` runs it, as `infigraph --version`, and a missing `infigraph` is informational. `.infigraph/` is simply the directory convention used to store `reviews/issue_<N>_audit.json` ledgers and opt repos into `lint-issue`. Without `infigraph`, you still write blast-radius notes in issues and `.infigraph/reviews/issue_<N>_audit.json` when closing issues (`Closes #N`). |
 
 ### 2. Local Antigravity State & Skill Roots
 - **Conversation DBs & Transcripts:** `post` reads token/cache telemetry from `~/.gemini/antigravity/conversations/*.db` and the matching `antigravity-ide` and `antigravity-cli` directories (while `verify` validates the posted PR receipt against commit trailers, so CI needs no local DBs). `verify-issue` checks `~/.gemini/antigravity/brain/<session-id>/.system_generated/logs/transcript.jsonl` to corroborate subagent reviews (pass `--no-verify-transcripts` in CI).
 - **Plugin State:** `PostToolUse` writes receipts to `.github/hooks/state/skill-receipts.jsonl`, `$PLUGIN_DATA/skill-receipts.jsonl` (Claude Code: `$CLAUDE_PLUGIN_DATA`), and `SKILL_FOOTERS` inside the repository's git directory. In linked worktrees, receipts are checked across both the active worktree and primary checkout, and `SKILL_FOOTERS` are read from both the worktree and common git directories.
 - **Installed Plugin Version Parity:** `validate-plugin`, `sync-plugin`, and the `PreToolUse`/`PostToolUse` hooks compare the `version` in `~/.gemini/config/plugins/antigravity-guard/plugin.json` with the running CLI. On a mismatch they print one stderr warning that names the fix (`antigravity-guard sync-plugin --clean-legacy` when the plugin is older, `uv tool install --force .` when the CLI is older) and carry on: the check reads one local file, makes no network call, never changes a hook decision, and stays silent when the versions match or no plugin is installed.
+- **Installed Plugin Content Parity:** When the versions match, `validate-plugin` and `sync-plugin` also compare the installed files, and the SHA-256 content hash that `sync-plugin` records in `installed_version.json`, with the repository's `plugin/` bundle (from `--repo-root`, or the checkout the CLI runs from). A difference prints one stderr warning that names `antigravity-guard sync-plugin --clean-legacy`; the exit code does not change. An install without a recorded hash is still checked by its files. `installed_version.json`, `__pycache__/`, and `.DS_Store` are not part of the hash. The hooks never walk or hash the bundle.
 - **Skill Discovery Roots (`discover-skills`):** Scans `~/.gemini/config/skills/`, `~/.gemini/config/plugins/*/skills/`, `~/.gemini/antigravity/builtin/skills/`, `~/.agents/skills/`, `~/.claude/skills/`, `~/.claude/plugins/cache/*/*/*/skills/`, and repo-local `.github/skills/`, `.claude/skills/`, and `skills/`.
 
 ### 3. Repository & Git Workflow Conventions
@@ -152,6 +154,36 @@ Antigravity Guard is designed to work out of the box with minimal setup, but it 
 
 ---
 
+## Check Your Setup with `doctor`
+
+`antigravity-guard doctor` checks what the guard depends on and prints a fix for each problem. `--json` prints the same results as `{"healthy", "guard_version", "checks": [{"name", "status", "detail", "version", "remediation"}]}`.
+
+| Status | Meaning | Exit code |
+| :--- | :--- | :--- |
+| `pass` | The check is good. | `0` |
+| `info` | Nothing to do, for example no `infigraph`, or no conversation to look at yet. | `0` |
+| `warn` | Needs attention, for example an old plugin, or GitHub could not be reached. | `0` |
+| `fail` | A required tool or a format that the guard reads is broken. | `1` |
+
+| Check | What it looks at |
+| :--- | :--- |
+| `git`, `gh`, `agy`, `infigraph` | Each tool runs and reports a version. `git` and `gh` are required. `agy` is required only when this home has Antigravity conversations or the installed plugin. `infigraph` is always optional. |
+| `gh_auth` | `gh auth status` for github.com. It also fails when GitHub cannot be reached. |
+| `gh_json_fields` | `gh` offers every `--json` field that the guard reads. |
+| `github_graphql` | GitHub's GraphQL schema has the pull request and review thread fields that `verify` reads. |
+| `installed_plugin` | The installed plugin's version, and its content when `doctor` runs in, or from, an `antigravity-guard` checkout. |
+| `hook_payloads` | The `antigravity-guard` on your `PATH` allows `git status` and denies `git push origin main` for a synthetic `PreToolUse` payload from each Harness. The commands are not run. |
+| `conversation_db` | The newest idle `conversations/*.db`: table `gen_metadata(idx, data)`, with rows that decode to token counts. |
+| `transcript` | The newest `transcript.jsonl` (its first 1 MiB): each line is a JSON object with a string `type`, and `tool_calls`, when present, is a list of objects with a string `name`. |
+
+- **Read-only:** `doctor` does not change a file under `~/.gemini/`. It opens the database read-only and immutable, and skips a database that Antigravity has open.
+- **Private:** the output has no credentials, transcript text, session IDs, or home directory path.
+- **Time limits:** 10 seconds for a version or a `gh` field list, 20 seconds for each call to GitHub, and 20 seconds for each hook call.
+- **Never in a hook:** `doctor` runs only when you run it.
+- **Scope:** it checks the formats in the table and nothing else. A pass does not certify an Antigravity release. The project's own weekly `dependency-drift-watch.yml` workflow checks the GitHub interfaces and development tools; it does not run in your repositories.
+
+---
+
 ## Bundled Workflows in both Harnesses
 
 The four Bundled Workflows (`pr-triage`, `issue-readiness-audit`, `pre-commit-review`, `issue-implement`) run in Antigravity via `run_workflow` and in Claude Code via the `/antigravity-guard:<workflow>` commands (shared runner protocol in [workflow-runner.md](workflow-runner.md)). `pr-triage` drives `WorkflowSession` on both harnesses; migrating the remaining three Antigravity scripts onto `WorkflowSession` is tracked as a follow-up. Run `antigravity-guard workflow matrix` for the support matrix.
@@ -168,5 +200,9 @@ The four Bundled Workflows (`pr-triage`, `issue-readiness-audit`, `pre-commit-re
   Claude Code is a supported second harness (development milestone; see [Claude Code: install, scope, and recovery](#claude-code-install-scope-and-recovery)). Claude Code commits carry `Claude-Session-ID:` trailers; other tools use `External-Session-ID:`. Both are recognized toward 100% PR provenance and listed in a separate external-session table on the PR report. When a Claude Code session's local transcript is found, `post` also adds a Claude Estimated Spend table at list prices, which is never added to Billed Tokens.
 - **Why do my hooks print an "installed plugin ... is older than the running CLI" warning?**  
   The Antigravity plugin bundle in `~/.gemini/config/plugins/antigravity-guard/` and the `antigravity-guard` CLI on your `PATH` come from different releases. Run `antigravity-guard sync-plugin --clean-legacy` to reinstall the plugin, or `uv tool install --force .` from an up-to-date checkout if the CLI is the stale side. The warning never blocks a tool call.
+- **Why does `validate-plugin` say that the installed plugin content "differs from this repository's plugin/ bundle"?**  
+  The versions match, but the files do not: the repository's `plugin/` changed after your last sync, or someone edited the installed copy. Run `antigravity-guard sync-plugin --clean-legacy` from an up-to-date `main`. On a branch that changes `plugin/`, the warning is expected until you merge and sync.
+- **How do I find out what is wrong with my setup?**  
+  Run `antigravity-guard doctor`. See [Check Your Setup with `doctor`](#check-your-setup-with-doctor).
 - **Where do I go next?**  
   See the [README](../README.md) for CLI commands, `.github/required-skills.json` schema, and GitHub Actions setup, or [CONTRIBUTING.md](../CONTRIBUTING.md) for contributor standards.

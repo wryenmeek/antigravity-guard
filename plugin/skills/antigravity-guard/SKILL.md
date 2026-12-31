@@ -1,6 +1,6 @@
 ---
 name: antigravity-guard
-description: Antigravity Guard CLI and Bundled Workflows. Use when recording or verifying commit/skill receipts, auditing issue completion or readiness, posting or verifying PR token spend telemetry, syncing the plugin, or running multi-PR triage, staged pre-commit multi-skill review, batch issue readiness audits, or ready-for-agent issue implementation.
+description: Antigravity Guard CLI and Bundled Workflows. Use when recording or verifying commit/skill receipts, auditing issue completion or readiness, posting or verifying PR token spend telemetry, syncing the plugin, diagnosing setup/tool/schema health with doctor, or running multi-PR triage, staged pre-commit multi-skill review, batch issue readiness audits, or ready-for-agent issue implementation.
 ---
 
 # Antigravity Guard & Provenance Gate
@@ -41,9 +41,14 @@ antigravity-guard lint-issue [--cwd PATH] (--issue N | --issues SPEC | --all-rea
 antigravity-guard prune [--cwd <PATH>] [--quiet]
 antigravity-guard validate-plugin [--repo-root PATH] [--strict] [--skip-agy]
 antigravity-guard sync-plugin [--repo-root PATH] [--clean-legacy]
+antigravity-guard doctor [--json]
 antigravity-guard workflow {matrix,start,request,submit,next,advance}  # drive a Bundled Workflow via the shared engine
 antigravity-guard version
 ```
+
+When `validate-plugin` or `sync-plugin` warns that the installed plugin content differs from the repository's `plugin/` bundle, the installed rules, skills, or workflows are stale even though the versions match: run `antigravity-guard sync-plugin --clean-legacy` from an up-to-date `main`.
+
+When a guard command or hook fails for no clear reason, run `antigravity-guard doctor`. It is read-only. Exit code 1 means that a check has status `fail`; apply its `fix:` line. `warn` still exits 0 while printing an actionable `fix:` line. `info` needs no action, and a missing `infigraph` is always `info`.
 
 ### 5. Skill Governance, Promotion & Glob Sizing Rubric
 - **Setup & Discovery (`.github/required-skills.json`):** Run `antigravity-guard discover-skills --link-missing` to inventory local roots and symlink `~/.agents/skills/` clusters, then `antigravity-guard init-skills --auto` to generate repo-tailored rules (`"gate"` or `"advisory"`). Run `audit-skills --strict` to catch dead globs, missing skills, missing transitive deps, overly broad wildcards (root catch-alls or `>= 80%` of tracked files), and overlapping same-skill rules.

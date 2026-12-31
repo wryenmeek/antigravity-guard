@@ -12,3 +12,7 @@ Sharing the `.infigraph/` convention lets repositories that already use Infigrap
 
 - `antigravity-guard` verifies acceptance-criteria file hashes (SHA-256) and Python AST symbols directly using the Python standard library.
 - `infigraph` remains an optional agent-workflow companion for pre-triage blast-radius checks rather than a hard CLI dependency.
+
+## Amendment: `doctor` version probe (#53)
+
+`antigravity-guard doctor` runs `infigraph --version` when `infigraph` is on `PATH`, to report the version. This is the only call to the `infigraph` CLI. Its result is always informational: a missing, broken, or slow `infigraph` never fails `doctor`, and no guard, hook, or gate reads it. `infigraph` is still not a runtime prerequisite.

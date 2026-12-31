@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -12,7 +13,8 @@ import pytest
 
 from antigravity_guard import __version__, cli, plugin_sync
 
-SRC_DIR = Path(__file__).resolve().parents[2] / "src"
+REPO_ROOT = Path(__file__).resolve().parents[2]
+SRC_DIR = REPO_ROOT / "src"
 
 
 def _older(version: str) -> str:
@@ -128,7 +130,8 @@ def test_validate_plugin_silent_when_matching_or_absent(
     fake_home: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], installed: str | None
 ) -> None:
     if installed is not None:
-        _install(fake_home, {"name": "antigravity-guard", "version": installed})
+        # The whole bundle, not only its manifest: `validate-plugin` also compares content.
+        shutil.copytree(REPO_ROOT / "plugin", plugin_sync.default_install_dir())
     monkeypatch.setattr(cli, "validate_plugin_bundle", lambda **_kwargs: (True, []))
     assert _run_main(monkeypatch, "validate-plugin") == 0
     assert "WARNING" not in capsys.readouterr().err

@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Any
 
 from antigravity_guard import __version__
+from antigravity_guard.doctor import run_doctor
 from antigravity_guard.git_worktree import prune_merged_branches_and_worktrees, resolve_trusted_cwd
 from antigravity_guard.github import (
     get_all_pr_commits_and_head,
@@ -31,6 +32,7 @@ from antigravity_guard.issue_audit import handle_stop_hook, verify_issue_audits
 from antigravity_guard.issue_lint import lint_issue, lint_issues_batch, parse_issue_spec
 from antigravity_guard.plugin_sync import (
     find_agy,
+    installed_plugin_content_drift,
     installed_plugin_version_drift,
     sync_plugin_local,
     validate_plugin_bundle,
@@ -223,6 +225,9 @@ def _add_maintenance_commands(subparsers: argparse._SubParsersAction[argparse.Ar
     p_sync = subparsers.add_parser("sync-plugin", help="Sync plugin/ locally and remove legacy plugin copy")
     p_sync.add_argument("--repo-root", type=Path, default=None, help="Repository root containing plugin/")
     p_sync.add_argument("--clean-legacy", action="store_true", default=True, help="Remove legacy plugin dir")
+
+    p_doctor = subparsers.add_parser("doctor", help="Check external tools, the installed plugin, and runtime schemas")
+    p_doctor.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON output")
 
     add_workflow_parser(subparsers)
     subparsers.add_parser("version", help="Show version information")
@@ -457,7 +462,7 @@ def _run_validate_plugin(args: argparse.Namespace) -> int:
         if args.strict and args.skip_agy and find_agy() is None:
             sys.stderr.write("NOTE: agy CLI not found; skipped `agy plugin validate --strict` (--skip-agy).\n")
         print(f"antigravity-guard plugin v{__version__} validated cleanly.")
-        _warn_installed_plugin_drift()
+        _warn_installed_bundle_drift(args.repo_root)
         return 0
     for err in errors:
         sys.stderr.write(f"ERROR: {err}\n")
@@ -467,18 +472,30 @@ def _run_validate_plugin(args: argparse.Namespace) -> int:
 def _run_sync_plugin(args: argparse.Namespace) -> int:
     res = sync_plugin_local(repo_root=args.repo_root, clean_legacy=args.clean_legacy)
     print(f"Synced antigravity-guard v{res['version']} -> {res['installed_dir']}")
-    _warn_installed_plugin_drift(Path(res["installed_dir"]))
+    _warn_installed_bundle_drift(args.repo_root, Path(res["installed_dir"]))
     return 0
 
 
-def _warn_installed_plugin_drift(install_dir: Path | None = None) -> None:
-    """Writes a non-blocking stderr warning when the installed plugin version differs from this CLI."""
+def _warn_drift(check: Callable[[], str | None]) -> None:
+    """Writes the warning `check` returns to stderr; a failing check stays silent."""
     try:
-        drift = installed_plugin_version_drift(install_dir)
+        drift = check()
     except Exception:  # noqa: BLE001 - a diagnostic must never break the command or hook it runs in
         return
     if drift:
         sys.stderr.write(drift + "\n")
+
+
+def _warn_installed_plugin_drift(install_dir: Path | None = None) -> None:
+    """Warns when the installed plugin version differs from this CLI. Reads one file, so hooks can call it."""
+    _warn_drift(lambda: installed_plugin_version_drift(install_dir))
+
+
+def _warn_installed_bundle_drift(repo_root: Path | None, install_dir: Path | None = None) -> None:
+    """Warns about version drift, else about content drift that equal versions hide. Explicit commands only."""
+    _warn_drift(
+        lambda: installed_plugin_version_drift(install_dir) or installed_plugin_content_drift(repo_root, install_dir)
+    )
 
 
 def _run_hook(handler: Callable[[str | None], None], harness: str | None) -> int:
@@ -507,6 +524,7 @@ def main() -> None:
         "hook-stop": lambda: (handle_stop_hook_cli(args.harness), 0)[1],
         "validate-plugin": lambda: _run_validate_plugin(args),
         "sync-plugin": lambda: _run_sync_plugin(args),
+        "doctor": lambda: run_doctor(args),
         "workflow": lambda: run_workflow_command(args),
     }
     sys.exit(handlers[args.command]())
