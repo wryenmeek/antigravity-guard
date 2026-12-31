@@ -3,22 +3,22 @@
 from __future__ import annotations
 
 import contextlib
-import importlib
 import json
 import os
 import re
 import sqlite3
 import subprocess
 import sys
+from collections.abc import Callable
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any, NamedTuple
+from typing import Any, NamedTuple, Protocol
 
-from antigravity_guard import claude_usage, skill_receipts
+from antigravity_guard import claude_usage, github, skill_receipts
+from antigravity_guard.github import DEFAULT_TIMEOUT_SEC
 
 RECEIPT_START = "<!-- ANTIGRAVITY-TELEMETRY-RECEIPT-START"
 RECEIPT_END = "ANTIGRAVITY-TELEMETRY-RECEIPT-END -->"
-DEFAULT_TIMEOUT_SEC = 60
 
 
 class ClaudeSpend(NamedTuple):
@@ -26,6 +26,26 @@ class ClaudeSpend(NamedTuple):
 
     estimates: list[dict[str, Any]]
     price_source: str
+
+
+class PullRequestReader(Protocol):
+    """The GitHub reads behind PR telemetry. `antigravity_guard.github` is the default; tests can inject a fake."""
+
+    def get_all_pr_commits_and_head(
+        self, pr_num: int, repo: str | None = None, timeout: int = ...
+    ) -> tuple[list[dict[str, Any]], str | None]: ...
+
+    def get_pr_commits(self, pr_num: int, repo: str | None = None, timeout: int = ...) -> list[dict[str, Any]]: ...
+
+    def get_unresolved_review_threads(
+        self, pr_num: int, repo: str | None = None, timeout: int = ...
+    ) -> list[dict[str, Any]]: ...
+
+    def get_pr_comments(self, pr_num: int, repo: str | None = None, timeout: int = ...) -> list[dict[str, Any]]: ...
+
+    def get_repo_owner_and_name(
+        self, repo: str | None = None, cwd: str | None = None, timeout: int = ...
+    ) -> tuple[str | None, str | None]: ...
 
 
 _METADATA_SQL = "SELECT idx, data FROM gen_metadata ORDER BY idx"
@@ -46,11 +66,6 @@ _DEFAULT_BRAIN_DIRS = (
     "~/.gemini/antigravity-cli/brain",
 )
 _MAX_INDIVIDUAL_CHILD_ROWS = 8
-
-
-def _cli_mod() -> Any:
-    """Resolves `antigravity_guard.cli` dynamically so `@patch.object` on CLI aliases intercepts calls."""
-    return importlib.import_module("antigravity_guard.cli")
 
 
 def _read_varint(data: bytes, offset: int) -> tuple[int, int]:
@@ -369,17 +384,18 @@ def verify_pr_telemetry(
     repo: str | None = None,
     timeout: int = DEFAULT_TIMEOUT_SEC,
     check_comments: bool = True,
+    *,
+    reader: PullRequestReader = github,
 ) -> tuple[bool, str, dict[str, Any] | None, str | None]:
     """Validates PR review resolution and 100% Antigravity + external session provenance coverage."""
-    cli = _cli_mod()
     try:
-        commits, head_sha = cli.get_all_pr_commits_and_head(pr_num, repo, timeout=timeout)
+        commits, head_sha = reader.get_all_pr_commits_and_head(pr_num, repo, timeout=timeout)
     except Exception as exc:
         return False, f"Could not inspect PR commits: {exc}", None, None
 
     if check_comments:
         try:
-            unresolved = cli.get_unresolved_review_threads(pr_num, repo=repo, timeout=timeout)
+            unresolved = reader.get_unresolved_review_threads(pr_num, repo=repo, timeout=timeout)
         except Exception as exc:
             return False, f"Could not inspect PR review threads: {exc}", None, head_sha
         if unresolved:
@@ -388,7 +404,7 @@ def verify_pr_telemetry(
     committed_sessions, all_cids = _collect_pr_sessions(commits)
     external_cids = {e["session_id"] for e in _collect_external_sessions(commits)}
     try:
-        comments = cli.get_pr_comments(pr_num, repo, timeout=timeout)
+        comments = reader.get_pr_comments(pr_num, repo, timeout=timeout)
     except Exception as exc:
         return False, f"Could not inspect PR comments: {exc}", None, head_sha
 
@@ -607,12 +623,11 @@ def _build_telemetry_markdown(
     )
 
 
-def _resolve_repo_slug(repo: str | None, cwd: str | None, timeout: int) -> str:
+def _resolve_repo_slug(repo: str | None, cwd: str | None, timeout: int, reader: PullRequestReader) -> str:
     """Resolves owner/repo slug dynamically with no hardcoded project defaults."""
     if repo:
         return repo
-    cli = _cli_mod()
-    owner, name = cli.get_repo_owner_and_name(repo=repo, cwd=cwd, timeout=timeout)
+    owner, name = reader.get_repo_owner_and_name(repo=repo, cwd=cwd, timeout=timeout)
     if owner and name:
         return f"{owner}/{name}"
     return os.getenv("GITHUB_REPOSITORY") or "unknown/repository"
@@ -653,18 +668,24 @@ def generate_and_post_telemetry(
     repo: str | None = None,
     timeout: int = DEFAULT_TIMEOUT_SEC,
     cwd: str | None = None,
+    *,
+    reader: PullRequestReader = github,
+    load_session: Callable[[str], dict[str, Any] | None] | None = None,
 ) -> bool:
-    """Computes session token metrics for a PR directly from SQLite logs and posts the report."""
-    cli = _cli_mod()
+    """Computes session token metrics for a PR directly from SQLite logs and posts the report.
+
+    `load_session` returns the token metrics for one session ID; the default is `get_session_telemetry`.
+    """
+    load = load_session or get_session_telemetry
     print(f"Aggregating Antigravity session telemetry for PR #{pr_num}...")
-    commits = cli.get_pr_commits(pr_num, repo, timeout=timeout)
+    commits = reader.get_pr_commits(pr_num, repo, timeout=timeout)
     _, direct_session_ids = _collect_pr_sessions(commits)
     external_sessions = _collect_external_sessions(commits)
 
     covered_sessions: list[dict[str, Any]] = []
     missing: list[str] = []
     for cid in sorted(direct_session_ids):
-        tel = cli.get_session_telemetry(cid)
+        tel = load(cid)
         if tel:
             tel["role"] = "Session Agent"
             covered_sessions.append(tel)
@@ -676,12 +697,12 @@ def generate_and_post_telemetry(
         return False
 
     for child_cid in _discover_child_sessions(direct_session_ids):
-        child_tel = cli.get_session_telemetry(child_cid)
+        child_tel = load(child_cid)
         if child_tel:
             child_tel["role"] = "Child Agent"
             covered_sessions.append(child_tel)
 
-    repo_slug = _resolve_repo_slug(repo, cwd, timeout)
+    repo_slug = _resolve_repo_slug(repo, cwd, timeout, reader)
     totals = _aggregate_session_totals(covered_sessions)
     claude_spend = _estimate_claude_sessions(external_sessions)
     md = _build_telemetry_markdown(

@@ -44,7 +44,7 @@ def checked(monkeypatch: pytest.MonkeyPatch) -> list[tuple[int, str | None]]:
         seen.append((pr, repo))
         return True, "", None, None
 
-    monkeypatch.setattr("antigravity_guard.cli.verify_pr_telemetry", _verify)
+    monkeypatch.setattr("antigravity_guard.telemetry.verify_pr_telemetry", _verify)
     return seen
 
 
@@ -349,3 +349,65 @@ def test_directory_option_of_a_wrapper_is_followed(
     assert _decide(f"{prefix} gh pr merge 2 -R o/two", repos / "one") == {"decision": "allow"}
     assert _decide(f"{prefix.replace('../two', 'src')} gh pr merge 2", repos / "one") == {"decision": "allow"}
     assert checked == [(2, "o/two"), (2, "o/one")]
+
+
+def test_handle_pre_tool_hook_uses_injected_collaborators(repos: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    seen_gh: list[tuple[str, str | None]] = []
+    seen_tel: list[tuple[int, str | None]] = []
+
+    class FakeGitHub:
+        def get_repo_owner_and_name(
+            self, repo: str | None = None, cwd: str | None = None, timeout: int = 5, use_env: bool = True
+        ) -> tuple[str | None, str | None]:
+            seen_gh.append(("repo", cwd))
+            return "fake-owner", "fake-repo"
+
+        def resolve_pr_number(
+            self, selector: str | None = None, *, repo: str | None = None, cwd: str | None = None, timeout: int = 8
+        ) -> int | None:
+            seen_gh.append(("pr", selector))
+            return 42
+
+    def fake_verify(
+        pr_num: int, *, repo: str | None = None, timeout: int = 8
+    ) -> tuple[bool, str, dict[str, Any] | None, str | None]:
+        seen_tel.append((pr_num, repo))
+        return True, "", None, None
+
+    payload = {
+        "toolCall": {"name": "run_command", "args": {"CommandLine": "gh pr merge feat-branch"}},
+        "cwd": str(repos / "one"),
+    }
+    out = io.StringIO()
+    monkeypatch.setattr("sys.stdin", io.StringIO(json.dumps(payload)))
+    monkeypatch.setattr("sys.stdout", out)
+
+    hooks.handle_pre_tool_hook(gh=FakeGitHub(), verify_telemetry=fake_verify)
+
+    assert json.loads(out.getvalue()) == {"decision": "allow"}
+    assert seen_gh == [("repo", str((repos / "one").resolve())), ("pr", "feat-branch")]
+    assert seen_tel == [(42, "fake-owner/fake-repo")]
+
+
+def test_handle_post_tool_hook_uses_injected_prune_worktrees(repos: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    calls: list[tuple[str | None, bool]] = []
+
+    def fake_prune(cwd: str | None = None, *, quiet: bool = False) -> dict[str, Any]:
+        calls.append((cwd, quiet))
+        return {"pruned_branches": ["feat-a"], "pruned_worktrees": []}
+
+    payload = {
+        "toolCall": {"name": "run_command", "args": {"CommandLine": "gh pr merge 42"}},
+        "cwd": str(repos / "one"),
+    }
+    out = io.StringIO()
+    err = io.StringIO()
+    monkeypatch.setattr("sys.stdin", io.StringIO(json.dumps(payload)))
+    monkeypatch.setattr("sys.stdout", out)
+    monkeypatch.setattr("sys.stderr", err)
+
+    hooks.handle_post_tool_hook(prune_worktrees=fake_prune)
+
+    assert json.loads(out.getvalue()) == {}
+    assert calls == [(str(repos / "one"), True)]
+    assert "pruned 1 merged branch(es)" in err.getvalue()

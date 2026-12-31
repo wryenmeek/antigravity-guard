@@ -44,10 +44,9 @@ def test_unresolvable_repository_raises() -> None:
 def test_verify_pr_telemetry_denies_when_threads_cannot_be_read() -> None:
     from antigravity_guard import telemetry
 
-    cli = MagicMock()
-    cli.get_all_pr_commits_and_head.return_value = ([], "abc")
-    cli.get_unresolved_review_threads.side_effect = RuntimeError("no response")
-    with patch.object(telemetry, "_cli_mod", return_value=cli):
-        passed, msg, _, _ = telemetry.verify_pr_telemetry(1, repo="o/r")
+    reader = MagicMock()
+    reader.get_all_pr_commits_and_head.return_value = ([], "abc")
+    reader.get_unresolved_review_threads.side_effect = RuntimeError("no response")
+    passed, msg, _, _ = telemetry.verify_pr_telemetry(1, repo="o/r", reader=reader)
     assert not passed
     assert "review threads" in msg

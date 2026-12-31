@@ -315,26 +315,26 @@ def test_telemetry_varints_and_error_branches(tmp_path: Path) -> None:
     parsed = telemetry.parse_varints(blob)
     assert parsed[2] == [b"a", b"b"]
 
-    with patch.object(cli, "get_all_pr_commits_and_head", side_effect=RuntimeError("boom")):
+    with patch.object(github, "get_all_pr_commits_and_head", side_effect=RuntimeError("boom")):
         ok, msg, _, _ = cli.verify_pr_telemetry(1)
         assert not ok and "Could not inspect PR commits" in msg
 
     with (
-        patch.object(cli, "get_all_pr_commits_and_head", return_value=([], "sha1")),
-        patch.object(cli, "get_unresolved_review_threads", side_effect=RuntimeError("threads err")),
+        patch.object(github, "get_all_pr_commits_and_head", return_value=([], "sha1")),
+        patch.object(github, "get_unresolved_review_threads", side_effect=RuntimeError("threads err")),
     ):
         ok, msg, _, _ = cli.verify_pr_telemetry(1)
         assert not ok and "Could not inspect PR review threads" in msg
 
     with (
-        patch.object(cli, "get_all_pr_commits_and_head", return_value=([], "sha1")),
-        patch.object(cli, "get_pr_comments", side_effect=RuntimeError("comments err")),
+        patch.object(github, "get_all_pr_commits_and_head", return_value=([], "sha1")),
+        patch.object(github, "get_pr_comments", side_effect=RuntimeError("comments err")),
     ):
         ok, msg, _, _ = cli.verify_pr_telemetry(1, check_comments=False)
         assert not ok and "Could not inspect PR comments" in msg
 
     with (
-        patch.object(cli, "get_pr_commits", return_value=[{"oid": "1", "messageHeadline": "x", "messageBody": ""}]),
+        patch.object(github, "get_pr_commits", return_value=[{"oid": "1", "messageHeadline": "x", "messageBody": ""}]),
         patch("subprocess.run", return_value=MagicMock(returncode=1, stdout="", stderr="fail")),
     ):
         assert cli.generate_and_post_telemetry(1) is False
@@ -342,7 +342,7 @@ def test_telemetry_varints_and_error_branches(tmp_path: Path) -> None:
     # Missing session DB fails cleanly
     with (
         patch.object(
-            cli,
+            github,
             "get_pr_commits",
             return_value=[
                 {
@@ -352,7 +352,7 @@ def test_telemetry_varints_and_error_branches(tmp_path: Path) -> None:
                 }
             ],
         ),
-        patch.object(cli, "get_session_telemetry", return_value=None),
+        patch.object(telemetry, "get_session_telemetry", return_value=None),
     ):
         assert cli.generate_and_post_telemetry(1) is False
 

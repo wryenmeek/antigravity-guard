@@ -81,14 +81,16 @@ def test_generate_and_post_telemetry_has_no_hardcoded_legacy_artifacts(tmp_path:
         "billed_tokens_75": 3550,
     }
 
-    with (
-        patch.object(guard_cli, "get_pr_commits", return_value=sample_commits),
-        patch.object(guard_cli, "get_session_telemetry", return_value=sample_telemetry),
-        patch("subprocess.run", side_effect=fake_run),
-    ):
-        ok = guard_cli.generate_and_post_telemetry(7, repo="example/real-repo")
+    reader = MagicMock()
+    reader.get_pr_commits.return_value = sample_commits
+    reader.get_repo_owner_and_name.return_value = ("example", "real-repo")
+    load_session = MagicMock(return_value=sample_telemetry)
+    with patch("subprocess.run", side_effect=fake_run):
+        ok = guard_cli.generate_and_post_telemetry(7, reader=reader, load_session=load_session)
 
     assert ok is True
+    reader.get_pr_commits.assert_called_once()
+    load_session.assert_called_once_with("12345678-1234-4234-8234-1234567890ab")
     comment_cmd = next(c for c in captured_cmds if c[:3] == ["gh", "pr", "comment"])
     body = comment_cmd[comment_cmd.index("--body") + 1]
     assert "wryenmeek/pp-docker" not in body

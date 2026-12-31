@@ -7,9 +7,8 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
-import antigravity_guard.cli as guard_cli
 from antigravity_guard import claude_usage as cu
-from antigravity_guard import telemetry
+from antigravity_guard import github, telemetry
 
 
 def test_normalize_model_id() -> None:
@@ -112,7 +111,7 @@ def _post_report(monkeypatch: pytest.MonkeyPatch, home: Path, trailer: str) -> s
         return MagicMock(returncode=0, stdout="https://github.com/o/r/pull/7#issuecomment-1", stderr="")
 
     with (
-        patch.object(guard_cli, "get_pr_commits", return_value=commits),
+        patch.object(github, "get_pr_commits", return_value=commits),
         patch("subprocess.run", side_effect=fake_run),
     ):
         assert telemetry.generate_and_post_telemetry(7, repo="o/r") is True
