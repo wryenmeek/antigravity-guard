@@ -636,8 +636,31 @@ def test_zero_caller_claim_needs_search_code_where_imports_are_hidden(tmp_path: 
     assert not ok_strict
     assert "  - Blast-radius note claims 0 callers" in msg_strict
 
-    _, msg_cited = issue_lint.lint_issue_body(claim + " `infigraph search-code` agrees." + _FOOTER, tmp_path)
+    _, msg_cited = issue_lint.lint_issue_body(
+        claim.removesuffix(".") + "; `infigraph search-code` agrees." + _FOOTER, tmp_path
+    )
     assert "0 callers" not in msg_cited
+
+
+@pytest.mark.parametrize(
+    "mention",
+    [
+        "Run `infigraph search-code` to verify.",
+        "Do not run `infigraph search-code`.",
+        "`infigraph search-code` was not run.",
+        "`infigraph search-code` did not find any callers.",
+        "The documentation mentions `infigraph search-code`.",
+        "\n\n## Acceptance Criteria\n- [ ] `infigraph search-code` confirms the result.\n",
+        "<!-- `infigraph search-code` confirms the result -->",
+        "\n```text\n`infigraph search-code` confirms the result.\n```",
+    ],
+)
+def test_zero_caller_claim_needs_affirmative_search_code_evidence(tmp_path: Path, mention: str) -> None:
+    """Only visible, affirmative evidence in the caller note satisfies the search-code requirement."""
+    _write_import_style(tmp_path, "{}")
+    note = f"`infigraph file-deps`: 0 callers. {mention}{_FOOTER}"
+    _, msg = issue_lint.lint_issue_body(note, tmp_path)
+    assert "Warning: Blast-radius note claims 0 callers" in msg
 
 
 @pytest.mark.parametrize(

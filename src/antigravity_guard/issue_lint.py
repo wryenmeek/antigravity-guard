@@ -87,7 +87,25 @@ _ZERO_CALLERS_RE = re.compile(
 _IMPORT_GRAPH_TOOL_RE = re.compile(
     r"\b(?:file[-_]deps|find[-_]refs|infigraph[`*\s_-]+impact)\b|`impact\b", re.IGNORECASE
 )
-_SEARCH_CODE_RE = re.compile(r"\bsearch[-_]code\b", re.IGNORECASE)
+_SEARCH_CODE_EVIDENCE_RE = re.compile(
+    r"\b(?:ran|used|checked|searched|queried|verified|confirmed|reviewed)\b[^.!?\n]{0,80}\bsearch[-_]code\b"
+    r"|\bsearch[-_]code\b[^.!?\n]{0,80}\b(?:agrees?|confirms?|shows?|reports?|finds?|found|returns?|returned|"
+    r"identifies?|identified)\b"
+    r"|\bsearch[-_]code\b[^.!?\n]{0,30}\b(?:was|were|has been|have been)\s+"
+    r"(?:run|used|checked|searched|queried|verified|confirmed|reviewed)\b",
+    re.IGNORECASE,
+)
+_SEARCH_CODE_NEGATION_RE = re.compile(
+    r"\b(?:not|never|without|fail(?:s|ed)?\s+to|(?:did|does|is|was|has|have|will|can)\s+not|"
+    r"\w+n['’]t|cannot)\b[^.!?\n]{0,40}"
+    r"\b(?:run|use|check|search|query|verify|confirm|review|agree|show|report|find|return|identify)\w*\b"
+    r"[^.!?\n]{0,40}\bsearch[-_]code\b"
+    r"|\bsearch[-_]code\b[^.!?\n]{0,40}\b(?:not|never|without|fail(?:s|ed)?\s+to|"
+    r"(?:did|does|is|was|has|have|will|can)\s+not|\w+n['’]t|cannot)\b"
+    r"[^.!?\n]{0,40}\b(?:run|use|check|search|query|verify|confirm|review|agree|show|report|find|return|identify)"
+    r"\w*\b",
+    re.IGNORECASE,
+)
 _HITL_INDICATOR_RE = re.compile(
     r"\b(?:manual\s+(?:human\s+)?curation|human\s+(?:curation|approval|upload|testing\s+only)"
     r"|private\s+google\s+drive|live\s+paid[- ]tier\s+approval|requires\s+human)\b",
@@ -282,9 +300,26 @@ def _hidden_import_style(repo_root: Path) -> str | None:
     return "`sys.path`-based Python" if res is not None and res.returncode == 0 else None
 
 
+def _has_search_code_evidence(body: str) -> bool:
+    """True when a visible caller note reports affirmative `search-code` verification."""
+    visible = _HIDDEN_MARKDOWN_RE.sub(
+        lambda m: m.group(0) if m["span"] else re.sub(r"[^\n]", " ", m.group(0)),
+        body,
+    )
+    for paragraph in re.split(r"\n[ \t]*\n", visible):
+        if (
+            _ZERO_CALLERS_RE.search(paragraph)
+            and _IMPORT_GRAPH_TOOL_RE.search(paragraph)
+            and _SEARCH_CODE_EVIDENCE_RE.search(paragraph)
+            and not _SEARCH_CODE_NEGATION_RE.search(paragraph)
+        ):
+            return True
+    return False
+
+
 def _check_zero_caller_claim(body: str, repo_root: Path, *, strict: bool) -> tuple[list[str], list[str]]:
     """Flags a "0 callers" claim that cites only import-graph commands where they miss some imports."""
-    if not (_ZERO_CALLERS_RE.search(body) and _IMPORT_GRAPH_TOOL_RE.search(body)) or _SEARCH_CODE_RE.search(body):
+    if not (_ZERO_CALLERS_RE.search(body) and _IMPORT_GRAPH_TOOL_RE.search(body)) or _has_search_code_evidence(body):
         return [], []
     style = _hidden_import_style(repo_root)
     if style is None:
