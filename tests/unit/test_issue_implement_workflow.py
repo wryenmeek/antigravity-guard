@@ -134,7 +134,7 @@ def test_partial_or_ambiguous_audit_keeps_the_issue_open(
 def test_unimplemented_criterion_still_blocks_the_pr(repo: Path, capsys: pytest.CaptureFixture[str]) -> None:
     run = ImplementRun(repo, [_audit(acceptance_criteria=[_criterion(1), _criterion(2, status="PARTIAL")])])
     run.execute({"max_fix_rounds": 0})
-    assert run.gh_calls == []
+    assert not any(call[1:3] == ["pr", "create"] for call in run.gh_calls)
     assert "needs_attention" in capsys.readouterr().out
 
 
@@ -218,7 +218,7 @@ def test_failed_install_command_stops_before_any_agent(repo: Path) -> None:
     run = ImplementRun(repo)
     with pytest.raises(RuntimeError, match=r"environment\.json failed in .*issue-42 \(exit 3\):\nresolving\n+no such"):
         run.execute()
-    assert run.agents == [] and run.gh_calls == []
+    assert run.agents == [] and not any(call[1:3] == ["pr", "create"] for call in run.gh_calls)
     assert run.worktree.is_dir()
 
 
@@ -237,9 +237,26 @@ def _land_on_main(repo: Path, message: str) -> None:
 class LandedRun(ImplementRun):
     """`ImplementRun` with a GitHub `state_reason` for the issue."""
 
-    state_reason: str | None = None
+    def __init__(self, repo: Path, audits: list[dict[str, Any]] | None = None) -> None:
+        super().__init__(repo, audits)
+        self.state_reason: str | None = None
+        self.closing_prs: list[dict[str, Any]] = []
+        self.graphql_error: str | None = None
 
     def gh(self, cmd: list[str]) -> subprocess.CompletedProcess[str]:
+        if cmd[1:3] == ["api", "graphql"]:
+            if self.graphql_error:
+                return subprocess.CompletedProcess(cmd, 1, "", self.graphql_error)
+            payload = {
+                "data": {
+                    "repository": {
+                        "issue": {
+                            "closedByPullRequestsReferences": {"nodes": self.closing_prs},
+                        }
+                    }
+                }
+            }
+            return subprocess.CompletedProcess(cmd, 0, json.dumps(payload), "")
         if cmd[1:3] == ["api", "repos/o/r/issues/42"]:
             return subprocess.CompletedProcess(cmd, 0, json.dumps({"state_reason": self.state_reason}), "")
         return super().gh(cmd)
@@ -254,11 +271,111 @@ def test_landed_issue_stops_before_worktree_and_agents(repo: Path, capsys: pytes
     assert run.agents == [] and not run.worktree.exists()
 
 
+def test_merged_pr_closing_the_issue_stops_before_worktree_and_agents(
+    repo: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    run = LandedRun(repo)
+    run.closing_prs = [
+        {
+            "number": 51,
+            "title": "feat: return 2",
+            "baseRefName": "main",
+            "mergedAt": "2026-12-28T01:22:28Z",
+            "repository": {"nameWithOwner": "o/r"},
+        }
+    ]
+
+    run.execute()
+
+    out = capsys.readouterr().out
+    assert "already_landed" in out and "merged PR #51" in out
+    assert run.agents == [] and not run.worktree.exists()
+
+
+@pytest.mark.parametrize(
+    "closing_pr",
+    [
+        {
+            "number": 51,
+            "title": "References #42",
+            "baseRefName": "main",
+            "mergedAt": None,
+            "repository": {"nameWithOwner": "o/r"},
+        },
+        {
+            "number": 51,
+            "title": "Closes #42",
+            "baseRefName": "release",
+            "mergedAt": "2026-12-28T01:22:28Z",
+            "repository": {"nameWithOwner": "o/r"},
+        },
+    ],
+)
+def test_unmerged_or_unmatched_pr_does_not_stop_issue_implementation(repo: Path, closing_pr: dict[str, Any]) -> None:
+    run = LandedRun(repo)
+    run.closing_prs = [closing_pr]
+
+    run.execute()
+
+    assert run.agents
+    assert "Closes #42" in run.pr_body
+
+
+def test_cross_repository_pr_does_not_stop_issue_implementation(repo: Path) -> None:
+    run = LandedRun(repo)
+    run.closing_prs = [
+        {
+            "number": 51,
+            "title": "Closes #42",
+            "baseRefName": "main",
+            "mergedAt": "2026-12-28T01:22:28Z",
+            "repository": {"nameWithOwner": "other/repo"},
+        }
+    ]
+
+    run.execute()
+
+    assert run.agents
+    assert "Closes #42" in run.pr_body
+
+
+def test_merged_pr_lookup_failure_is_logged_and_local_check_continues(repo: Path) -> None:
+    _land_on_main(repo, "feat: first slice (#50)\n\nPart of #42")
+    run = LandedRun(repo)
+    run.graphql_error = "GitHub API rate limit exceeded"
+
+    run.execute()
+
+    assert run.agents
+    assert any("Could not verify merged PR closure" in msg for msg in run.logs)
+    assert any("rate limit exceeded" in msg for msg in run.logs)
+    assert any("Possible prior work" in msg for msg in run.logs)
+
+
 def test_reopened_issue_is_implemented_again(repo: Path) -> None:
     _land_on_main(repo, "feat: return 2 (#50)\n\nCloses #42")
     run = LandedRun(repo)
     run.state_reason = "reopened"
     run.execute()
+    assert "Closes #42" in run.pr_body
+
+
+def test_reopened_issue_after_merged_pr_closure_is_implemented_again(repo: Path) -> None:
+    run = LandedRun(repo)
+    run.state_reason = "reopened"
+    run.closing_prs = [
+        {
+            "number": 51,
+            "title": "feat: return 2",
+            "baseRefName": "main",
+            "mergedAt": "2026-12-28T01:22:28Z",
+            "repository": {"nameWithOwner": "o/r"},
+        }
+    ]
+
+    run.execute()
+
+    assert run.agents
     assert "Closes #42" in run.pr_body
 
 
@@ -276,3 +393,6 @@ def test_commit_that_only_mentions_the_issue_is_shown_to_the_implementer(repo: P
     run.execute()
     assert "Closes #42" in run.pr_body
     assert "feat: first slice (#50)" in prompts[0] and "feat: other work" not in prompts[0]
+    warning = next((msg for msg in run.logs if "Possible prior work" in msg), "")
+    assert "not proof of completion" in warning
+    assert run.logs.index(warning) < next(i for i, msg in enumerate(run.logs) if "Worktree ready" in msg)

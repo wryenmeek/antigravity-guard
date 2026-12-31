@@ -221,11 +221,23 @@ else:
     branch_name = wf.make_issue_branch_name(issue, prefix=branch_prefix)
     resolved_base = base_branch_arg or wf.detect_default_branch(repo_path)
 
-    closing_commit, mentioning_commits = wf.find_landed_work(repo_path, repo_slug, num, resolved_base)
+    closing_evidence, mentioning_commits, closure_lookup_error = wf.find_landed_work(
+        repo_path, repo_slug, num, resolved_base
+    )
 
     log(
         f"Selected #{num}: {title} | branch={branch_name} | lint_ok={lint_info.get('ok')} | issue_skills={issue_skills}"
     )
+    if closure_lookup_error:
+        log(
+            f"Could not verify merged PR closure for #{num} in `{repo_slug}` on `{resolved_base}`: "
+            f"{closure_lookup_error}. Continuing with local commit evidence."
+        )
+    if mentioning_commits:
+        log(
+            f"Possible prior work on `origin/{resolved_base}` mentions #{num}: {', '.join(mentioning_commits)}. "
+            "A mention is not proof of completion; the implementer will review these commits."
+        )
 
     if fail_on_lint and lint_info and not lint_info.get("ok", True):
         print(
@@ -240,7 +252,7 @@ else:
                 }
             )
         )
-    elif closing_commit:
+    elif closing_evidence:
         print(
             wf.format_issue_implement_markdown(
                 {
@@ -250,8 +262,9 @@ else:
                     "branch": branch_name,
                     "base_branch": resolved_base,
                     "error": (
-                        f"`origin/{resolved_base}` already has a commit that closes #{num}: {closing_commit}. "
-                        f"Close the issue, or reopen it after closing if work remains, then run again."
+                        f"`origin/{resolved_base}` already has confirmed closure evidence for #{num}: "
+                        f"{closing_evidence}. Close the issue, or reopen it after closing if work remains, then run "
+                        "again."
                     ),
                 }
             )

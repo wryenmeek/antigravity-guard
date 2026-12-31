@@ -865,21 +865,29 @@ def _is_reopened(repo_slug: str, issue_num: int, timeout_sec: int) -> bool:
 
 def find_landed_work(
     repo_path: Path, repo_slug: str, issue_num: int, base_branch: str, *, timeout_sec: int = 30
-) -> tuple[str | None, list[str]]:
+) -> tuple[str | None, list[str], str | None]:
     """Look on the base branch for work that already landed for an open issue, before a worktree or agent exists.
 
-    Returns `(closing_commit, mentions)`. `closing_commit` closes the issue on `origin/<base>`; it is `None` for an
-    issue that was reopened after that. `mentions` lists other recent commits that name the issue.
+    Returns `(closing_evidence, mentions, lookup_error)`. The evidence is a closing commit on `origin/<base>` or a
+    GitHub-verified merged PR from the target repository that closes the issue on that base; it is `None` if the issue
+    was reopened. `mentions` lists other recent commits that name the issue. `lookup_error` is set when the GitHub
+    closure check could not complete; local commit evidence is still returned.
     """
     _run_git_cmd(repo_path, "fetch", "origin", base_branch, timeout_sec=timeout_sec)
     ref = f"origin/{base_branch}"
     closing = issue_audit.find_closing_commits(repo_path, [int(issue_num)], ref, timeout=timeout_sec).get(issue_num)
+    lookup_error = None
+    if not closing:
+        try:
+            closing = github.find_merged_pr_closing_issue(repo_slug, int(issue_num), base_branch, timeout=timeout_sec)
+        except RuntimeError as exc:
+            lookup_error = str(exc)
     if closing and _is_reopened(repo_slug, issue_num, timeout_sec):
         closing = None
     grep = f"--grep=#{int(issue_num)}([^0-9]|$)"
     log_args = ("log", "--extended-regexp", grep, "-n", "5", "--format=%h %s", ref, "--")
     mentions = _git.run_git_stdout(repo_path, *log_args, timeout=timeout_sec, errors="replace")
-    return closing, mentions.splitlines() if mentions else []
+    return closing, mentions.splitlines() if mentions else [], lookup_error
 
 
 def make_issue_branch_name(issue: dict[str, Any], *, prefix: str | None = None) -> str:
