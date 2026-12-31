@@ -49,6 +49,12 @@ def test_cli_back_import_clean_on_repo() -> None:
         "from .cli import main",
         "import importlib; importlib.import_module('antigravity_guard.cli')",
         "import importlib; importlib.import_module('.cli', __package__)",
+        "from importlib import import_module as load; load('antigravity_guard.cli')",
+        "import antigravity_telemetry.cli",
+        "from antigravity_telemetry import cli",
+        "from antigravity_telemetry.cli import main",
+        "import importlib; importlib.import_module('antigravity_telemetry.cli')",
+        "from importlib import import_module as load; load('antigravity_telemetry.cli')",
         "def _cli_mod(): ...",
     ],
 )
@@ -65,6 +71,7 @@ def test_cli_back_import_allows_lower_modules(tmp_path: Path) -> None:
         "hooks.py",
         "from antigravity_guard import github, workflow_cli\nfrom antigravity_guard.telemetry import verify_pr_telemetry\n",
     )
+    _write(tmp_path, "unrelated.py", "from importlib import import_module as load\nload('json')\n")
     assert ar.find_cli_back_import_violations(tmp_path) == []
 
 

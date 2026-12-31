@@ -5,7 +5,8 @@ runs against the real tree and a synthetic `tmp_path` tree. Messages name the ca
 
 Ratchets, by name:
 
-- `cli-back-import`: no `src/` module imports `antigravity_guard.cli`, at the top or at run time (`_cli_mod`).
+- `cli-back-import`: no `src/` module imports `antigravity_guard.cli` or its `antigravity_telemetry.cli` compatibility
+  alias, at the top or at run time (`_cli_mod`).
 - `git-subprocess`, `gh-subprocess`, `duplicate-helpers`: raw `subprocess.run(["git"|"gh", ...])` and copied
   `_run_git` / `_clean_env` helpers (`find_architecture_violations`).
 - `commit-message-join`: only `telemetry.commit_message_text` joins `messageHeadline` and `messageBody`.
@@ -134,34 +135,53 @@ def check_budget(sites: Mapping[str, list[int]], budget: Mapping[str, int], mess
 
 # --- cli-back-import ---------------------------------------------------------------------------------------------
 
-_CLI_MODULE = "antigravity_guard.cli"
+_CLI_MODULES = frozenset({"antigravity_guard.cli", "antigravity_telemetry.cli"})
+_CLI_IMPORT_NAMES = _CLI_MODULES | {".cli"}
 
 
-def _is_cli_back_import(node: ast.AST, _scope: Scope) -> bool:
-    """A static or `import_module` import of `cli` (absolute or relative), or a `_cli_mod` helper."""
+def _is_cli_back_import(node: ast.AST, _scope: Scope, import_module_aliases: frozenset[str]) -> bool:
+    """A static or dynamic import of `cli` (absolute or relative), or a `_cli_mod` helper."""
     if isinstance(node, ast.FunctionDef):
         return node.name == "_cli_mod"
     if isinstance(node, ast.Import):
-        return any(a.name == _CLI_MODULE for a in node.names)
+        return any(a.name in _CLI_MODULES for a in node.names)
     if isinstance(node, ast.ImportFrom):
-        if node.module == _CLI_MODULE or (node.level and node.module == "cli"):
+        if node.module in _CLI_MODULES or (node.level and node.module == "cli"):
             return True
-        from_package = node.module == "antigravity_guard" or (node.level and node.module is None)
+        from_package = node.module in {"antigravity_guard", "antigravity_telemetry"} or (
+            node.level and node.module is None
+        )
         return bool(from_package) and any(a.name == "cli" for a in node.names)
-    if isinstance(node, ast.Call) and call_name(node) in {"import_module", "__import__"}:
-        return bool(string_constants(node) & {_CLI_MODULE, ".cli"})
+    if isinstance(node, ast.Call) and (
+        call_name(node) in {"import_module", "__import__"}
+        or isinstance(node.func, ast.Name)
+        and node.func.id in import_module_aliases
+    ):
+        return bool(string_constants(node) & _CLI_IMPORT_NAMES)
     return False
 
 
 def find_cli_back_import_violations(src_dir: Path) -> list[str]:
     """`cli-back-import`: `cli` is the top of the import graph, so no other module may import it."""
-    return find_owner_only(
-        (src_dir,),
-        CLI_OWNER,
-        _is_cli_back_import,
-        "import of `antigravity_guard.cli` from a lower module; import the owner instead: `antigravity_guard.github`, "
-        "`antigravity_guard.telemetry` or `antigravity_guard.git_worktree`",
+    message = (
+        "import of `antigravity_guard.cli` or its `antigravity_telemetry.cli` compatibility alias from a lower module; "
+        "import the owner instead: `antigravity_guard.github`, `antigravity_guard.telemetry` or "
+        "`antigravity_guard.git_worktree`"
     )
+    found: list[str] = []
+    for path, rel in iter_python(src_dir):
+        tree = parse(path)
+        import_module_aliases = frozenset(
+            alias.asname or alias.name
+            for node in ast.walk(tree)
+            if isinstance(node, ast.ImportFrom) and node.module == "importlib"
+            for alias in node.names
+            if alias.name == "import_module"
+        )
+        for node, scope in walk(tree):
+            if _is_cli_back_import(node, scope, import_module_aliases) and not in_owner(rel, scope, CLI_OWNER):
+                found.append(violation(rel, node, message))
+    return unique(found)
 
 
 # --- git / gh subprocess and duplicate helpers --------------------------------------------------------------------
