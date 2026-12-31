@@ -308,6 +308,19 @@ def is_missing_report(message: str) -> bool:
     return message.startswith(MISSING_REPORT_MARKER)
 
 
+def _receipt_shape_error(receipt: dict[str, Any]) -> str | None:
+    covered = receipt.get("covered_session_ids")
+    if not isinstance(covered, list) or any(not isinstance(cid, str) for cid in covered):
+        return "covered_session_ids must be a list of strings"
+    external = receipt.get("external_session_ids", [])
+    if not isinstance(external, list) or any(not isinstance(cid, str) for cid in external):
+        return "external_session_ids must be a list of strings"
+    billed = receipt.get("total_billed_tokens", 0)
+    if isinstance(billed, bool) or not isinstance(billed, int) or billed < 0:
+        return "total_billed_tokens must be a non-negative integer"
+    return None
+
+
 def _evaluate_receipt_coverage(
     pr_num: int,
     commits: list[dict[str, Any]],
@@ -319,6 +332,14 @@ def _evaluate_receipt_coverage(
 ) -> tuple[bool, str, dict[str, Any] | None, str | None]:
     """Validates committed Antigravity and external session coverage against the PR receipt payload."""
     ext_cids = external_cids or set()
+    invalid_field = _receipt_shape_error(receipt_data) if receipt_data is not None else None
+    if invalid_field:
+        err = (
+            f"[ANTIGRAVITY MERGE GUARD FAILED: INVALID TELEMETRY RECEIPT]\n"
+            f"PR #{pr_num} has an invalid receipt field: {invalid_field}.\n"
+            f"Action Required: Run 'antigravity-guard post --pr {pr_num}' to replace the report."
+        )
+        return False, err, receipt_data, head_sha
     if not all_committed_cids and not ext_cids:
         if receipt_data:
             billed = receipt_data.get("total_billed_tokens", 0)
@@ -340,8 +361,8 @@ def _evaluate_receipt_coverage(
         )
         return False, err, None, head_sha
 
-    covered_cids = {str(cid).lower() for cid in (receipt_data.get("covered_session_ids") or [])}
-    covered_ext = {str(cid).lower() for cid in (receipt_data.get("external_session_ids") or [])}
+    covered_cids = {cid.lower() for cid in receipt_data.get("covered_session_ids", [])}
+    covered_ext = {cid.lower() for cid in receipt_data.get("external_session_ids", [])}
     missing_cids = all_committed_cids - covered_cids
     missing_ext = ext_cids - covered_ext
     if missing_cids or missing_ext:
@@ -667,9 +688,12 @@ def _latest_report_covers_head(pr_num: int, repo: str | None, timeout: int, comm
         return False
     committed_sessions, all_cids = _collect_pr_sessions(commits)
     external_cids = {e["session_id"] for e in _collect_external_sessions(commits)}
-    return _evaluate_receipt_coverage(
-        pr_num, commits, all_cids, committed_sessions, receipt, head_sha, external_cids=external_cids
-    )[0]
+    try:
+        return _evaluate_receipt_coverage(
+            pr_num, commits, all_cids, committed_sessions, receipt, head_sha, external_cids=external_cids
+        )[0]
+    except (TypeError, ValueError, OverflowError):
+        return False
 
 
 def generate_and_post_telemetry(

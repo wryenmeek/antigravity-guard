@@ -11,6 +11,7 @@ import subprocess
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 from antigravity_guard import _git
 from antigravity_guard._git import clean_env as clean_hook_env
@@ -437,6 +438,7 @@ def run_gh_json(cmd: list[str], *, cwd: Path | None = None, timeout: int = 15) -
 
 
 _ACTIONS_JOB_URL_RE = re.compile(r"/actions/runs/\d+/job/(\d+)")
+_CHECK_RUN_URL_RE = re.compile(r"/check-runs/(\d+)/?$")
 _FULL_SHA_RE = re.compile(r"^(?:[0-9a-fA-F]{40}|[0-9a-fA-F]{64})$")
 
 
@@ -471,6 +473,17 @@ def _annotation_messages(repo_slug: str, check_run_id: int, timeout: int) -> tup
     return tuple(dict.fromkeys(" ".join(m.split())[:300] for m in messages if m.strip()))
 
 
+def _actions_check_run_id(check_run_url: str) -> int:
+    try:
+        check_run_path = urlsplit(check_run_url).path
+    except ValueError as exc:
+        raise RuntimeError("Actions job response has no valid check_run_url") from exc
+    check_run_match = _CHECK_RUN_URL_RE.search(check_run_path)
+    if check_run_match is None:
+        raise RuntimeError("Actions job response has no valid check_run_url")
+    return int(check_run_match.group(1))
+
+
 def inspect_actions_job(
     repo_slug: str, details_url: str, *, timeout: int = DEFAULT_TIMEOUT_SEC
 ) -> ActionsJobInspection | None:
@@ -479,10 +492,11 @@ def inspect_actions_job(
     match = _ACTIONS_JOB_URL_RE.search(url)
     if match is None:
         return None
-    check_run_id = int(match.group(1))  # an Actions job and its check run have the same id
-    job = run_gh_json(["gh", "api", f"repos/{repo_slug}/actions/jobs/{check_run_id}"], timeout=timeout)
+    job_id = int(match.group(1))
+    job = run_gh_json(["gh", "api", f"repos/{repo_slug}/actions/jobs/{job_id}"], timeout=timeout)
     if not isinstance(job, dict):
         return None
+    check_run_id = _actions_check_run_id(str(job.get("check_run_url") or ""))
     raw_steps = job.get("steps")
     steps = (
         tuple(

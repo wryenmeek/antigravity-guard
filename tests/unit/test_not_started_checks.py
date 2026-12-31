@@ -22,18 +22,27 @@ def _check(job_id: int, name: str = "build", conclusion: str = "FAILURE") -> dic
     return {"name": name, "conclusion": conclusion, "status": "COMPLETED", "detailsUrl": JOB_URL.format(job_id)}
 
 
-# GitHub replies by API path. Job 1 ran no step, job 2 failed in a step, job 3 ran no step and has no annotation.
+# GitHub replies by API path. Job IDs differ from their check-run IDs.
 REPLIES: dict[str, Any] = {
-    "repos/o/r/actions/jobs/1": {"id": 1, "steps": []},
-    "repos/o/r/check-runs/1/annotations": [{"message": BUDGET + "\n"}, {"message": BUDGET}, {"message": ""}],
+    "repos/o/r/actions/jobs/1": {
+        "id": 1,
+        "check_run_url": "https://api.github.com/repos/o/r/check-runs/101",
+        "steps": [],
+    },
+    "repos/o/r/check-runs/101/annotations": [{"message": BUDGET + "\n"}, {"message": BUDGET}, {"message": ""}],
     "repos/o/r/actions/jobs/2": {
         "id": 2,
+        "check_run_url": "https://api.github.com/repos/o/r/check-runs/102",
         "runner_id": 12,
         "runner_name": "ubuntu-22.04",
         "steps": [{"name": "test", "conclusion": "failure"}],
     },
-    "repos/o/r/actions/jobs/3": {"id": 3, "steps": []},
-    "repos/o/r/check-runs/3/annotations": [],
+    "repos/o/r/actions/jobs/3": {
+        "id": 3,
+        "check_run_url": "https://api.github.com/repos/o/r/check-runs/103",
+        "steps": [],
+    },
+    "repos/o/r/check-runs/103/annotations": [],
 }
 
 
@@ -51,12 +60,12 @@ def test_find_not_started_checks_reports_annotations_of_zero_step_jobs() -> None
     with patch("subprocess.run", side_effect=lambda cmd, **_kw: _gh(cmd, calls)):
         found = github.find_not_started_checks("o/r", checks)
     assert found == [
-        github.NotStartedCheck("build", 1, JOB_URL.format(1), (BUDGET,)),
-        github.NotStartedCheck("deploy", 3, JOB_URL.format(3), ()),
+        github.NotStartedCheck("build", 101, JOB_URL.format(1), (BUDGET,)),
+        github.NotStartedCheck("deploy", 103, JOB_URL.format(3), ()),
     ]
     assert found[0].summary == f"build did not start: {BUDGET}"
     assert found[1].summary == "deploy did not start: GitHub gives no reason"
-    assert "repos/o/r/check-runs/2/annotations" not in calls
+    assert "repos/o/r/check-runs/102/annotations" not in calls
 
 
 def test_inspect_actions_job_reports_runner_and_step_failures() -> None:
@@ -65,10 +74,22 @@ def test_inspect_actions_job_reports_runner_and_step_failures() -> None:
         inspection = github.inspect_actions_job("o/r", JOB_URL.format(2))
 
     assert inspection is not None
+    assert inspection.check_run_id == 102
     assert inspection.runner == "ubuntu-22.04"
     assert inspection.steps == ("test: failure",)
     assert inspection.annotations == ()
-    assert "repos/o/r/check-runs/2/annotations" not in calls
+    assert "repos/o/r/check-runs/102/annotations" not in calls
+
+
+def test_inspect_actions_job_reports_invalid_check_run_reference() -> None:
+    job = {"id": 1, "check_run_url": "https://[invalid/check-runs/101", "steps": []}
+    with (
+        patch.object(github, "run_gh_json", return_value=job) as request,
+        pytest.raises(RuntimeError, match="no valid check_run_url"),
+    ):
+        github.inspect_actions_job("o/r", JOB_URL.format(1))
+
+    request.assert_called_once()
 
 
 def test_get_check_runs_for_sha_filters_records_to_the_pinned_sha() -> None:
@@ -100,7 +121,7 @@ def test_check_run_history_keeps_older_failure_and_marks_latest_same_head_result
     head_sha = "a" * 40
     runs = [
         {
-            "id": 1,
+            "id": 101,
             "name": "Package",
             "app": {"id": 15368},
             "head_sha": head_sha,
@@ -110,7 +131,7 @@ def test_check_run_history_keeps_older_failure_and_marks_latest_same_head_result
             "completed_at": "2026-12-29T10:20:00Z",
         },
         {
-            "id": 2,
+            "id": 102,
             "name": "Package",
             "app": {"id": 15368},
             "head_sha": head_sha,
@@ -202,7 +223,7 @@ def test_find_not_started_checks_skips_what_it_cannot_read() -> None:
     legacy_status = {"context": "legacy/ci", "state": "FAILURE", "targetUrl": "https://ci.example.com/1"}
     with patch("subprocess.run", side_effect=lambda cmd, **_kw: _gh(cmd)):
         found = github.find_not_started_checks("o/r", [legacy_status, _check(404), _check(1)])
-    assert [item.check_run_id for item in found] == [1]
+    assert [item.check_run_id for item in found] == [101]
     with patch("subprocess.run", side_effect=lambda cmd, **_kw: _gh(cmd)):
         assert github.find_not_started_checks("o/r", [_check(2)] * 5 + [_check(1)]) == []
 
@@ -218,7 +239,7 @@ def test_fetch_not_started_checks_reads_only_failed_checks() -> None:
 
     with patch("subprocess.run", side_effect=fake):
         assert [c.name for c in wf.fetch_not_started_checks("o/r", 5)] == ["build"]
-    assert calls == ["repos/o/r/actions/jobs/1", "repos/o/r/check-runs/1/annotations"]
+    assert calls == ["repos/o/r/actions/jobs/1", "repos/o/r/check-runs/101/annotations"]
     with patch("subprocess.run", side_effect=OSError("no gh")):
         assert wf.fetch_not_started_checks("o/r", 5) == []
 
@@ -239,7 +260,7 @@ def test_pr_triage_marks_older_zero_step_budget_failure_superseded_by_success(
     }
     same_head_runs = [
         {
-            "id": 1,
+            "id": 101,
             "name": "Package",
             "app": {"id": 15368},
             "head_sha": head_sha,
@@ -250,7 +271,7 @@ def test_pr_triage_marks_older_zero_step_budget_failure_superseded_by_success(
             "details_url": JOB_URL.format(1),
         },
         {
-            "id": 2,
+            "id": 102,
             "name": "Package",
             "app": {"id": 15368},
             "head_sha": head_sha,
@@ -326,7 +347,7 @@ def test_fetch_open_prs_parallel_strips_failed_check_items() -> None:
                         {
                             "check_runs": [
                                 {
-                                    "id": 1,
+                                    "id": 101,
                                     "name": "build",
                                     "head_sha": pr["headRefOid"],
                                     "status": "completed",
