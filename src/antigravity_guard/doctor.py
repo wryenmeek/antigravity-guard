@@ -279,7 +279,7 @@ def check_installed_plugin() -> Check:
     repo_root = _comparable_repo_root()
     if repo_root is None:
         detail = "The version matches. Content is not compared: run doctor in an antigravity-guard checkout to do that."
-        return Check(name, PASS, detail, version)
+        return Check(name, INFO, detail, version)
     if installed_plugin_content_drift(repo_root, install_dir):
         detail = "The version matches, but the installed files differ from the checkout's plugin/ bundle."
         return Check(name, WARN, detail, version, _SYNC_FIX)
@@ -394,12 +394,18 @@ def _complete_lines(path: Path) -> list[bytes]:
 
 
 def _is_transcript_entry(line: bytes) -> bool:
-    """An object with a string `type`, whose optional `tool_calls` are objects with a string `name`."""
+    """Checks the documented transcript shape, with one supported tool-call-only form."""
     entry = _json_object(line)
-    if entry is None or not isinstance(entry.get("type"), str):
+    if entry is None:
         return False
-    calls = entry.get("tool_calls") or []
-    return isinstance(calls, list) and all(isinstance(c, dict) and isinstance(c.get("name"), str) for c in calls)
+    calls = entry.get("tool_calls", [])
+    if not isinstance(calls, list) or not all(
+        isinstance(call, dict) and isinstance(call.get("name"), str) for call in calls
+    ):
+        return False
+    if isinstance(entry.get("type"), str):
+        return True
+    return any(call["name"] == "invoke_subagent" for call in calls)
 
 
 def check_transcript() -> Check:

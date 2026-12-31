@@ -331,7 +331,7 @@ def test_content_is_not_claimed_as_compared_without_a_checkout(
     monkeypatch.setattr(doctor, "__file__", str(tmp_path / "lib" / "python3.11" / "antigravity_guard" / "doctor.py"))
     (plugin_sync.default_install_dir() / "rules" / "AGENTS.md").write_text("# stale\n", encoding="utf-8")
     check = doctor.check_installed_plugin()
-    assert check.status == "pass" and "not compared" in check.detail
+    assert check.status == "info" and "not compared" in check.detail
 
     monkeypatch.chdir(REPO_ROOT)
     assert doctor.check_installed_plugin().status == "warn"
@@ -425,11 +425,13 @@ def test_database_in_use_is_left_alone_and_wal_mode_gets_no_side_files(machine: 
 @pytest.mark.parametrize(
     ("lines", "tail", "status"),
     [
-        ([ENTRY, {"type": "USER_INPUT"}, {"type": "GENERIC", "tool_calls": None}], "", "pass"),
+        ([ENTRY, {"type": "USER_INPUT"}, {"type": "GENERIC", "tool_calls": None}], "", "warn"),
         ([ENTRY], '{"type": "still being writ', "pass"),
         ([ENTRY, "{broken"], "", "warn"),
         ([ENTRY, {"type": "GENERIC", "tool_calls": [{"tool": "renamed"}]}], "", "warn"),
-        ([{"kind": "renamed"}, ["not", "an", "object"]], "", "fail"),
+        ([{"tool_calls": [{"name": "invoke_subagent"}]}], "", "pass"),
+        ([ENTRY, {"tool_calls": [{"name": "view_file"}]}], "", "warn"),
+        ([{"type": "GENERIC", "tool_calls": None}, ["not", "an", "object"]], "", "fail"),
         ([{"type": "GENERIC", "tool_calls": {"name": "not a list"}}], "", "fail"),
         ([], "", "info"),
     ],
